@@ -71,7 +71,8 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Music Player",
         options,
-        Box::new(move |_cc| -> Box<dyn eframe::App> {
+        Box::new(move |cc| -> Box<dyn eframe::App> {
+            presentation::theme::apply(&cc.egui_ctx);
             Box::new(MusicPlayerApp::new(player, library, artwork, music_dir, library_root))
         }),
     )

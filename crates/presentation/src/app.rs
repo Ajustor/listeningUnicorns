@@ -70,7 +70,7 @@ impl MusicPlayerApp {
             self.library.search(&self.search_query).unwrap_or_default()
         };
         let ids: Vec<TrackId> = self.tracks.iter().map(|t| t.id.clone()).collect();
-        self.player.write().unwrap().set_queue(ids);
+        self.player.write().unwrap().set_queue_preserving_current(ids);
     }
 
     fn track_by_id(&self, id: &TrackId) -> Option<&Track> {
@@ -133,8 +133,12 @@ impl MusicPlayerApp {
                     .pick_file()
                 {
                     match self.library.import_playlist(&file) {
-                        Ok(ids) => {
-                            self.scan_status = format!("{} pistes (playlist)", ids.len());
+                        Ok((ids, not_found)) => {
+                            self.scan_status = if not_found > 0 {
+                                format!("{} pistes (playlist), {} introuvables", ids.len(), not_found)
+                            } else {
+                                format!("{} pistes (playlist)", ids.len())
+                            };
                             self.refresh_tracks();
                             let _ = self.player.write().unwrap().play_ids(ids);
                             self.view = View::NowPlaying;
@@ -156,8 +160,6 @@ impl LocalFileScannerExts {
 
 impl eframe::App for MusicPlayerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        theme::apply(ctx);
-
         if self.last_tick.elapsed() > Duration::from_millis(250) {
             self.player.write().unwrap().tick();
             self.last_tick = std::time::Instant::now();

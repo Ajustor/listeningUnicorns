@@ -69,8 +69,9 @@ impl LibraryUseCase {
         self.add_paths(&copied)
     }
 
-    /// Importe une playlist `.m3u`/`.pls` : indexe les pistes et renvoie leurs ids dans l'ordre.
-    pub fn import_playlist(&self, playlist_path: &Path) -> Result<Vec<TrackId>, DomainError> {
+    /// Importe une playlist `.m3u`/`.pls`. Renvoie (ids des pistes dans l'ordre, nb d'entrées
+    /// introuvables sur le disque).
+    pub fn import_playlist(&self, playlist_path: &Path) -> Result<(Vec<TrackId>, usize), DomainError> {
         let content = self.importer.read_to_string(playlist_path)?;
         let base = playlist_path.parent().unwrap_or(Path::new("."));
         let ext = playlist_path
@@ -83,15 +84,20 @@ impl LibraryUseCase {
         } else {
             playlist::parse_m3u(&content)
         };
-        let paths: Vec<PathBuf> = entries
+        let resolved: Vec<PathBuf> = entries
             .iter()
             .filter_map(|e| playlist::resolve_entry(e, base))
+            .collect();
+        let total = resolved.len();
+        let paths: Vec<PathBuf> = resolved
+            .into_iter()
             .filter(|p| self.importer.path_exists(p))
             .collect();
+        let not_found = total - paths.len();
         let tracks = self.scanner.scan_paths(&paths)?;
         let ids: Vec<TrackId> = tracks.iter().map(|t| t.id.clone()).collect();
         self.repository.write().unwrap().save_many(tracks)?;
-        Ok(ids)
+        Ok((ids, not_found))
     }
 }
 
@@ -237,7 +243,8 @@ mod tests {
             }
         }
         let uc = LibraryUseCase::new(Arc::new(FakeScanner), repo(), Arc::new(AlwaysExists(importer)));
-        let ids = uc.import_playlist(Path::new("/lists/p.m3u")).unwrap();
+        let (ids, not_found) = uc.import_playlist(Path::new("/lists/p.m3u")).unwrap();
+        assert_eq!(not_found, 0);
         assert_eq!(ids.len(), 2);
         // Les ids sont dérivés des chemins résolus comme dans le code (résolution
         // relative à `base`), ce qui rend l'assertion indépendante du séparateur de

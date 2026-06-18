@@ -8,6 +8,12 @@ use domain::repositories::track_repository::TrackRepository;
 use crate::ports::audio_port::AudioPort;
 use rand::Rng;
 
+/// Index de la piste courante dans une nouvelle file, s'il y figure (sert à préserver
+/// le curseur de lecture quand la liste est reconstruite).
+pub fn cursor_for_current(ids: &[TrackId], current: Option<&TrackId>) -> Option<usize> {
+    current.and_then(|id| ids.iter().position(|t| t == id))
+}
+
 /// Tire un index aléatoire dans `0..len`, différent de `current` quand c'est possible.
 pub fn pick_random_next(len: usize, current: Option<usize>, rng: &mut impl Rng) -> Option<usize> {
     match len {
@@ -150,6 +156,16 @@ impl PlayerUseCase {
         self.queue.replace(track_ids);
     }
 
+    /// Remplace la file en conservant le curseur sur la piste en cours si elle est encore
+    /// présente (sinon curseur = None). Préserve la lecture pendant une recherche/un import.
+    pub fn set_queue_preserving_current(&mut self, track_ids: Vec<TrackId>) {
+        let idx = cursor_for_current(&track_ids, self.state.current_track_id.as_ref());
+        self.queue.replace(track_ids);
+        if let Some(i) = idx {
+            self.queue.set_current(i);
+        }
+    }
+
     pub fn play_queue_at(&mut self, index: usize) -> Result<(), DomainError> {
         self.queue.set_current(index);
         if let Some(id) = self.queue.current().cloned() {
@@ -227,6 +243,18 @@ mod tests {
     use super::*;
     use rand::SeedableRng;
     use rand::rngs::StdRng;
+
+    #[test]
+    fn cursor_for_current_finds_present_track() {
+        let a = TrackId::from_path(std::path::Path::new("/a.mp3"));
+        let b = TrackId::from_path(std::path::Path::new("/b.mp3"));
+        let c = TrackId::from_path(std::path::Path::new("/c.mp3"));
+        let ids = vec![a.clone(), b.clone(), c.clone()];
+        assert_eq!(cursor_for_current(&ids, Some(&b)), Some(1));
+        let missing = TrackId::from_path(std::path::Path::new("/z.mp3"));
+        assert_eq!(cursor_for_current(&ids, Some(&missing)), None);
+        assert_eq!(cursor_for_current(&ids, None), None);
+    }
 
     #[test]
     fn pick_random_next_avoids_current_and_stays_in_range() {
