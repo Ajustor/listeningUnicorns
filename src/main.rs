@@ -5,6 +5,7 @@ use eframe::egui;
 use application::{
     ports::artwork_port::ArtworkPort,
     ports::audio_port::AudioPort,
+    ports::settings_port::SettingsPort,
     usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase},
 };
 use infrastructure::{
@@ -12,6 +13,7 @@ use infrastructure::{
     local::artwork_provider::LocalArtworkProvider,
     local::file_scanner::LocalFileScanner,
     local::fs_importer::FsImporter,
+    persistence::file_settings::FileSettings,
     persistence::sqlite_repository::SqliteTrackRepository,
 };
 use presentation::app::MusicPlayerApp;
@@ -57,6 +59,8 @@ fn main() -> eframe::Result<()> {
     let artwork_provider: Arc<dyn ArtworkPort> = Arc::new(LocalArtworkProvider::new(covers_dir));
     let artwork = ArtworkCache::new(artwork_provider);
 
+    let settings: Arc<dyn SettingsPort> = Arc::new(FileSettings::new(data_dir.join("settings.json")));
+
     let library_root = dirs::audio_dir()
         .unwrap_or_else(|| music_dir.clone())
         .join("MusicPlayer");
@@ -75,7 +79,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| -> Box<dyn eframe::App> {
             presentation::theme::apply(&cc.egui_ctx);
-            Box::new(MusicPlayerApp::new(player, library, artwork, music_dir, library_root))
+            Box::new(MusicPlayerApp::new(player, library, artwork, settings, music_dir, library_root))
         }),
     )
 }

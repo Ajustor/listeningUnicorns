@@ -5,6 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use eframe::egui::{self, Margin};
+use application::ports::settings_port::SettingsPort;
 use application::usecases::library_usecase::LibraryUseCase;
 use application::usecases::player_usecase::PlayerUseCase;
 use domain::entities::album::Album;
@@ -54,6 +55,7 @@ pub struct MusicPlayerApp {
     player: Arc<RwLock<PlayerUseCase>>,
     library: Arc<LibraryUseCase>,
     artwork: ArtworkCache,
+    settings: Arc<dyn SettingsPort>,
     tracks: Vec<Track>,
     library_mode: LibraryMode,
     selected_album: Option<String>,
@@ -82,6 +84,7 @@ impl MusicPlayerApp {
         player: Arc<RwLock<PlayerUseCase>>,
         library: Arc<LibraryUseCase>,
         artwork: ArtworkCache,
+        settings: Arc<dyn SettingsPort>,
         default_music_dir: PathBuf,
         library_root: PathBuf,
     ) -> Self {
@@ -89,6 +92,7 @@ impl MusicPlayerApp {
             player,
             library,
             artwork,
+            settings,
             tracks: Vec::new(),
             library_mode: LibraryMode::Albums,
             selected_album: None,
@@ -108,6 +112,9 @@ impl MusicPlayerApp {
             last_published: (None, PlaybackStatus::Stopped),
         };
         app.refresh_tracks();
+        if let Some(v) = app.settings.load_volume() {
+            let _ = app.player.write().unwrap().set_volume(v);
+        }
         if app.tracks.is_empty() && default_music_dir.exists() {
             let dir = default_music_dir.clone();
             app.spawn_job("Analyse du dossier par défaut…", move |lib| {
@@ -181,6 +188,7 @@ impl MusicPlayerApp {
             }
             Action::SetVolume(v) => {
                 let _ = self.player.write().unwrap().set_volume(v);
+                self.settings.save_volume(v);
             }
             Action::ToggleShuffle => self.player.write().unwrap().toggle_shuffle(),
             Action::CycleRepeat => self.player.write().unwrap().cycle_repeat(),
