@@ -154,7 +154,7 @@ mod tests {
         f.write_all(b"not real audio").unwrap(); // lofty échoue => fallback nom de fichier
 
         let scanner = LocalFileScanner::new();
-        let tracks = scanner.scan_paths(&[file.clone()]).unwrap();
+        let tracks = scanner.scan_paths(std::slice::from_ref(&file)).unwrap();
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].title, "tune");
         assert_eq!(tracks[0].id, domain::entities::track::TrackId::from_path(&file));

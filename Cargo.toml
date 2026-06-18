@@ -18,6 +18,10 @@ edition = "2021"
 name = "music-player"
 path = "src/main.rs"
 
+[features]
+default = ["youtube"]
+youtube = ["infrastructure/youtube"]
+
 [dependencies]
 domain = { path = "crates/domain" }
 application = { path = "crates/application" }

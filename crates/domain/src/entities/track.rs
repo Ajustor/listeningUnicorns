@@ -33,8 +33,10 @@ impl std::fmt::Display for TrackId {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackSource {
-    /// Fichier local. Point d'extension futur : variante distante (YouTube Music…).
+    /// Fichier local.
     Local(PathBuf),
+    /// Piste distante (YouTube Music…). `url` identifie la ressource, `provider` la source.
+    Remote { url: String, provider: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

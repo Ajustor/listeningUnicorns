@@ -2,7 +2,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use domain::entities::player_state::{PlayerState, PlaybackStatus, RepeatMode};
 use domain::entities::queue::Queue;
-use domain::entities::track::TrackId;
+use domain::entities::track::{Track, TrackId};
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
 use crate::ports::audio_port::AudioPort;
@@ -65,6 +65,17 @@ impl PlayerUseCase {
         self.state.status = PlaybackStatus::Playing;
         self.state.duration = track.duration.unwrap_or(Duration::ZERO);
         self.state.position = Duration::ZERO;
+        Ok(())
+    }
+
+    /// Joue une piste directement (hors bibliothèque/repo), p.ex. une piste distante résolue en fichier local.
+    pub fn play_track_direct(&mut self, track: Track) -> Result<(), DomainError> {
+        self.audio.play(&track.path, std::time::Duration::ZERO)?;
+        self.state.status = PlaybackStatus::Playing;
+        self.state.current_track_id = Some(track.id.clone());
+        self.state.duration = track.duration.unwrap_or_default();
+        self.state.position = std::time::Duration::ZERO;
+        self.queue.replace(vec![track.id.clone()]);
         Ok(())
     }
 
