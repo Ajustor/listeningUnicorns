@@ -39,7 +39,7 @@ impl Queue {
         self.current_index
     }
 
-    pub fn next(&mut self) -> Option<TrackId> {
+    pub fn advance(&mut self) -> Option<TrackId> {
         let next = self.current_index.map(|i| i + 1).unwrap_or(0);
         if next < self.tracks.len() {
             self.current_index = Some(next);

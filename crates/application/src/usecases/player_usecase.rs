@@ -19,8 +19,7 @@ impl PlayerUseCase {
         audio: Arc<dyn AudioPort>,
         repository: Arc<RwLock<dyn TrackRepository>>,
     ) -> Self {
-        let mut state = PlayerState::default();
-        state.volume = 0.8;
+        let state = PlayerState::default();
         Self {
             audio,
             repository,
@@ -68,11 +67,11 @@ impl PlayerUseCase {
         Ok(())
     }
 
-    pub fn next(&mut self) -> Result<(), DomainError> {
+    pub fn skip_to_next(&mut self) -> Result<(), DomainError> {
         let maybe_id = if self.state.repeat == RepeatMode::All {
             self.queue.wrap_next()
         } else {
-            self.queue.next()
+            self.queue.advance()
         };
         if let Some(id) = maybe_id {
             self.play_track(&id)?;
@@ -149,7 +148,7 @@ impl PlayerUseCase {
                 }
             }
             RepeatMode::None => {
-                let id = self.queue.next();
+                let id = self.queue.advance();
                 if let Some(id) = id {
                     self.play_track(&id)?;
                 } else {

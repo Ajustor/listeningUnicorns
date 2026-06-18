@@ -89,13 +89,13 @@ impl eframe::App for MusicPlayerApp {
             let p = self.player.read().unwrap();
             let s = p.get_state();
             (
-                s.status.clone(),
+                s.status,
                 s.current_track_id.clone(),
                 s.position,
                 s.duration,
                 s.volume,
                 s.shuffle,
-                s.repeat.clone(),
+                s.repeat,
             )
         };
 
@@ -298,7 +298,7 @@ impl eframe::App for MusicPlayerApp {
             let _ = self.player.write().unwrap().toggle_play_pause();
         }
         if do_next {
-            let _ = self.player.write().unwrap().next();
+            let _ = self.player.write().unwrap().skip_to_next();
         }
         if do_prev {
             let _ = self.player.write().unwrap().previous();
@@ -414,7 +414,7 @@ impl eframe::App for MusicPlayerApp {
                                 ui.painter().text(
                                     egui::pos2(col3_x, row_rect.center().y),
                                     egui::Align2::RIGHT_CENTER,
-                                    &track.duration_str(),
+                                    track.duration_str(),
                                     small,
                                     TEXT_DIM,
                                 );
