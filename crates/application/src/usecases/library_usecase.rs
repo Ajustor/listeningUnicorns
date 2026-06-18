@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use domain::entities::track::{Track, TrackId};
+use domain::entities::track::{Track, TrackId, TrackSource};
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
 use crate::library_organizer;
@@ -53,20 +53,70 @@ impl LibraryUseCase {
         Ok(count)
     }
 
+    /// Copie un fichier de piste dans la racine gérée et renvoie son chemin cible.
+    fn copy_track_into(&self, track: &Track, root: &Path) -> Result<PathBuf, DomainError> {
+        let desired = root.join(library_organizer::target_relative_path(track));
+        if let Some(parent) = desired.parent() {
+            self.importer.ensure_dir(parent)?;
+        }
+        let target = library_organizer::unique_path(desired, |p| self.importer.path_exists(p));
+        self.importer.copy_file(&track.path, &target)?;
+        Ok(target)
+    }
+
     /// Copie les fichiers dans la bibliothèque gérée (`Artiste/Album/NN - Titre.ext`) puis indexe.
     pub fn import_into_library(&self, paths: &[PathBuf], root: &Path) -> Result<usize, DomainError> {
         let sources = self.scanner.scan_paths(paths)?;
         let mut copied = Vec::new();
         for track in &sources {
-            let desired = root.join(library_organizer::target_relative_path(track));
-            if let Some(parent) = desired.parent() {
-                self.importer.ensure_dir(parent)?;
-            }
-            let target = library_organizer::unique_path(desired, |p| self.importer.path_exists(p));
-            self.importer.copy_file(&track.path, &target)?;
-            copied.push(target);
+            copied.push(self.copy_track_into(track, root)?);
         }
         self.add_paths(&copied)
+    }
+
+    /// Importe un dossier comme un album : force `album` = nom du dossier (artiste conservé par
+    /// fichier), copie les fichiers dans la racine gérée et copie la pochette du dossier.
+    /// N'indexe PAS par re-scan (un re-scan relirait le tag d'album d'origine).
+    pub fn import_folder_as_album(&self, folder: &Path, root: &Path) -> Result<usize, DomainError> {
+        let album = folder
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Album")
+            .to_string();
+        let sources = self.scanner.scan_paths(&[folder.to_path_buf()])?;
+        let cover_src = self.importer.find_cover_in(folder);
+
+        let mut finals: Vec<Track> = Vec::new();
+        let mut album_dirs: Vec<PathBuf> = Vec::new();
+        for src in &sources {
+            let mut track = src.clone();
+            track.album = album.clone();
+            let target = self.copy_track_into(&track, root)?;
+            if let Some(dir) = target.parent() {
+                if !album_dirs.iter().any(|d| d == dir) {
+                    album_dirs.push(dir.to_path_buf());
+                }
+            }
+            track.path = target.clone();
+            track.id = TrackId::from_path(&target);
+            track.source = TrackSource::Local(target);
+            track.has_artwork = track.has_artwork || cover_src.is_some();
+            finals.push(track);
+        }
+
+        if let Some(src) = &cover_src {
+            let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
+            for dir in &album_dirs {
+                let dest = dir.join(format!("cover.{ext}"));
+                if !self.importer.path_exists(&dest) {
+                    self.importer.copy_file(src, &dest)?;
+                }
+            }
+        }
+
+        let count = finals.len();
+        self.repository.write().unwrap().save_many(finals)?;
+        Ok(count)
     }
 
     /// Importe une playlist `.m3u`/`.pls`. Renvoie (ids des pistes dans l'ordre, nb d'entrées
@@ -141,6 +191,7 @@ mod tests {
     struct FakeImporter {
         copies: Mutex<Vec<(PathBuf, PathBuf)>>,
         files: Mutex<HashMap<PathBuf, String>>, // pour read_to_string
+        cover: Option<PathBuf>,                 // renvoyé par find_cover_in
     }
     impl FileImportPort for FakeImporter {
         fn ensure_dir(&self, _dir: &Path) -> Result<(), DomainError> {
@@ -160,6 +211,9 @@ mod tests {
                 .get(path)
                 .cloned()
                 .ok_or_else(|| DomainError::Io("absent".into()))
+        }
+        fn find_cover_in(&self, _dir: &Path) -> Option<PathBuf> {
+            self.cover.clone()
         }
     }
 
@@ -241,6 +295,9 @@ mod tests {
             fn read_to_string(&self, p: &Path) -> Result<String, DomainError> {
                 self.0.read_to_string(p)
             }
+            fn find_cover_in(&self, dir: &Path) -> Option<PathBuf> {
+                self.0.find_cover_in(dir)
+            }
         }
         let uc = LibraryUseCase::new(Arc::new(FakeScanner), repo(), Arc::new(AlwaysExists(importer)));
         let (ids, not_found) = uc.import_playlist(Path::new("/lists/p.m3u")).unwrap();
@@ -252,5 +309,52 @@ mod tests {
         let base = Path::new("/lists");
         assert_eq!(ids[0], TrackId::from_path(&base.join("a.mp3")));
         assert_eq!(ids[1], TrackId::from_path(&base.join("b.mp3")));
+    }
+
+    #[test]
+    fn import_folder_as_album_forces_album_keeps_artist_and_copies_cover() {
+        struct TwoTrackScanner;
+        impl LibraryScannerPort for TwoTrackScanner {
+            fn scan_directory(&self, p: &Path) -> Result<Vec<Track>, DomainError> {
+                self.scan_paths(&[p.to_path_buf()])
+            }
+            fn scan_paths(&self, _paths: &[PathBuf]) -> Result<Vec<Track>, DomainError> {
+                let mut a = Track::new("Song A", "Alice", "OldAlbum", PathBuf::from("/src/Best Of/a.mp3"));
+                a.id = TrackId::from_path(&a.path);
+                let mut b = Track::new("Song B", "Bob", "OldAlbum", PathBuf::from("/src/Best Of/b.mp3"));
+                b.id = TrackId::from_path(&b.path);
+                Ok(vec![a, b])
+            }
+            fn supported_extensions(&self) -> &[&str] {
+                &["mp3"]
+            }
+        }
+
+        let importer = Arc::new(FakeImporter {
+            cover: Some(PathBuf::from("/src/Best Of/cover.jpg")),
+            ..Default::default()
+        });
+        let uc = LibraryUseCase::new(Arc::new(TwoTrackScanner), repo(), importer.clone());
+
+        let n = uc
+            .import_folder_as_album(Path::new("/src/Best Of"), Path::new("/lib"))
+            .unwrap();
+        assert_eq!(n, 2);
+
+        let all = uc.get_all_tracks().unwrap();
+        assert!(all.iter().all(|t| t.album == "Best Of"), "album forcé au nom du dossier");
+        let mut artists: Vec<String> = all.iter().map(|t| t.artist.clone()).collect();
+        artists.sort();
+        assert_eq!(artists, vec!["Alice".to_string(), "Bob".to_string()], "artiste par fichier conservé");
+
+        let copies = importer.copies.lock().unwrap();
+        let cover_src = PathBuf::from("/src/Best Of/cover.jpg");
+        assert!(copies.iter().any(|(from, _)| from == &cover_src), "pochette copiée");
+        let audio: Vec<_> = copies.iter().filter(|(from, _)| from != &cover_src).collect();
+        assert_eq!(audio.len(), 2, "deux fichiers audio copiés");
+        assert!(
+            audio.iter().all(|(_, to)| to.to_string_lossy().contains("Best Of")),
+            "copiés sous l'album 'Best Of'"
+        );
     }
 }

@@ -1,6 +1,6 @@
 use application::ports::file_import_port::FileImportPort;
 use domain::errors::DomainError;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct FsImporter;
 
@@ -33,5 +33,9 @@ impl FileImportPort for FsImporter {
 
     fn read_to_string(&self, path: &Path) -> Result<String, DomainError> {
         std::fs::read_to_string(path).map_err(|e| DomainError::Io(e.to_string()))
+    }
+
+    fn find_cover_in(&self, dir: &Path) -> Option<PathBuf> {
+        crate::local::artwork_provider::find_cover_file(dir)
     }
 }
