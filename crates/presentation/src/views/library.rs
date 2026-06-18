@@ -1,28 +1,82 @@
+use domain::entities::album::Album;
 use domain::entities::track::{Track, TrackId};
 use eframe::egui::{self, Color32, Sense};
 
-use crate::action::Action;
+use crate::action::{Action, LibraryMode};
 use crate::artwork::ArtworkCache;
 use crate::theme;
+use crate::views::albums;
 
-/// Affiche la barre de recherche + la liste. Renvoie `true` si la recherche a changé.
+/// En-tête (bascule + recherche) puis routage Albums/Titres. Renvoie `true` si la recherche a
+/// changé (l'appelant ne rafraîchit qu'en mode Titres).
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
+    mode: LibraryMode,
+    selected_album: Option<&str>,
     tracks: &[Track],
+    all_albums: &[Album],
     current_id: Option<&TrackId>,
     search: &mut String,
     artwork: &mut ArtworkCache,
     actions: &mut Vec<Action>,
 ) -> bool {
-    let search_changed = ui
-        .add(
-            egui::TextEdit::singleline(search)
-                .hint_text("Rechercher titres, artistes, albums…")
-                .desired_width(f32::INFINITY),
-        )
-        .changed();
+    let mut search_changed = false;
+    ui.horizontal(|ui| {
+        if ui
+            .selectable_label(mode == LibraryMode::Albums, "Albums")
+            .clicked()
+        {
+            actions.push(Action::SetLibraryMode(LibraryMode::Albums));
+        }
+        if ui
+            .selectable_label(mode == LibraryMode::Tracks, "Titres")
+            .clicked()
+        {
+            actions.push(Action::SetLibraryMode(LibraryMode::Tracks));
+        }
+        search_changed = ui
+            .add(
+                egui::TextEdit::singleline(search)
+                    .hint_text("Rechercher…")
+                    .desired_width(f32::INFINITY),
+            )
+            .changed();
+    });
     ui.add_space(6.0);
 
+    match mode {
+        LibraryMode::Tracks => track_list(ui, tracks, current_id, artwork, actions),
+        LibraryMode::Albums => {
+            match selected_album.and_then(|t| all_albums.iter().find(|a| a.title == t)) {
+                Some(album) => albums::detail(ui, album, current_id, artwork, actions),
+                None => {
+                    let q = search.to_lowercase();
+                    let filtered: Vec<&Album> = all_albums
+                        .iter()
+                        .filter(|a| {
+                            q.is_empty()
+                                || a.title.to_lowercase().contains(&q)
+                                || a.artist.to_lowercase().contains(&q)
+                        })
+                        .collect();
+                    albums::grid(ui, &filtered, artwork, actions);
+                }
+            }
+        }
+    }
+
+    search_changed
+}
+
+/// Liste à plat des pistes (mode Titres). Double-clic → `PlayIndex` (file = liste visible).
+fn track_list(
+    ui: &mut egui::Ui,
+    tracks: &[Track],
+    current_id: Option<&TrackId>,
+    artwork: &mut ArtworkCache,
+    actions: &mut Vec<Action>,
+) {
     egui::ScrollArea::vertical()
         .auto_shrink([false; 2])
         .show(ui, |ui| {
@@ -31,6 +85,9 @@ pub fn show(
                 let (rect, resp) =
                     ui.allocate_exact_size(egui::vec2(ui.available_width(), 52.0), Sense::click());
                 if !ui.is_rect_visible(rect) {
+                    if resp.double_clicked() {
+                        actions.push(Action::PlayIndex(idx));
+                    }
                     continue;
                 }
                 let painter = ui.painter_at(rect);
@@ -43,7 +100,6 @@ pub fn show(
                 };
                 painter.rect_filled(rect, theme::ROUND, bg);
 
-                // Vignette
                 let thumb = egui::Rect::from_min_size(
                     rect.left_top() + egui::vec2(6.0, 6.0),
                     egui::vec2(40.0, 40.0),
@@ -60,8 +116,13 @@ pub fn show(
                     }
                     None => {
                         painter.rect_filled(thumb, 4.0, theme::BG_ELEV);
-                        painter.text(thumb.center(), egui::Align2::CENTER_CENTER, "♪",
-                            egui::FontId::proportional(18.0), theme::TEXT_DIM);
+                        painter.text(
+                            thumb.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "♪",
+                            egui::FontId::proportional(18.0),
+                            theme::TEXT_DIM,
+                        );
                     }
                 }
 
@@ -95,6 +156,4 @@ pub fn show(
                 ui.add_space(4.0);
             }
         });
-
-    search_changed
 }

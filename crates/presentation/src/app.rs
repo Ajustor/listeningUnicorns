@@ -7,10 +7,11 @@ use std::time::Duration;
 use eframe::egui::{self, Margin};
 use application::usecases::library_usecase::LibraryUseCase;
 use application::usecases::player_usecase::PlayerUseCase;
+use domain::entities::album::Album;
 use domain::entities::player_state::PlaybackStatus;
 use domain::entities::track::{Track, TrackId};
 
-use crate::action::{Action, View};
+use crate::action::{Action, LibraryMode, View};
 use crate::artwork::ArtworkCache;
 use crate::theme;
 use crate::views::{library, now_playing};
@@ -28,6 +29,9 @@ pub struct MusicPlayerApp {
     library: Arc<LibraryUseCase>,
     artwork: ArtworkCache,
     tracks: Vec<Track>,
+    library_mode: LibraryMode,
+    selected_album: Option<String>,
+    albums: Vec<Album>,
     search_query: String,
     music_dir: String,
     library_root: PathBuf,
@@ -52,6 +56,9 @@ impl MusicPlayerApp {
             library,
             artwork,
             tracks: Vec::new(),
+            library_mode: LibraryMode::Albums,
+            selected_album: None,
+            albums: Vec::new(),
             search_query: String::new(),
             music_dir: default_music_dir.to_string_lossy().to_string(),
             library_root,
@@ -103,6 +110,7 @@ impl MusicPlayerApp {
         };
         let ids: Vec<TrackId> = self.tracks.iter().map(|t| t.id.clone()).collect();
         self.player.write().unwrap().set_queue_preserving_current(ids);
+        self.albums = self.library.albums().unwrap_or_default();
     }
 
     fn track_by_id(&self, id: &TrackId) -> Option<&Track> {
@@ -199,6 +207,15 @@ impl MusicPlayerApp {
                         Err(e) => TaskMsg { status: format!("Erreur : {e}"), play: None },
                     });
                 }
+            }
+            Action::SetLibraryMode(m) => {
+                self.library_mode = m;
+                self.selected_album = None;
+            }
+            Action::OpenAlbum(title) => self.selected_album = Some(title),
+            Action::CloseAlbum => self.selected_album = None,
+            Action::PlayTracks { ids, index } => {
+                let _ = self.player.write().unwrap().play_ids_at(ids, index);
             }
         }
     }
@@ -300,13 +317,16 @@ impl eframe::App for MusicPlayerApp {
                 View::Library => {
                     let changed = library::show(
                         ui,
+                        self.library_mode,
+                        self.selected_album.as_deref(),
                         &self.tracks,
+                        &self.albums,
                         current_id.as_ref(),
                         &mut self.search_query,
                         &mut self.artwork,
                         &mut actions,
                     );
-                    if changed {
+                    if changed && self.library_mode == LibraryMode::Tracks {
                         self.refresh_tracks();
                     }
                 }

@@ -1,10 +1,19 @@
 use std::time::Duration;
 
+use domain::entities::track::TrackId;
+
 /// Vues principales de l'application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Library,
     NowPlaying,
+}
+
+/// Mode d'affichage de la bibliothèque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryMode {
+    Albums,
+    Tracks,
 }
 
 /// Intentions produites par les vues/widgets pendant le rendu, appliquées après coup par `app.rs`.
@@ -24,4 +33,8 @@ pub enum Action {
     PickFolderAndImportCopy,
     PickFolderAsAlbum,
     PickPlaylist,
+    SetLibraryMode(LibraryMode),
+    OpenAlbum(String),
+    CloseAlbum,
+    PlayTracks { ids: Vec<TrackId>, index: usize },
 }
