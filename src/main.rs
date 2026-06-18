@@ -65,6 +65,14 @@ fn main() -> eframe::Result<()> {
         .unwrap_or_else(|| music_dir.clone())
         .join("MusicPlayer");
 
+    // Source distante optionnelle : présente uniquement si la feature `youtube` est activée.
+    #[cfg(feature = "youtube")]
+    let remote: Option<std::sync::Arc<dyn application::ports::remote_source_port::RemoteSourcePort>> =
+        Some(std::sync::Arc::new(infrastructure::remote::yt_music::YtMusicSource::new()));
+    #[cfg(not(feature = "youtube"))]
+    let remote: Option<std::sync::Arc<dyn application::ports::remote_source_port::RemoteSourcePort>> =
+        None;
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960.0, 620.0])
@@ -79,7 +87,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| -> Box<dyn eframe::App> {
             presentation::theme::apply(&cc.egui_ctx);
-            Box::new(MusicPlayerApp::new(player, library, artwork, settings, music_dir, library_root))
+            Box::new(MusicPlayerApp::new(player, library, artwork, settings, music_dir, library_root, remote))
         }),
     )
 }

@@ -5,12 +5,13 @@ use std::thread;
 use std::time::Duration;
 
 use eframe::egui::{self, Margin};
+use application::ports::remote_source_port::{RemoteSourcePort, RemoteTrack};
 use application::ports::settings_port::SettingsPort;
 use application::usecases::library_usecase::LibraryUseCase;
 use application::usecases::player_usecase::PlayerUseCase;
 use domain::entities::album::Album;
 use domain::entities::player_state::PlaybackStatus;
-use domain::entities::track::{Track, TrackId};
+use domain::entities::track::{Track, TrackId, TrackSource};
 
 use domain::entities::track::TrackOverride;
 
@@ -18,8 +19,18 @@ use crate::action::{Action, LibraryMode, View};
 use crate::artwork::ArtworkCache;
 use crate::media_controls::{MediaAction, MediaBridge};
 use crate::theme;
-use crate::views::{library, now_playing};
+use crate::views::{library, now_playing, youtube};
 use crate::widgets::{player_bar, sidebar, turntable};
+
+/// Message d'une tâche YouTube (recherche/téléchargement) exécutée en thread de fond.
+enum YtTaskMsg {
+    Results(Vec<RemoteTrack>),
+    Play {
+        path: std::path::PathBuf,
+        track: RemoteTrack,
+    },
+    Error(String),
+}
 
 /// Résultat d'une tâche de bibliothèque exécutée en thread de fond.
 struct TaskMsg {
@@ -77,6 +88,18 @@ pub struct MusicPlayerApp {
     media_init_done: bool,
     /// Dernier `(piste, statut)` publié vers l'overlay OS — pour ne pousser qu'au changement.
     last_published: (Option<TrackId>, PlaybackStatus),
+    /// Source distante optionnelle (YouTube Music…). `None` => entrée masquée.
+    remote: Option<Arc<dyn RemoteSourcePort>>,
+    /// Requête courante du champ de recherche YouTube.
+    yt_query: String,
+    /// Derniers résultats de recherche YouTube.
+    yt_results: Vec<RemoteTrack>,
+    /// Une tâche YouTube (recherche/téléchargement) est en cours.
+    yt_busy: bool,
+    /// Canal de réception du résultat de la tâche YouTube en cours.
+    yt_rx: Option<Receiver<YtTaskMsg>>,
+    /// Piste distante en cours de lecture (hors bibliothèque) — pour l'afficher dans la barre/Now Playing.
+    now_playing_remote: Option<Track>,
 }
 
 impl MusicPlayerApp {
@@ -87,6 +110,7 @@ impl MusicPlayerApp {
         settings: Arc<dyn SettingsPort>,
         default_music_dir: PathBuf,
         library_root: PathBuf,
+        remote: Option<Arc<dyn RemoteSourcePort>>,
     ) -> Self {
         let mut app = Self {
             player,
@@ -110,6 +134,12 @@ impl MusicPlayerApp {
             media: None,
             media_init_done: false,
             last_published: (None, PlaybackStatus::Stopped),
+            remote,
+            yt_query: String::new(),
+            yt_results: Vec::new(),
+            yt_busy: false,
+            yt_rx: None,
+            now_playing_remote: None,
         };
         app.refresh_tracks();
         if let Some(v) = app.settings.load_volume() {
@@ -150,6 +180,58 @@ impl MusicPlayerApp {
                     status: "Erreur : analyse interrompue".to_string(),
                     play: None,
                 });
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// Lance une recherche YouTube en thread de fond. Ignorée si pas de source ou tâche en cours.
+    fn spawn_yt_search(&mut self, query: String) {
+        let Some(remote) = self.remote.clone() else {
+            return;
+        };
+        if self.yt_busy {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.yt_rx = Some(rx);
+        self.yt_busy = true;
+        self.scan_status = "Recherche…".to_string();
+        thread::spawn(move || {
+            let msg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match remote.search(&query) {
+                    Ok(v) => YtTaskMsg::Results(v),
+                    Err(e) => YtTaskMsg::Error(e.to_string()),
+                }
+            }))
+            .unwrap_or_else(|_| YtTaskMsg::Error("recherche interrompue".to_string()));
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// Télécharge puis joue une piste distante en thread de fond. Ignorée si tâche en cours.
+    fn spawn_yt_play(&mut self, track: RemoteTrack) {
+        let Some(remote) = self.remote.clone() else {
+            return;
+        };
+        if self.yt_busy {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.yt_rx = Some(rx);
+        self.yt_busy = true;
+        self.scan_status = "Téléchargement…".to_string();
+        let cache = std::env::temp_dir().join("music-player-yt");
+        thread::spawn(move || {
+            let msg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Err(e) = std::fs::create_dir_all(&cache) {
+                    return YtTaskMsg::Error(e.to_string());
+                }
+                match remote.fetch_audio(&track.url, &cache) {
+                    Ok(path) => YtTaskMsg::Play { path, track },
+                    Err(e) => YtTaskMsg::Error(e.to_string()),
+                }
+            }))
+            .unwrap_or_else(|_| YtTaskMsg::Error("téléchargement interrompu".to_string()));
             let _ = tx.send(msg);
         });
     }
@@ -319,6 +401,15 @@ impl MusicPlayerApp {
                 let _ = self.library.update_album_info(&ids, ov); // 1 ou N ids
                 self.refresh_tracks();
             }
+            Action::YtSearch(q) => {
+                self.yt_query = q.clone();
+                self.spawn_yt_search(q);
+            }
+            Action::YtPlay(i) => {
+                if let Some(rt) = self.yt_results.get(i).cloned() {
+                    self.spawn_yt_play(rt);
+                }
+            }
         }
     }
 }
@@ -373,14 +464,63 @@ impl eframe::App for MusicPlayerApp {
             }
         }
 
+        // (a bis) Tâche YouTube (recherche / téléchargement) terminée ?
+        let yt_recv = self.yt_rx.as_ref().map(|rx| rx.try_recv());
+        if let Some(result) = yt_recv {
+            match result {
+                Ok(YtTaskMsg::Results(v)) => {
+                    self.yt_rx = None;
+                    self.yt_results = v;
+                    self.yt_busy = false;
+                    self.scan_status.clear();
+                }
+                Ok(YtTaskMsg::Play { path, track }) => {
+                    self.yt_rx = None;
+                    let mut t = Track::new(
+                        track.title.clone(),
+                        track.artist.clone(),
+                        "YouTube Music",
+                        path.clone(),
+                    );
+                    t.id = TrackId::from_path(&path);
+                    t.source = TrackSource::Remote {
+                        url: track.url.clone(),
+                        provider: "YouTube".into(),
+                    };
+                    t.duration = Some(track.duration);
+                    let _ = self.player.write().unwrap().play_track_direct(t.clone());
+                    self.now_playing_remote = Some(t);
+                    self.view = View::NowPlaying;
+                    self.yt_busy = false;
+                    self.scan_status.clear();
+                }
+                Ok(YtTaskMsg::Error(e)) => {
+                    self.yt_rx = None;
+                    self.scan_status = format!("Erreur : {e}");
+                    self.yt_busy = false;
+                }
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.yt_rx = None;
+                    self.yt_busy = false;
+                    self.scan_status = "Tâche YouTube interrompue (erreur inattendue)".to_string();
+                }
+            }
+        }
+
         // (b) Rotation fluide de la platine (par frame, gel en pause)
         if status == PlaybackStatus::Playing {
             let dt = ctx.input(|i| i.stable_dt);
             self.turntable_angle = turntable::advance_angle(self.turntable_angle, dt, 33.3);
         }
 
-        // Pochette + titres de la piste courante
-        let current_track = current_id.as_ref().and_then(|id| self.track_by_id(id)).cloned();
+        // Pochette + titres de la piste courante. Repli sur la piste distante en cours si l'id
+        // correspond mais n'est pas dans la bibliothèque locale.
+        let current_track = current_id.as_ref().and_then(|id| {
+            self.track_by_id(id)
+                .cloned()
+                .or_else(|| self.now_playing_remote.clone().filter(|t| &t.id == id))
+        });
         let cover = current_track.as_ref().and_then(|t| self.artwork.texture(ctx, t));
 
         let mut actions: Vec<Action> = Vec::new();
@@ -391,7 +531,14 @@ impl eframe::App for MusicPlayerApp {
             .exact_width(210.0)
             .frame(egui::Frame::none().fill(theme::BG_SIDEBAR).inner_margin(Margin::same(12.0)))
             .show(ctx, |ui| {
-                sidebar::show(ui, self.view, &self.scan_status, self.busy, &mut actions);
+                sidebar::show(
+                    ui,
+                    self.view,
+                    &self.scan_status,
+                    self.busy,
+                    self.remote.is_some(),
+                    &mut actions,
+                );
             });
 
         // Barre de lecture (bas)
@@ -451,6 +598,15 @@ impl eframe::App for MusicPlayerApp {
                         angle: self.turntable_angle,
                     };
                     now_playing::show(ui, &np, &mut actions);
+                }
+                View::YouTube => {
+                    youtube::show(
+                        ui,
+                        &mut self.yt_query,
+                        &self.yt_results,
+                        self.yt_busy,
+                        &mut actions,
+                    );
                 }
             });
 

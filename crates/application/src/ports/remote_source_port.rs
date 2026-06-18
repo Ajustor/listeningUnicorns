@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Résultat de recherche distant, indépendant du fournisseur (YouTube Music…).
+#[derive(Debug, Clone)]
 pub struct RemoteTrack {
     pub url: String,
     pub title: String,

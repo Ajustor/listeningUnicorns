@@ -5,7 +5,14 @@ use crate::action::{Action, View};
 use crate::theme;
 
 /// Dessine la sidebar de navigation + actions d'import. Pousse des `Action`.
-pub fn show(ui: &mut egui::Ui, current: View, scan_status: &str, busy: bool, actions: &mut Vec<Action>) {
+pub fn show(
+    ui: &mut egui::Ui,
+    current: View,
+    scan_status: &str,
+    busy: bool,
+    youtube_available: bool,
+    actions: &mut Vec<Action>,
+) {
     ui.add_space(10.0);
     ui.label(RichText::new(format!("{}  Music Player", regular::MUSIC_NOTES)).size(18.0).strong().color(theme::TEXT));
     ui.add_space(16.0);
@@ -16,6 +23,11 @@ pub fn show(ui: &mut egui::Ui, current: View, scan_status: &str, busy: bool, act
     nav_item(ui, &format!("{}  En lecture", regular::VINYL_RECORD), current == View::NowPlaying, || {
         actions.push(Action::Show(View::NowPlaying));
     });
+    if youtube_available {
+        nav_item(ui, &format!("{}  YouTube Music", regular::YOUTUBE_LOGO), current == View::YouTube, || {
+            actions.push(Action::Show(View::YouTube));
+        });
+    }
 
     ui.add_space(18.0);
     ui.label(RichText::new("IMPORT").size(11.0).color(theme::TEXT_DIM));
@@ -41,7 +53,11 @@ pub fn show(ui: &mut egui::Ui, current: View, scan_status: &str, busy: bool, act
     ui.label(RichText::new("SOURCES").size(11.0).color(theme::TEXT_DIM));
     ui.add_space(4.0);
     ui.label(RichText::new("• Local").color(theme::TEXT));
-    ui.label(RichText::new("• YouTube Music — bientôt").color(theme::TEXT_DIM));
+    if youtube_available {
+        ui.label(RichText::new("• YouTube Music").color(theme::TEXT));
+    } else {
+        ui.label(RichText::new("• YouTube Music — indisponible").color(theme::TEXT_DIM));
+    }
 
     if !scan_status.is_empty() {
         ui.add_space(12.0);

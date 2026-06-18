@@ -7,6 +7,7 @@ use domain::entities::track::{TrackId, TrackOverride};
 pub enum View {
     Library,
     NowPlaying,
+    YouTube,
 }
 
 /// Mode d'affichage de la bibliothèque.
@@ -41,4 +42,8 @@ pub enum Action {
     EditAlbum(String),
     PickAlbumCover(std::path::PathBuf),
     SaveOverride { ids: Vec<TrackId>, ov: TrackOverride },
+    /// Lance une recherche YouTube Music (exécutée en thread de fond).
+    YtSearch(String),
+    /// Joue le résultat YouTube à l'index donné (téléchargé puis lu en thread de fond).
+    YtPlay(usize),
 }

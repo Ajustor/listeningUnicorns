@@ -106,6 +106,9 @@ mod android {
         let music_dir = PathBuf::from("/sdcard/Music");
         let library_root = data_dir.join("Library");
 
+        // Android n'active pas la feature `youtube` : aucune source distante.
+        let remote: Option<Arc<dyn application::ports::remote_source_port::RemoteSourcePort>> = None;
+
         let options = eframe::NativeOptions {
             android_app: Some(app),
             ..Default::default()
@@ -123,6 +126,7 @@ mod android {
                     settings,
                     music_dir,
                     library_root,
+                    remote,
                 ))
             }),
         );
