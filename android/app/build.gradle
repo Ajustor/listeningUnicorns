@@ -1,6 +1,7 @@
 apply plugin: 'com.android.application'
 
 android {
+    namespace 'com.musicplayer'
     compileSdk 34
     ndkVersion "25.2.9519653"
 
