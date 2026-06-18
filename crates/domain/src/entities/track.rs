@@ -1,0 +1,69 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::time::Duration;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TrackId(pub Uuid);
+
+impl TrackId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for TrackId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Display for TrackId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Track {
+    pub id: TrackId,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: Option<Duration>,
+    pub path: PathBuf,
+    pub track_number: Option<u32>,
+    pub year: Option<u32>,
+    pub genre: Option<String>,
+}
+
+impl Track {
+    pub fn new(
+        title: impl Into<String>,
+        artist: impl Into<String>,
+        album: impl Into<String>,
+        path: PathBuf,
+    ) -> Self {
+        Self {
+            id: TrackId::new(),
+            title: title.into(),
+            artist: artist.into(),
+            album: album.into(),
+            duration: None,
+            path,
+            track_number: None,
+            year: None,
+            genre: None,
+        }
+    }
+
+    pub fn duration_str(&self) -> String {
+        match self.duration {
+            Some(d) => {
+                let secs = d.as_secs();
+                format!("{}:{:02}", secs / 60, secs % 60)
+            }
+            None => "--:--".to_string(),
+        }
+    }
+}

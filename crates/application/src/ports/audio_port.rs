@@ -1,0 +1,18 @@
+use domain::errors::DomainError;
+use std::path::Path;
+use std::time::Duration;
+
+/// Interface that infrastructure must implement to provide audio playback.
+/// Uses interior mutability so it can be shared via Arc.
+pub trait AudioPort: Send + Sync {
+    fn play(&self, path: &Path, start_position: Duration) -> Result<(), DomainError>;
+    fn pause(&self) -> Result<(), DomainError>;
+    fn resume(&self) -> Result<(), DomainError>;
+    fn stop(&self) -> Result<(), DomainError>;
+    fn seek(&self, position: Duration) -> Result<(), DomainError>;
+    fn set_volume(&self, volume: f32) -> Result<(), DomainError>;
+    fn position(&self) -> Duration;
+    fn is_playing(&self) -> bool;
+    fn is_paused(&self) -> bool;
+    fn is_finished(&self) -> bool;
+}
