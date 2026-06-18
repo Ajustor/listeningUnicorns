@@ -19,5 +19,10 @@ rusty_ytdl = { version = "0.7", default-features = false, features = ["search", 
 [features]
 youtube = ["dep:rusty_ytdl"]
 
+# Sur Android, cpal a besoin de lier libc++_shared.so (symboles C++) ; la feature
+# est unionnée avec symphonia-all déclarée plus haut.
+[target.'cfg(target_os = "android")'.dependencies]
+rodio = { version = "0.19", features = ["cpal-shared-stdcxx"] }
+
 [dev-dependencies]
 tempfile = "3"

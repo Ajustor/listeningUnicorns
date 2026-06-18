@@ -285,7 +285,7 @@ impl MusicPlayerApp {
             Action::CycleRepeat => self.player.write().unwrap().cycle_repeat(),
             Action::Show(v) => self.view = v,
             Action::PickFolderAndScan => {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                if let Some(dir) = crate::dialogs::pick_folder() {
                     self.music_dir = dir.to_string_lossy().to_string();
                     self.spawn_job("Analyse en cours…", move |lib| {
                         let status = match lib.scan_and_index(&dir) {
@@ -297,10 +297,7 @@ impl MusicPlayerApp {
                 }
             }
             Action::PickFilesAndAdd => {
-                if let Some(files) = rfd::FileDialog::new()
-                    .add_filter("Audio", LocalFileScannerExts::ALL)
-                    .pick_files()
-                {
+                if let Some(files) = crate::dialogs::pick_audio_files() {
                     self.spawn_job("Import en cours…", move |lib| {
                         let status = match lib.add_paths(&files) {
                             Ok(n) => format!("+{n} pistes ajoutées"),
@@ -311,7 +308,7 @@ impl MusicPlayerApp {
                 }
             }
             Action::PickFolderAndImportCopy => {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                if let Some(dir) = crate::dialogs::pick_folder() {
                     let root = self.library_root.clone();
                     self.spawn_job("Import en cours…", move |lib| {
                         let status = match lib.import_into_library(&[dir], &root) {
@@ -323,7 +320,7 @@ impl MusicPlayerApp {
                 }
             }
             Action::PickFolderAsAlbum => {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                if let Some(dir) = crate::dialogs::pick_folder() {
                     let root = self.library_root.clone();
                     self.spawn_job("Import de l'album…", move |lib| {
                         let status = match lib.import_folder_as_album(&dir, &root) {
@@ -335,10 +332,7 @@ impl MusicPlayerApp {
                 }
             }
             Action::PickPlaylist => {
-                if let Some(file) = rfd::FileDialog::new()
-                    .add_filter("Playlist", &["m3u", "m3u8", "pls"])
-                    .pick_file()
-                {
+                if let Some(file) = crate::dialogs::pick_playlist() {
                     self.spawn_job("Import de la playlist…", move |lib| match lib.import_playlist(&file) {
                         Ok((ids, not_found)) => {
                             let status = if not_found > 0 {
@@ -392,10 +386,7 @@ impl MusicPlayerApp {
                 }
             }
             Action::PickAlbumCover(dir) => {
-                if let Some(img) = rfd::FileDialog::new()
-                    .add_filter("Image", &["jpg", "jpeg", "png"])
-                    .pick_file()
-                {
+                if let Some(img) = crate::dialogs::pick_image() {
                     match self.library.set_album_cover(&dir, &img) {
                         Ok(()) => {
                             self.artwork.clear();
@@ -434,13 +425,6 @@ impl MusicPlayerApp {
             }
         }
     }
-}
-
-/// Liste d'extensions audio pour le filtre de dialogue (miroir du scanner).
-struct LocalFileScannerExts;
-impl LocalFileScannerExts {
-    const ALL: &'static [&'static str] =
-        &["mp3", "flac", "ogg", "wav", "m4a", "aac", "opus", "wma", "ape", "mpc"];
 }
 
 impl eframe::App for MusicPlayerApp {
