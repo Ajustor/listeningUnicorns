@@ -1,8 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use domain::entities::album::Album;
 use domain::entities::track::{Track, TrackId, TrackSource};
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
+use crate::albums::group_albums;
 use crate::library_organizer;
 use crate::playlist;
 use crate::ports::file_import_port::FileImportPort;
@@ -32,6 +34,11 @@ impl LibraryUseCase {
 
     pub fn get_all_tracks(&self) -> Result<Vec<Track>, DomainError> {
         self.repository.read().unwrap().find_all()
+    }
+
+    /// Renvoie la bibliothèque regroupée en albums.
+    pub fn albums(&self) -> Result<Vec<Album>, DomainError> {
+        Ok(group_albums(self.get_all_tracks()?))
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<Track>, DomainError> {

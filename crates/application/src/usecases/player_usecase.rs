@@ -183,6 +183,17 @@ impl PlayerUseCase {
         Ok(())
     }
 
+    /// Remplace la file par `ids` et lit la piste à `index` (clampé). Pour lire un album à
+    /// partir d'une piste donnée.
+    pub fn play_ids_at(&mut self, ids: Vec<TrackId>, index: usize) -> Result<(), DomainError> {
+        self.queue.replace(ids);
+        if !self.queue.is_empty() {
+            let i = index.min(self.queue.len().saturating_sub(1));
+            self.play_queue_at(i)?;
+        }
+        Ok(())
+    }
+
     pub fn get_state(&self) -> &PlayerState {
         &self.state
     }
