@@ -19,7 +19,9 @@ name = "music-player"
 path = "src/main.rs"
 
 [features]
-default = ["youtube"]
+# YouTube Music mis de côté pour l'instant : feature conservée mais désactivée par défaut.
+# Réactiver avec `cargo build --features youtube` quand on y reviendra.
+default = []
 youtube = ["infrastructure/youtube"]
 
 [dependencies]
