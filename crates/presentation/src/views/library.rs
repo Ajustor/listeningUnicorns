@@ -154,7 +154,28 @@ fn track_list(
                 if resp.double_clicked() {
                     actions.push(Action::PlayIndex(idx));
                 }
+                track_context_menu(&resp, track, idx, actions);
                 ui.add_space(4.0);
             }
         });
+}
+
+/// Menu contextuel (clic droit) d'une ligne de piste dans la liste à plat.
+fn track_context_menu(resp: &egui::Response, track: &Track, idx: usize, actions: &mut Vec<Action>) {
+    resp.context_menu(|ui| {
+        if ui.button("Lire").clicked() {
+            actions.push(Action::PlayIndex(idx));
+            ui.close_menu();
+        }
+        if ui.button("Modifier les infos…").clicked() {
+            actions.push(Action::EditTrack(track.id.clone()));
+            ui.close_menu();
+        }
+        if ui.button("Changer la pochette de l'album…").clicked() {
+            if let Some(dir) = track.path.parent() {
+                actions.push(Action::PickAlbumCover(dir.to_path_buf()));
+            }
+            ui.close_menu();
+        }
+    });
 }

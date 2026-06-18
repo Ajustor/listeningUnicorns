@@ -11,6 +11,8 @@ use domain::entities::album::Album;
 use domain::entities::player_state::PlaybackStatus;
 use domain::entities::track::{Track, TrackId};
 
+use domain::entities::track::TrackOverride;
+
 use crate::action::{Action, LibraryMode, View};
 use crate::artwork::ArtworkCache;
 use crate::theme;
@@ -22,6 +24,29 @@ struct TaskMsg {
     status: String,
     /// Ids à lire (import playlist) ; `None` pour les scans/imports simples.
     play: Option<Vec<TrackId>>,
+}
+
+/// État du formulaire d'édition de métadonnées (clic droit → « Modifier… »).
+struct EditState {
+    title: String,
+    artist: String,
+    album: String,
+    track_number: String,
+    year: String,
+    genre: String,
+    /// 1 piste, ou toutes les pistes d'un album.
+    ids: Vec<TrackId>,
+    heading: String,
+}
+
+/// `None` si la chaîne (après trim) est vide, `Some(valeur)` sinon.
+fn non_empty(s: String) -> Option<String> {
+    let s = s.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
 }
 
 pub struct MusicPlayerApp {
@@ -41,6 +66,7 @@ pub struct MusicPlayerApp {
     turntable_angle: f32,
     task_rx: Option<Receiver<TaskMsg>>,
     busy: bool,
+    editing: Option<EditState>,
 }
 
 impl MusicPlayerApp {
@@ -68,6 +94,7 @@ impl MusicPlayerApp {
             turntable_angle: 0.0,
             task_rx: None,
             busy: false,
+            editing: None,
         };
         app.refresh_tracks();
         if app.tracks.is_empty() && default_music_dir.exists() {
@@ -224,6 +251,55 @@ impl MusicPlayerApp {
             Action::PlayTracks { ids, index } => {
                 let _ = self.player.write().unwrap().play_ids_at(ids, index);
             }
+            Action::EditTrack(id) => {
+                if let Some(t) = self.track_by_id(&id) {
+                    self.editing = Some(EditState {
+                        title: t.title.clone(),
+                        artist: t.artist.clone(),
+                        album: t.album.clone(),
+                        track_number: t.track_number.map(|n| n.to_string()).unwrap_or_default(),
+                        year: t.year.map(|n| n.to_string()).unwrap_or_default(),
+                        genre: t.genre.clone().unwrap_or_default(),
+                        ids: vec![id.clone()],
+                        heading: "Modifier la piste".into(),
+                    });
+                }
+            }
+            Action::EditAlbum(title) => {
+                if let Some(al) = self.albums.iter().find(|a| a.title == title) {
+                    let ids = al.tracks.iter().map(|t| t.id.clone()).collect();
+                    self.editing = Some(EditState {
+                        title: String::new(),
+                        artist: al.artist.clone(),
+                        album: al.title.clone(),
+                        track_number: String::new(),
+                        year: String::new(),
+                        genre: String::new(),
+                        ids,
+                        heading: format!("Modifier l'album : {}", al.title),
+                    });
+                    // NB : pour un album, « Titre » (piste) est ignoré à l'enregistrement.
+                }
+            }
+            Action::PickAlbumCover(dir) => {
+                if let Some(img) = rfd::FileDialog::new()
+                    .add_filter("Image", &["jpg", "jpeg", "png"])
+                    .pick_file()
+                {
+                    match self.library.set_album_cover(&dir, &img) {
+                        Ok(()) => {
+                            self.artwork.clear();
+                            self.scan_status = "Pochette mise à jour".into();
+                            self.refresh_tracks();
+                        }
+                        Err(e) => self.scan_status = format!("Erreur : {e}"),
+                    }
+                }
+            }
+            Action::SaveOverride { ids, ov } => {
+                let _ = self.library.update_album_info(&ids, ov); // 1 ou N ids
+                self.refresh_tracks();
+            }
         }
     }
 }
@@ -352,6 +428,68 @@ impl eframe::App for MusicPlayerApp {
                     now_playing::show(ui, &np, &mut actions);
                 }
             });
+
+        // Fenêtre d'édition des métadonnées (clic droit → « Modifier… »).
+        let mut keep_open = true;
+        let mut submit = false;
+        let mut cancel = false;
+        if let Some(ed) = &mut self.editing {
+            // Pour un album (plusieurs pistes), le champ « Titre » de piste n'a pas de sens.
+            let is_album = ed.ids.len() > 1;
+            egui::Window::new(&ed.heading)
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut keep_open)
+                .show(ctx, |ui| {
+                    egui::Grid::new("edit").num_columns(2).show(ui, |ui| {
+                        if !is_album {
+                            ui.label("Titre");
+                            ui.text_edit_singleline(&mut ed.title);
+                            ui.end_row();
+                        }
+                        ui.label("Artiste");
+                        ui.text_edit_singleline(&mut ed.artist);
+                        ui.end_row();
+                        ui.label("Album");
+                        ui.text_edit_singleline(&mut ed.album);
+                        ui.end_row();
+                        ui.label("N° piste");
+                        ui.text_edit_singleline(&mut ed.track_number);
+                        ui.end_row();
+                        ui.label("Année");
+                        ui.text_edit_singleline(&mut ed.year);
+                        ui.end_row();
+                        ui.label("Genre");
+                        ui.text_edit_singleline(&mut ed.genre);
+                        ui.end_row();
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Enregistrer").clicked() {
+                            submit = true;
+                        }
+                        if ui.button("Annuler").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+        }
+        if submit {
+            if let Some(ed) = self.editing.take() {
+                // Pour un album, ne pas propager le champ « Titre » de piste.
+                let title = if ed.ids.len() > 1 { None } else { non_empty(ed.title) };
+                let ov = TrackOverride {
+                    title,
+                    artist: non_empty(ed.artist),
+                    album: non_empty(ed.album),
+                    track_number: ed.track_number.trim().parse().ok(),
+                    year: ed.year.trim().parse().ok(),
+                    genre: non_empty(ed.genre),
+                };
+                actions.push(Action::SaveOverride { ids: ed.ids, ov });
+            }
+        } else if !keep_open || cancel {
+            self.editing = None;
+        }
 
         // Application des actions (après rendu)
         for action in actions {

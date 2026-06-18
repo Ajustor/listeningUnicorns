@@ -99,6 +99,24 @@ pub fn grid(
                     if resp.clicked() {
                         actions.push(Action::OpenAlbum(album.title.clone()));
                     }
+                    resp.context_menu(|ui| {
+                        if ui.button("Lire").clicked() {
+                            let ids: Vec<TrackId> =
+                                album.tracks.iter().map(|t| t.id.clone()).collect();
+                            actions.push(Action::PlayTracks { ids, index: 0 });
+                            ui.close_menu();
+                        }
+                        if ui.button("Modifier l'album…").clicked() {
+                            actions.push(Action::EditAlbum(album.title.clone()));
+                            ui.close_menu();
+                        }
+                        if ui.button("Changer la pochette…").clicked() {
+                            if let Some(dir) = album.tracks.first().and_then(|t| t.path.parent()) {
+                                actions.push(Action::PickAlbumCover(dir.to_path_buf()));
+                            }
+                            ui.close_menu();
+                        }
+                    });
                 }
             });
         });
@@ -196,6 +214,25 @@ pub fn detail(
                         index: i,
                     });
                 }
+                resp.context_menu(|ui| {
+                    if ui.button("Lire").clicked() {
+                        actions.push(Action::PlayTracks {
+                            ids: ids.clone(),
+                            index: i,
+                        });
+                        ui.close_menu();
+                    }
+                    if ui.button("Modifier les infos…").clicked() {
+                        actions.push(Action::EditTrack(t.id.clone()));
+                        ui.close_menu();
+                    }
+                    if ui.button("Changer la pochette de l'album…").clicked() {
+                        if let Some(dir) = t.path.parent() {
+                            actions.push(Action::PickAlbumCover(dir.to_path_buf()));
+                        }
+                        ui.close_menu();
+                    }
+                });
             }
         });
 }

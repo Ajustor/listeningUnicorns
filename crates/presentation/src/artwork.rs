@@ -25,10 +25,9 @@ impl ArtworkCache {
     }
 
     /// Renvoie la texture de pochette de la piste (chargée à la demande, mise en cache).
+    /// On passe toujours par le fournisseur (qui gère l'override de pochette même sans
+    /// art embarqué) ; le cache évite la répétition.
     pub fn texture(&mut self, ctx: &egui::Context, track: &Track) -> Option<TextureHandle> {
-        if !track.has_artwork {
-            return None;
-        }
         let key = Self::key(track);
         if !self.textures.contains_key(&key) {
             let tex = self
@@ -38,6 +37,11 @@ impl ArtworkCache {
             self.textures.insert(key.clone(), tex);
         }
         self.textures.get(&key).and_then(|o| o.clone())
+    }
+
+    /// Vide le cache de textures (à appeler après un changement de pochette).
+    pub fn clear(&mut self) {
+        self.textures.clear();
     }
 }
 

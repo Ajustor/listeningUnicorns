@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use domain::entities::track::TrackId;
+use domain::entities::track::{TrackId, TrackOverride};
 
 /// Vues principales de l'application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,4 +37,8 @@ pub enum Action {
     OpenAlbum(String),
     CloseAlbum,
     PlayTracks { ids: Vec<TrackId>, index: usize },
+    EditTrack(TrackId),
+    EditAlbum(String),
+    PickAlbumCover(std::path::PathBuf),
+    SaveOverride { ids: Vec<TrackId>, ov: TrackOverride },
 }
