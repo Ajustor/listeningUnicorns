@@ -4,7 +4,7 @@ use crate::action::{Action, View};
 use crate::theme;
 
 /// Dessine la sidebar de navigation + actions d'import. Pousse des `Action`.
-pub fn show(ui: &mut egui::Ui, current: View, scan_status: &str, actions: &mut Vec<Action>) {
+pub fn show(ui: &mut egui::Ui, current: View, scan_status: &str, busy: bool, actions: &mut Vec<Action>) {
     ui.add_space(10.0);
     ui.label(RichText::new("🎵 Music Player").size(18.0).strong().color(theme::TEXT));
     ui.add_space(16.0);
@@ -20,16 +20,19 @@ pub fn show(ui: &mut egui::Ui, current: View, scan_status: &str, actions: &mut V
     ui.label(RichText::new("IMPORT").size(11.0).color(theme::TEXT_DIM));
     ui.add_space(4.0);
 
-    if ui.button("📂  Choisir un dossier…").clicked() {
+    if ui.add_enabled(!busy, egui::Button::new("📂  Choisir un dossier…")).clicked() {
         actions.push(Action::PickFolderAndScan);
     }
-    if ui.button("➕  Ajouter des fichiers…").clicked() {
+    if ui.add_enabled(!busy, egui::Button::new("➕  Ajouter des fichiers…")).clicked() {
         actions.push(Action::PickFilesAndAdd);
     }
-    if ui.button("📥  Importer (copie)…").clicked() {
+    if ui.add_enabled(!busy, egui::Button::new("📥  Importer (copie)…")).clicked() {
         actions.push(Action::PickFolderAndImportCopy);
     }
-    if ui.button("🎶  Importer une playlist…").clicked() {
+    if ui.add_enabled(!busy, egui::Button::new("📀  Importer un dossier comme album…")).clicked() {
+        actions.push(Action::PickFolderAsAlbum);
+    }
+    if ui.add_enabled(!busy, egui::Button::new("🎶  Importer une playlist…")).clicked() {
         actions.push(Action::PickPlaylist);
     }
 

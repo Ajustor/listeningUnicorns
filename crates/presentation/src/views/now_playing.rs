@@ -13,6 +13,7 @@ pub struct NowPlaying {
     pub cover: Option<TextureHandle>,
     pub position: Duration,
     pub duration: Duration,
+    pub angle: f32,
 }
 
 fn fmt(d: Duration) -> String {
@@ -28,7 +29,7 @@ pub fn show(ui: &mut egui::Ui, np: &NowPlaying, actions: &mut Vec<Action>) {
         let side = ui.available_width().min(360.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), Sense::hover());
         let playing = np.status == PlaybackStatus::Playing;
-        let angle = turntable::rotation_angle(np.position, 33.3);
+        let angle = np.angle;
         turntable::draw(ui, rect, np.cover.as_ref(), angle, playing);
 
         ui.add_space(16.0);

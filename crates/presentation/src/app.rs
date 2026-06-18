@@ -1,5 +1,7 @@
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, RwLock};
+use std::thread;
 use std::time::Duration;
 
 use eframe::egui::{self, Margin};
@@ -12,7 +14,14 @@ use crate::action::{Action, View};
 use crate::artwork::ArtworkCache;
 use crate::theme;
 use crate::views::{library, now_playing};
-use crate::widgets::{player_bar, sidebar};
+use crate::widgets::{player_bar, sidebar, turntable};
+
+/// Résultat d'une tâche de bibliothèque exécutée en thread de fond.
+struct TaskMsg {
+    status: String,
+    /// Ids à lire (import playlist) ; `None` pour les scans/imports simples.
+    play: Option<Vec<TrackId>>,
+}
 
 pub struct MusicPlayerApp {
     player: Arc<RwLock<PlayerUseCase>>,
@@ -25,6 +34,9 @@ pub struct MusicPlayerApp {
     scan_status: String,
     view: View,
     last_tick: std::time::Instant,
+    turntable_angle: f32,
+    task_rx: Option<Receiver<TaskMsg>>,
+    busy: bool,
 }
 
 impl MusicPlayerApp {
@@ -46,21 +58,41 @@ impl MusicPlayerApp {
             scan_status: String::new(),
             view: View::Library,
             last_tick: std::time::Instant::now(),
+            turntable_angle: 0.0,
+            task_rx: None,
+            busy: false,
         };
         app.refresh_tracks();
         if app.tracks.is_empty() && default_music_dir.exists() {
-            app.do_scan();
+            let dir = default_music_dir.clone();
+            app.spawn_job("Analyse du dossier par défaut…", move |lib| {
+                let status = match lib.scan_and_index(&dir) {
+                    Ok(n) => format!("{n} pistes"),
+                    Err(e) => format!("Erreur : {e}"),
+                };
+                TaskMsg { status, play: None }
+            });
         }
         app
     }
 
-    fn do_scan(&mut self) {
-        let path = PathBuf::from(&self.music_dir);
-        match self.library.scan_and_index(&path) {
-            Ok(n) => self.scan_status = format!("{n} pistes"),
-            Err(e) => self.scan_status = format!("Erreur : {e}"),
+    /// Lance une opération de bibliothèque en thread de fond. Ignorée si une tâche tourne déjà.
+    fn spawn_job(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(Arc<LibraryUseCase>) -> TaskMsg + Send + 'static,
+    ) {
+        if self.busy {
+            return;
         }
-        self.refresh_tracks();
+        let (tx, rx) = mpsc::channel();
+        let lib = self.library.clone();
+        self.task_rx = Some(rx);
+        self.busy = true;
+        self.scan_status = label.to_string();
+        thread::spawn(move || {
+            let _ = tx.send(f(lib));
+        });
     }
 
     fn refresh_tracks(&mut self) {
@@ -103,7 +135,13 @@ impl MusicPlayerApp {
             Action::PickFolderAndScan => {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     self.music_dir = dir.to_string_lossy().to_string();
-                    self.do_scan();
+                    self.spawn_job("Analyse en cours…", move |lib| {
+                        let status = match lib.scan_and_index(&dir) {
+                            Ok(n) => format!("{n} pistes"),
+                            Err(e) => format!("Erreur : {e}"),
+                        };
+                        TaskMsg { status, play: None }
+                    });
                 }
             }
             Action::PickFilesAndAdd => {
@@ -111,20 +149,37 @@ impl MusicPlayerApp {
                     .add_filter("Audio", LocalFileScannerExts::ALL)
                     .pick_files()
                 {
-                    match self.library.add_paths(&files) {
-                        Ok(n) => self.scan_status = format!("+{n} pistes ajoutées"),
-                        Err(e) => self.scan_status = format!("Erreur : {e}"),
-                    }
-                    self.refresh_tracks();
+                    self.spawn_job("Import en cours…", move |lib| {
+                        let status = match lib.add_paths(&files) {
+                            Ok(n) => format!("+{n} pistes ajoutées"),
+                            Err(e) => format!("Erreur : {e}"),
+                        };
+                        TaskMsg { status, play: None }
+                    });
                 }
             }
             Action::PickFolderAndImportCopy => {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    match self.library.import_into_library(&[dir], &self.library_root) {
-                        Ok(n) => self.scan_status = format!("{n} pistes importées"),
-                        Err(e) => self.scan_status = format!("Erreur : {e}"),
-                    }
-                    self.refresh_tracks();
+                    let root = self.library_root.clone();
+                    self.spawn_job("Import en cours…", move |lib| {
+                        let status = match lib.import_into_library(&[dir], &root) {
+                            Ok(n) => format!("{n} pistes importées"),
+                            Err(e) => format!("Erreur : {e}"),
+                        };
+                        TaskMsg { status, play: None }
+                    });
+                }
+            }
+            Action::PickFolderAsAlbum => {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    let root = self.library_root.clone();
+                    self.spawn_job("Import de l'album…", move |lib| {
+                        let status = match lib.import_folder_as_album(&dir, &root) {
+                            Ok(n) => format!("Album importé ({n} pistes)"),
+                            Err(e) => format!("Erreur : {e}"),
+                        };
+                        TaskMsg { status, play: None }
+                    });
                 }
             }
             Action::PickPlaylist => {
@@ -132,19 +187,17 @@ impl MusicPlayerApp {
                     .add_filter("Playlist", &["m3u", "m3u8", "pls"])
                     .pick_file()
                 {
-                    match self.library.import_playlist(&file) {
+                    self.spawn_job("Import de la playlist…", move |lib| match lib.import_playlist(&file) {
                         Ok((ids, not_found)) => {
-                            self.scan_status = if not_found > 0 {
+                            let status = if not_found > 0 {
                                 format!("{} pistes (playlist), {} introuvables", ids.len(), not_found)
                             } else {
                                 format!("{} pistes (playlist)", ids.len())
                             };
-                            self.refresh_tracks();
-                            let _ = self.player.write().unwrap().play_ids(ids);
-                            self.view = View::NowPlaying;
+                            TaskMsg { status, play: Some(ids) }
                         }
-                        Err(e) => self.scan_status = format!("Erreur : {e}"),
-                    }
+                        Err(e) => TaskMsg { status: format!("Erreur : {e}"), play: None },
+                    });
                 }
             }
         }
@@ -172,6 +225,34 @@ impl eframe::App for MusicPlayerApp {
             (s.status, s.current_track_id.clone(), s.position, s.duration, s.volume, s.shuffle, s.repeat)
         };
 
+        // (a) Tâche de fond terminée ?
+        let recv = self.task_rx.as_ref().map(|rx| rx.try_recv());
+        if let Some(result) = recv {
+            match result {
+                Ok(msg) => {
+                    self.task_rx = None;
+                    self.busy = false;
+                    self.scan_status = msg.status;
+                    self.refresh_tracks();
+                    if let Some(ids) = msg.play {
+                        let _ = self.player.write().unwrap().play_ids(ids);
+                        self.view = View::NowPlaying;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint(),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.task_rx = None;
+                    self.busy = false;
+                }
+            }
+        }
+
+        // (b) Rotation fluide de la platine (par frame, gel en pause)
+        if status == PlaybackStatus::Playing {
+            let dt = ctx.input(|i| i.stable_dt);
+            self.turntable_angle = turntable::advance_angle(self.turntable_angle, dt, 33.3);
+        }
+
         // Pochette + titres de la piste courante
         let current_track = current_id.as_ref().and_then(|id| self.track_by_id(id)).cloned();
         let cover = current_track.as_ref().and_then(|t| self.artwork.texture(ctx, t));
@@ -184,7 +265,7 @@ impl eframe::App for MusicPlayerApp {
             .exact_width(210.0)
             .frame(egui::Frame::none().fill(theme::BG_SIDEBAR).inner_margin(Margin::same(12.0)))
             .show(ctx, |ui| {
-                sidebar::show(ui, self.view, &self.scan_status, &mut actions);
+                sidebar::show(ui, self.view, &self.scan_status, self.busy, &mut actions);
             });
 
         // Barre de lecture (bas)
@@ -238,6 +319,7 @@ impl eframe::App for MusicPlayerApp {
                         cover: cover.clone(),
                         position,
                         duration: total_dur,
+                        angle: self.turntable_angle,
                     };
                     now_playing::show(ui, &np, &mut actions);
                 }

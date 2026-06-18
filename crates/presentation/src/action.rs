@@ -22,5 +22,6 @@ pub enum Action {
     PickFolderAndScan,
     PickFilesAndAdd,
     PickFolderAndImportCopy,
+    PickFolderAsAlbum,
     PickPlaylist,
 }
