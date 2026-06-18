@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -9,6 +9,13 @@ pub struct TrackId(pub Uuid);
 impl TrackId {
     pub fn new() -> Self {
         Self(Uuid::new_v4())
+    }
+
+    /// Id déterministe dérivé du chemin : un re-scan du même fichier produit le même id
+    /// (idempotence — évite les doublons en base).
+    pub fn from_path(path: &Path) -> Self {
+        let s = path.to_string_lossy();
+        Self(Uuid::new_v5(&Uuid::NAMESPACE_URL, s.as_bytes()))
     }
 }
 
@@ -24,6 +31,12 @@ impl std::fmt::Display for TrackId {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrackSource {
+    /// Fichier local. Point d'extension futur : variante distante (YouTube Music…).
+    Local(PathBuf),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
     pub id: TrackId,
@@ -31,10 +44,18 @@ pub struct Track {
     pub artist: String,
     pub album: String,
     pub duration: Option<Duration>,
+    #[serde(default = "default_source")]
+    pub source: TrackSource,
     pub path: PathBuf,
     pub track_number: Option<u32>,
     pub year: Option<u32>,
     pub genre: Option<String>,
+    #[serde(default)]
+    pub has_artwork: bool,
+}
+
+fn default_source() -> TrackSource {
+    TrackSource::Local(PathBuf::new())
 }
 
 impl Track {
@@ -50,10 +71,12 @@ impl Track {
             artist: artist.into(),
             album: album.into(),
             duration: None,
+            source: TrackSource::Local(path.clone()),
             path,
             track_number: None,
             year: None,
             genre: None,
+            has_artwork: false,
         }
     }
 
@@ -65,5 +88,26 @@ impl Track {
             }
             None => "--:--".to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_id_from_path_is_stable() {
+        let a = TrackId::from_path(std::path::Path::new("/music/a.mp3"));
+        let b = TrackId::from_path(std::path::Path::new("/music/a.mp3"));
+        let c = TrackId::from_path(std::path::Path::new("/music/b.mp3"));
+        assert_eq!(a, b, "même chemin => même id");
+        assert_ne!(a, c, "chemin différent => id différent");
+    }
+
+    #[test]
+    fn new_track_defaults_source_local_no_artwork() {
+        let t = Track::new("T", "A", "Al", std::path::PathBuf::from("/m/x.mp3"));
+        assert_eq!(t.source, TrackSource::Local(std::path::PathBuf::from("/m/x.mp3")));
+        assert!(!t.has_artwork);
     }
 }
