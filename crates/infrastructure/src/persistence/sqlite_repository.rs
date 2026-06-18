@@ -1,4 +1,4 @@
-use domain::entities::track::{Track, TrackId};
+use domain::entities::track::{Track, TrackId, TrackSource};
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
 use rusqlite::{params, Connection};
@@ -42,12 +42,19 @@ impl SqliteTrackRepository {
                     duration_ms  INTEGER,
                     track_number INTEGER,
                     year         INTEGER,
-                    genre        TEXT
+                    genre        TEXT,
+                    has_artwork  INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
                 CREATE INDEX IF NOT EXISTS idx_tracks_album  ON tracks(album);",
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
+        // Migration idempotente pour bases pré-existantes ; échoue si déjà présente => ignoré.
+        let _ = self
+            .conn
+            .lock()
+            .unwrap()
+            .execute("ALTER TABLE tracks ADD COLUMN has_artwork INTEGER NOT NULL DEFAULT 0", []);
         Ok(())
     }
 
@@ -56,16 +63,19 @@ impl SqliteTrackRepository {
         let uuid = Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::new_v4());
         let path_str: String = row.get(4)?;
         let duration_ms: Option<u64> = row.get(5)?;
+        let has_artwork: i64 = row.get(9)?;
         Ok(Track {
             id: TrackId(uuid),
             title: row.get(1)?,
             artist: row.get(2)?,
             album: row.get(3)?,
+            source: TrackSource::Local(PathBuf::from(&path_str)),
             path: PathBuf::from(path_str),
             duration: duration_ms.map(Duration::from_millis),
             track_number: row.get(6)?,
             year: row.get(7)?,
             genre: row.get(8)?,
+            has_artwork: has_artwork != 0,
         })
     }
 }
@@ -75,7 +85,7 @@ impl TrackRepository for SqliteTrackRepository {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, artist, album, path, duration_ms, track_number, year, genre
+                "SELECT id, title, artist, album, path, duration_ms, track_number, year, genre, has_artwork
                  FROM tracks WHERE id = ?1",
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
@@ -91,7 +101,7 @@ impl TrackRepository for SqliteTrackRepository {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, artist, album, path, duration_ms, track_number, year, genre
+                "SELECT id, title, artist, album, path, duration_ms, track_number, year, genre, has_artwork
                  FROM tracks ORDER BY artist, album, track_number, title",
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
@@ -107,7 +117,7 @@ impl TrackRepository for SqliteTrackRepository {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, artist, album, path, duration_ms, track_number, year, genre
+                "SELECT id, title, artist, album, path, duration_ms, track_number, year, genre, has_artwork
                  FROM tracks
                  WHERE lower(title) LIKE ?1 OR lower(artist) LIKE ?1 OR lower(album) LIKE ?1
                  ORDER BY title",
@@ -126,8 +136,8 @@ impl TrackRepository for SqliteTrackRepository {
             .unwrap()
             .execute(
                 "INSERT OR REPLACE INTO tracks
-                 (id, title, artist, album, path, duration_ms, track_number, year, genre)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 (id, title, artist, album, path, duration_ms, track_number, year, genre, has_artwork)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     track.id.0.to_string(),
                     track.title,
@@ -138,6 +148,7 @@ impl TrackRepository for SqliteTrackRepository {
                     track.track_number,
                     track.year,
                     track.genre,
+                    track.has_artwork,
                 ],
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
@@ -152,8 +163,8 @@ impl TrackRepository for SqliteTrackRepository {
         for track in tracks {
             tx.execute(
                 "INSERT OR REPLACE INTO tracks
-                 (id, title, artist, album, path, duration_ms, track_number, year, genre)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 (id, title, artist, album, path, duration_ms, track_number, year, genre, has_artwork)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     track.id.0.to_string(),
                     track.title,
@@ -164,6 +175,7 @@ impl TrackRepository for SqliteTrackRepository {
                     track.track_number,
                     track.year,
                     track.genre,
+                    track.has_artwork,
                 ],
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
@@ -192,5 +204,28 @@ impl TrackRepository for SqliteTrackRepository {
             .query_row("SELECT COUNT(*) FROM tracks", [], |r| r.get(0))
             .map_err(|e| DomainError::Storage(e.to_string()))?;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use domain::entities::track::Track;
+
+    #[test]
+    fn roundtrip_preserves_has_artwork_and_is_idempotent() {
+        let repo = SqliteTrackRepository::open_in_memory().unwrap();
+        let mut t = Track::new("Song", "Artist", "Album", PathBuf::from("/m/song.mp3"));
+        t.id = domain::entities::track::TrackId::from_path(&t.path);
+        t.has_artwork = true;
+
+        let mut repo = repo;
+        repo.save(t.clone()).unwrap();
+        repo.save(t.clone()).unwrap(); // re-save même id => pas de doublon
+
+        let all = repo.find_all().unwrap();
+        assert_eq!(all.len(), 1);
+        assert!(all[0].has_artwork);
+        assert_eq!(all[0].title, "Song");
     }
 }
