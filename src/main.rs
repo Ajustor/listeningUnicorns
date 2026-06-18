@@ -3,16 +3,19 @@ use std::sync::{Arc, RwLock};
 
 use eframe::egui;
 use application::{
+    ports::artwork_port::ArtworkPort,
     ports::audio_port::AudioPort,
     usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase},
 };
 use infrastructure::{
     audio::rodio_player::RodioPlayer,
+    local::artwork_provider::LocalArtworkProvider,
     local::file_scanner::LocalFileScanner,
     local::fs_importer::FsImporter,
     persistence::sqlite_repository::SqliteTrackRepository,
 };
 use presentation::app::MusicPlayerApp;
+use presentation::artwork::ArtworkCache;
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
@@ -50,6 +53,13 @@ fn main() -> eframe::Result<()> {
     let importer = Arc::new(FsImporter::new());
     let library = Arc::new(LibraryUseCase::new(scanner, repository, importer));
 
+    let artwork_provider: Arc<dyn ArtworkPort> = Arc::new(LocalArtworkProvider::new());
+    let artwork = ArtworkCache::new(artwork_provider);
+
+    let library_root = dirs::audio_dir()
+        .unwrap_or_else(|| music_dir.clone())
+        .join("MusicPlayer");
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960.0, 620.0])
@@ -62,7 +72,7 @@ fn main() -> eframe::Result<()> {
         "Music Player",
         options,
         Box::new(move |_cc| -> Box<dyn eframe::App> {
-            Box::new(MusicPlayerApp::new(player, library, music_dir))
+            Box::new(MusicPlayerApp::new(player, library, artwork, music_dir, library_root))
         }),
     )
 }
