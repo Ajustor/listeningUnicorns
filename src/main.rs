@@ -9,6 +9,7 @@ use application::{
 use infrastructure::{
     audio::rodio_player::RodioPlayer,
     local::file_scanner::LocalFileScanner,
+    local::fs_importer::FsImporter,
     persistence::sqlite_repository::SqliteTrackRepository,
 };
 use presentation::app::MusicPlayerApp;
@@ -46,7 +47,8 @@ fn main() -> eframe::Result<()> {
     let audio: Arc<dyn AudioPort> = Arc::new(rodio_player);
 
     let player = Arc::new(RwLock::new(PlayerUseCase::new(audio, repository.clone())));
-    let library = Arc::new(LibraryUseCase::new(scanner, repository));
+    let importer = Arc::new(FsImporter::new());
+    let library = Arc::new(LibraryUseCase::new(scanner, repository, importer));
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
