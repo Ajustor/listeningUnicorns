@@ -6,6 +6,24 @@ use domain::entities::track::TrackId;
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
 use crate::ports::audio_port::AudioPort;
+use rand::Rng;
+
+/// Tire un index aléatoire dans `0..len`, différent de `current` quand c'est possible.
+pub fn pick_random_next(len: usize, current: Option<usize>, rng: &mut impl Rng) -> Option<usize> {
+    match len {
+        0 => None,
+        1 => Some(0),
+        _ => {
+            let cur = current.unwrap_or(usize::MAX);
+            loop {
+                let idx = rng.gen_range(0..len);
+                if idx != cur {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+}
 
 pub struct PlayerUseCase {
     audio: Arc<dyn AudioPort>,
@@ -67,16 +85,37 @@ impl PlayerUseCase {
         Ok(())
     }
 
+    fn select_next_index(&self, wrap: bool) -> Option<usize> {
+        let len = self.queue.len();
+        if len == 0 {
+            return None;
+        }
+        if self.state.shuffle {
+            return pick_random_next(len, self.queue.current_index(), &mut rand::thread_rng());
+        }
+        match self.queue.current_index() {
+            Some(i) if i + 1 < len => Some(i + 1),
+            Some(_) => {
+                if wrap {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+            None => Some(0),
+        }
+    }
+
     pub fn skip_to_next(&mut self) -> Result<(), DomainError> {
-        let maybe_id = if self.state.repeat == RepeatMode::All {
-            self.queue.wrap_next()
-        } else {
-            self.queue.advance()
-        };
-        if let Some(id) = maybe_id {
-            self.play_track(&id)?;
-        } else {
-            self.stop()?;
+        let wrap = self.state.repeat == RepeatMode::All;
+        match self.select_next_index(wrap) {
+            Some(idx) => {
+                self.queue.set_current(idx);
+                if let Some(id) = self.queue.current().cloned() {
+                    self.play_track(&id)?;
+                }
+            }
+            None => self.stop()?,
         }
         Ok(())
     }
@@ -119,6 +158,15 @@ impl PlayerUseCase {
         Ok(())
     }
 
+    /// Remplace la file par `ids` et lance la première piste.
+    pub fn play_ids(&mut self, ids: Vec<TrackId>) -> Result<(), DomainError> {
+        self.queue.replace(ids);
+        if !self.queue.is_empty() {
+            self.play_queue_at(0)?;
+        }
+        Ok(())
+    }
+
     pub fn get_state(&self) -> &PlayerState {
         &self.state
     }
@@ -135,26 +183,23 @@ impl PlayerUseCase {
     }
 
     fn handle_finished(&mut self) -> Result<(), DomainError> {
-        match self.state.repeat {
-            RepeatMode::One => {
-                if let Some(id) = self.state.current_track_id.clone() {
+        if self.state.repeat == RepeatMode::One {
+            if let Some(id) = self.state.current_track_id.clone() {
+                self.play_track(&id)?;
+            }
+            return Ok(());
+        }
+        let wrap = self.state.repeat == RepeatMode::All;
+        match self.select_next_index(wrap) {
+            Some(idx) => {
+                self.queue.set_current(idx);
+                if let Some(id) = self.queue.current().cloned() {
                     self.play_track(&id)?;
                 }
             }
-            RepeatMode::All => {
-                let id = self.queue.wrap_next();
-                if let Some(id) = id {
-                    self.play_track(&id)?;
-                }
-            }
-            RepeatMode::None => {
-                let id = self.queue.advance();
-                if let Some(id) = id {
-                    self.play_track(&id)?;
-                } else {
-                    self.state.status = PlaybackStatus::Stopped;
-                    self.state.current_track_id = None;
-                }
+            None => {
+                self.state.status = PlaybackStatus::Stopped;
+                self.state.current_track_id = None;
             }
         }
         Ok(())
@@ -174,5 +219,29 @@ impl PlayerUseCase {
 
     pub fn queue(&self) -> &Queue {
         &self.queue
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    #[test]
+    fn pick_random_next_avoids_current_and_stays_in_range() {
+        let mut rng = StdRng::seed_from_u64(42);
+        for _ in 0..100 {
+            let idx = pick_random_next(5, Some(2), &mut rng).unwrap();
+            assert!(idx < 5);
+            assert_ne!(idx, 2);
+        }
+    }
+
+    #[test]
+    fn pick_random_next_edge_cases() {
+        let mut rng = StdRng::seed_from_u64(1);
+        assert_eq!(pick_random_next(0, None, &mut rng), None);
+        assert_eq!(pick_random_next(1, Some(0), &mut rng), Some(0));
     }
 }
