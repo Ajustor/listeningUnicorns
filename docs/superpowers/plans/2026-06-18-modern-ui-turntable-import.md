@@ -1421,8 +1421,11 @@ mod tests {
         let uc = LibraryUseCase::new(Arc::new(FakeScanner), repo(), Arc::new(AlwaysExists(importer)));
         let ids = uc.import_playlist(Path::new("/lists/p.m3u")).unwrap();
         assert_eq!(ids.len(), 2);
-        assert_eq!(ids[0], TrackId::from_path(Path::new("/lists/a.mp3")));
-        assert_eq!(ids[1], TrackId::from_path(Path::new("/lists/b.mp3")));
+        // ids dérivés des chemins résolus (relatifs à base) comme dans le code => assertion
+        // indépendante du séparateur de la plateforme (`/` Unix, `\` Windows).
+        let base = Path::new("/lists");
+        assert_eq!(ids[0], TrackId::from_path(&base.join("a.mp3")));
+        assert_eq!(ids[1], TrackId::from_path(&base.join("b.mp3")));
     }
 }
 ```
