@@ -1,0 +1,35 @@
+[workspace]
+members = [
+    ".",
+    "crates/domain",
+    "crates/application",
+    "crates/infrastructure",
+    "crates/presentation",
+]
+resolver = "2"
+
+[package]
+name = "music-player"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "music-player"
+path = "src/main.rs"
+
+[dependencies]
+domain = { path = "crates/domain" }
+application = { path = "crates/application" }
+infrastructure = { path = "crates/infrastructure" }
+presentation = { path = "crates/presentation" }
+eframe = { version = "0.27", features = ["default_fonts", "wgpu"] }
+dirs = "5"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
