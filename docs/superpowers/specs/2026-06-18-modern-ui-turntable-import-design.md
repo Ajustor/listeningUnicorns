@@ -291,3 +291,12 @@ réseau (YouTube/online hors périmètre).
   (variante `Remote` à activer) et par les ports existants ; fera l'objet d'une spec dédiée.
 - Récupération de pochettes en ligne (MusicBrainz / Cover Art Archive).
 - Playlists nommées persistantes, édition de tags, égaliseur.
+
+## 13. Limitations connues (v1, suite à la revue de code)
+
+- **`previous()` en mode shuffle** suit l'ordre d'affichage, pas l'historique réellement
+  joué. La spec (§8.5) ne visait que l'enchaînement *avant* aléatoire ; un véritable
+  historique de lecture (pile) est volontairement reporté à une itération ultérieure.
+- **Cache de pochettes non borné** (`ArtworkCache`) : décision assumée (§5.3) — une entrée
+  par dossier d'album, plafonnée à 512×512. Pour de très grandes bibliothèques, une éviction
+  LRU pourra être ajoutée plus tard.
