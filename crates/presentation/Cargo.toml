@@ -8,6 +8,7 @@ domain = { path = "../domain" }
 application = { path = "../application" }
 eframe = { version = "0.27", features = ["default_fonts", "wgpu"] }
 egui = "0.27"
+egui-phosphor = "0.5"
 log = "0.4"
 rfd = "0.14"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

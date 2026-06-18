@@ -1,5 +1,6 @@
 use eframe::egui::epaint::{Mesh, Vertex};
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, TextureHandle};
+use egui_phosphor::regular;
 
 use crate::theme;
 
@@ -41,7 +42,7 @@ pub fn draw(ui: &egui::Ui, rect: Rect, cover: Option<&TextureHandle>, angle: f32
             painter.text(
                 center,
                 egui::Align2::CENTER_CENTER,
-                "♪",
+                regular::MUSIC_NOTE,
                 egui::FontId::proportional(label_r),
                 theme::TEXT_DIM,
             );

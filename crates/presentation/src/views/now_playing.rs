@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use domain::entities::player_state::PlaybackStatus;
 use eframe::egui::{self, Color32, RichText, Sense, TextureHandle};
+use egui_phosphor::regular;
 
 use crate::action::Action;
 use crate::theme;
@@ -78,19 +79,19 @@ pub fn show(ui: &mut egui::Ui, np: &NowPlaying, actions: &mut Vec<Action>) {
         ui.horizontal(|ui| {
             let pad = ((ui.available_width() - 200.0) / 2.0).max(0.0);
             ui.add_space(pad);
-            if ui.add_sized([48.0, 40.0], egui::Button::new(RichText::new("⏮").size(22.0))).clicked() {
+            if ui.add_sized([48.0, 40.0], egui::Button::new(RichText::new(regular::SKIP_BACK).size(22.0))).clicked() {
                 actions.push(Action::Prev);
             }
-            let play_lbl = if playing { "⏸" } else { "▶" };
+            let play_lbl = if playing { regular::PAUSE } else { regular::PLAY };
             if ui.add_sized([56.0, 44.0], egui::Button::new(RichText::new(play_lbl).size(24.0))).clicked() {
                 actions.push(Action::TogglePlay);
             }
-            if ui.add_sized([48.0, 40.0], egui::Button::new(RichText::new("⏭").size(22.0))).clicked() {
+            if ui.add_sized([48.0, 40.0], egui::Button::new(RichText::new(regular::SKIP_FORWARD).size(22.0))).clicked() {
                 actions.push(Action::Next);
             }
         });
 
-        if ui.button("← Retour à la bibliothèque").clicked() {
+        if ui.button(format!("{}  Bibliothèque", regular::ARROW_LEFT)).clicked() {
             actions.push(Action::Show(crate::action::View::Library));
         }
     });

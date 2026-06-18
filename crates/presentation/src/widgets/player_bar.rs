@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use domain::entities::player_state::{PlaybackStatus, RepeatMode};
 use eframe::egui::{self, Color32, RichText, Sense, TextureHandle};
+use egui_phosphor::regular;
 
 use crate::action::{Action, View};
 use crate::theme;
@@ -39,7 +40,7 @@ pub fn show(ui: &mut egui::Ui, st: &PlayerBarState, actions: &mut Vec<Action>) {
             }
             None => {
                 painter.rect_filled(rect, theme::ROUND, theme::BG_ELEV);
-                painter.text(rect.center(), egui::Align2::CENTER_CENTER, "♪",
+                painter.text(rect.center(), egui::Align2::CENTER_CENTER, regular::MUSIC_NOTE,
                     egui::FontId::proportional(20.0), theme::TEXT_DIM);
             }
         }
@@ -66,25 +67,25 @@ pub fn show(ui: &mut egui::Ui, st: &PlayerBarState, actions: &mut Vec<Action>) {
             if ui.add_sized([90.0, 18.0], egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false)).changed() {
                 actions.push(Action::SetVolume(vol));
             }
-            ui.label(RichText::new("🔊").color(theme::TEXT_DIM));
+            ui.label(RichText::new(regular::SPEAKER_HIGH).color(theme::TEXT_DIM));
             ui.add_space(8.0);
 
             let rep_color = if st.repeat != RepeatMode::None { theme::ACCENT } else { theme::TEXT_DIM };
-            if icon(ui, if st.repeat == RepeatMode::One { "↺" } else { "↻" }, rep_color).clicked() {
+            if icon(ui, if st.repeat == RepeatMode::One { regular::REPEAT_ONCE } else { regular::REPEAT }, rep_color).clicked() {
                 actions.push(Action::CycleRepeat);
             }
-            if icon(ui, "⏭", theme::TEXT).clicked() {
+            if icon(ui, regular::SKIP_FORWARD, theme::TEXT).clicked() {
                 actions.push(Action::Next);
             }
-            let play_lbl = if st.status == PlaybackStatus::Playing { "⏸" } else { "▶" };
+            let play_lbl = if st.status == PlaybackStatus::Playing { regular::PAUSE } else { regular::PLAY };
             if ui.add_sized([36.0, 28.0], egui::Button::new(RichText::new(play_lbl).size(16.0))).clicked() {
                 actions.push(Action::TogglePlay);
             }
-            if icon(ui, "⏮", theme::TEXT).clicked() {
+            if icon(ui, regular::SKIP_BACK, theme::TEXT).clicked() {
                 actions.push(Action::Prev);
             }
             let sh_color = if st.shuffle { theme::ACCENT } else { theme::TEXT_DIM };
-            if icon(ui, "⇄", sh_color).clicked() {
+            if icon(ui, regular::SHUFFLE, sh_color).clicked() {
                 actions.push(Action::ToggleShuffle);
             }
         });

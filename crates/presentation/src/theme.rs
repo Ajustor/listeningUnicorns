@@ -1,4 +1,5 @@
 use eframe::egui::{self, Color32};
+use egui_phosphor;
 
 pub const ACCENT: Color32 = Color32::from_rgb(29, 185, 84);
 pub const TEXT: Color32 = Color32::from_rgb(235, 235, 235);
@@ -13,6 +14,10 @@ pub const ROUND: f32 = 8.0;
 
 /// Applique un style sombre homogène (arrondis, espacements).
 pub fn apply(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    ctx.set_fonts(fonts);
+
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = BG_APP;

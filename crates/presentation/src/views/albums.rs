@@ -1,6 +1,7 @@
 use domain::entities::album::Album;
 use domain::entities::track::TrackId;
 use eframe::egui::{self, Color32, RichText, Sense};
+use egui_phosphor::regular;
 
 use crate::action::Action;
 use crate::artwork::ArtworkCache;
@@ -46,7 +47,7 @@ fn paint_cover(
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "♪",
+                regular::MUSIC_NOTE,
                 egui::FontId::proportional(placeholder_size),
                 theme::TEXT_DIM,
             );
@@ -111,7 +112,7 @@ pub fn detail(
     artwork: &mut ArtworkCache,
     actions: &mut Vec<Action>,
 ) {
-    if ui.button("← Albums").clicked() {
+    if ui.button(format!("{}  Albums", regular::ARROW_LEFT)).clicked() {
         actions.push(Action::CloseAlbum);
     }
     ui.add_space(8.0);
@@ -137,7 +138,7 @@ pub fn detail(
                     .color(theme::TEXT_DIM),
             );
             ui.add_space(6.0);
-            if ui.button("▶  Lire l'album").clicked() {
+            if ui.button(format!("{}  Lire l'album", regular::PLAY)).clicked() {
                 actions.push(Action::PlayTracks {
                     ids: ids.clone(),
                     index: 0,

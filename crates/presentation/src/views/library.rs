@@ -1,6 +1,7 @@
 use domain::entities::album::Album;
 use domain::entities::track::{Track, TrackId};
 use eframe::egui::{self, Color32, Sense};
+use egui_phosphor::regular;
 
 use crate::action::{Action, LibraryMode};
 use crate::artwork::ArtworkCache;
@@ -119,7 +120,7 @@ fn track_list(
                         painter.text(
                             thumb.center(),
                             egui::Align2::CENTER_CENTER,
-                            "♪",
+                            regular::MUSIC_NOTE,
                             egui::FontId::proportional(18.0),
                             theme::TEXT_DIM,
                         );
