@@ -12,3 +12,7 @@ egui-phosphor = "0.5"
 log = "0.4"
 rfd = "0.14"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+souvlaki = "0.7"
+raw-window-handle = "0.6"

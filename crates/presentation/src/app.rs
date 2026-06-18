@@ -15,6 +15,7 @@ use domain::entities::track::TrackOverride;
 
 use crate::action::{Action, LibraryMode, View};
 use crate::artwork::ArtworkCache;
+use crate::media_controls::{MediaAction, MediaBridge};
 use crate::theme;
 use crate::views::{library, now_playing};
 use crate::widgets::{player_bar, sidebar, turntable};
@@ -67,6 +68,13 @@ pub struct MusicPlayerApp {
     task_rx: Option<Receiver<TaskMsg>>,
     busy: bool,
     editing: Option<EditState>,
+    /// Contrôles média OS (touches multimédia + overlay Windows). `None` tant que la
+    /// 1ʳᵉ frame n'a pas fourni le HWND, ou si l'OS refuse / sur Android.
+    media: Option<MediaBridge>,
+    /// `true` une fois la création du `MediaBridge` tentée (ne réessaie pas à chaque frame).
+    media_init_done: bool,
+    /// Dernier `(piste, statut)` publié vers l'overlay OS — pour ne pousser qu'au changement.
+    last_published: (Option<TrackId>, PlaybackStatus),
 }
 
 impl MusicPlayerApp {
@@ -95,6 +103,9 @@ impl MusicPlayerApp {
             task_rx: None,
             busy: false,
             editing: None,
+            media: None,
+            media_init_done: false,
+            last_published: (None, PlaybackStatus::Stopped),
         };
         app.refresh_tracks();
         if app.tracks.is_empty() && default_music_dir.exists() {
@@ -312,7 +323,13 @@ impl LocalFileScannerExts {
 }
 
 impl eframe::App for MusicPlayerApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Contrôles média OS : créés une seule fois, dès que la fenêtre (HWND) existe.
+        if !self.media_init_done {
+            self.media = MediaBridge::from_frame(frame);
+            self.media_init_done = true;
+        }
+
         if self.last_tick.elapsed() > Duration::from_millis(250) {
             self.player.write().unwrap().tick();
             self.last_tick = std::time::Instant::now();
@@ -494,6 +511,36 @@ impl eframe::App for MusicPlayerApp {
         // Application des actions (après rendu)
         for action in actions {
             self.apply(action);
+        }
+
+        // Contrôles média OS : appliquer les événements clavier (▶⏸⏭⏮), comme les actions.
+        if let Some(media) = &mut self.media {
+            for a in media.poll() {
+                let mut p = self.player.write().unwrap();
+                let _ = match a {
+                    MediaAction::Toggle | MediaAction::Play | MediaAction::Pause => {
+                        p.toggle_play_pause()
+                    }
+                    MediaAction::Next => p.skip_to_next(),
+                    MediaAction::Previous => p.previous(),
+                    MediaAction::Stop => p.stop(),
+                };
+            }
+        }
+
+        // Pousser les métadonnées vers l'overlay OS quand la piste ou le statut change.
+        if (current_id.clone(), status) != self.last_published {
+            if let Some(media) = &mut self.media {
+                if let Some(t) = current_track.as_ref() {
+                    media.set_now_playing(
+                        &t.title,
+                        &t.artist,
+                        &t.album,
+                        status == PlaybackStatus::Playing,
+                    );
+                }
+            }
+            self.last_published = (current_id.clone(), status);
         }
 
         if status == PlaybackStatus::Playing && self.view == View::Library {
