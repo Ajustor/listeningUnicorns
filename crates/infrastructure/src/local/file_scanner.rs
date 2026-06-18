@@ -32,6 +32,18 @@ impl LocalFileScanner {
         track
     }
 
+    /// Lit les métadonnées en isolant les paniques : un fichier qui fait paniquer la lecture
+    /// est ignoré (renvoie `None`) au lieu d'avorter tout le scan.
+    fn read_metadata_safe(path: &Path) -> Option<Track> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Self::read_metadata(path))) {
+            Ok(t) => Some(t),
+            Err(_) => {
+                log::warn!("Fichier ignoré (métadonnées illisibles) : {}", path.display());
+                None
+            }
+        }
+    }
+
     fn try_read_lofty(path: &Path) -> Option<Track> {
         use lofty::{Probe, TaggedFileExt, AudioFile, ItemKey};
 
@@ -99,13 +111,23 @@ impl LibraryScannerPort for LocalFileScanner {
         let mut tracks = Vec::new();
         for path in paths {
             if path.is_dir() {
-                for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
-                    if entry.file_type().is_file() && is_audio(entry.path()) {
-                        tracks.push(Self::read_metadata(entry.path()));
+                // On NE jette PAS les erreurs de parcours en silence : on les logge, et on
+                // isole chaque fichier pour qu'une piste illisible n'avorte pas tout le scan.
+                for entry in WalkDir::new(path) {
+                    match entry {
+                        Ok(e) if e.file_type().is_file() && is_audio(e.path()) => {
+                            if let Some(t) = Self::read_metadata_safe(e.path()) {
+                                tracks.push(t);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) => log::warn!("Entrée ignorée pendant le scan : {err}"),
                     }
                 }
             } else if path.is_file() && is_audio(path) {
-                tracks.push(Self::read_metadata(path));
+                if let Some(t) = Self::read_metadata_safe(path) {
+                    tracks.push(t);
+                }
             }
         }
         Ok(tracks)
@@ -136,5 +158,19 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].title, "tune");
         assert_eq!(tracks[0].id, domain::entities::track::TrackId::from_path(&file));
+    }
+
+    #[test]
+    fn scan_paths_recurses_into_nested_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("artist").join("album").join("disc1");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(dir.path().join("artist").join("album").join("01.mp3"), b"x").unwrap();
+        std::fs::write(deep.join("02.mp3"), b"x").unwrap();
+        std::fs::write(deep.join("cover.jpg"), b"x").unwrap(); // non-audio : ignoré
+
+        let scanner = LocalFileScanner::new();
+        let tracks = scanner.scan_paths(&[dir.path().to_path_buf()]).unwrap();
+        assert_eq!(tracks.len(), 2, "fichiers audio imbriqués trouvés récursivement");
     }
 }

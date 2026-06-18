@@ -98,7 +98,14 @@ impl MusicPlayerApp {
         self.busy = true;
         self.scan_status = label.to_string();
         thread::spawn(move || {
-            let _ = tx.send(f(lib));
+            // Une panique du worker (ex. fichier illisible) ne doit pas laisser l'UI bloquée
+            // sur « Analyse en cours… » : on la convertit en statut d'erreur visible.
+            let msg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(lib)))
+                .unwrap_or_else(|_| TaskMsg {
+                    status: "Erreur : analyse interrompue".to_string(),
+                    play: None,
+                });
+            let _ = tx.send(msg);
         });
     }
 
@@ -260,6 +267,7 @@ impl eframe::App for MusicPlayerApp {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.task_rx = None;
                     self.busy = false;
+                    self.scan_status = "Analyse interrompue (erreur inattendue)".to_string();
                 }
             }
         }
