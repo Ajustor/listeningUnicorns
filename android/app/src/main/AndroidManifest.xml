@@ -12,10 +12,14 @@
         android:hardwareAccelerated="true"
         android:allowBackup="true">
 
+        <!-- Application 100% native (Rust/eframe) : NativeActivity + nom de la lib .so. -->
         <activity
-            android:name=".MainActivity"
+            android:name="android.app.NativeActivity"
             android:exported="true"
             android:configChanges="orientation|screenSize|keyboardHidden">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="music_player_android" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

@@ -60,4 +60,7 @@ task buildRust {
     }
 }
 
+// La compilation native (cargo-ndk) doit précéder l'empaquetage.
+preBuild.dependsOn buildRust
+
 dependencies {}
