@@ -9,7 +9,7 @@ use application::{
 use infrastructure::{
     audio::rodio_player::RodioPlayer,
     local::file_scanner::LocalFileScanner,
-    persistence::in_memory_repository::InMemoryTrackRepository,
+    persistence::sqlite_repository::SqliteTrackRepository,
 };
 use presentation::app::MusicPlayerApp;
 
@@ -20,8 +20,17 @@ fn main() -> eframe::Result<()> {
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let data_dir = dirs::data_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("music-player");
+    std::fs::create_dir_all(&data_dir).ok();
+    let db_path = data_dir.join("library.db");
+
     let repository: Arc<RwLock<dyn domain::repositories::track_repository::TrackRepository>> =
-        Arc::new(RwLock::new(InMemoryTrackRepository::new()));
+        Arc::new(RwLock::new(
+            SqliteTrackRepository::open(&db_path).expect("ouverture base de données"),
+        ));
 
     let scanner = Arc::new(LocalFileScanner::new());
 

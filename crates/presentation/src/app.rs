@@ -41,8 +41,9 @@ impl MusicPlayerApp {
             scan_status: String::new(),
             last_tick: std::time::Instant::now(),
         };
-        if default_music_dir.exists() {
-            app.do_scan();
+        app.refresh_tracks(); // recharge la bibliothèque persistée
+        if app.tracks.is_empty() && default_music_dir.exists() {
+            app.do_scan(); // premier lancement : scan du dossier par défaut
         }
         app
     }
