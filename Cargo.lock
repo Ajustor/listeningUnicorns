@@ -3368,6 +3368,7 @@ dependencies = [
  "infrastructure",
  "log",
  "presentation",
+ "winit",
 ]
 
 [[package]]

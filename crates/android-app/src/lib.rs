@@ -62,7 +62,7 @@ mod android {
     }
 
     #[no_mangle]
-    fn android_main(app: eframe::android_activity::AndroidApp) {
+    fn android_main(app: winit::platform::android::activity::AndroidApp) {
         use android_logger::Config;
         android_logger::init_once(Config::default().with_max_level(log::LevelFilter::Info));
 
@@ -109,8 +109,13 @@ mod android {
         // Android n'active pas la feature `youtube` : aucune source distante.
         let remote: Option<Arc<dyn application::ports::remote_source_port::RemoteSourcePort>> = None;
 
+        // eframe 0.27 n'a pas de champ `android_app` : on passe l'AndroidApp à winit
+        // via le hook `event_loop_builder` (with_android_app).
         let options = eframe::NativeOptions {
-            android_app: Some(app),
+            event_loop_builder: Some(Box::new(move |builder| {
+                use winit::platform::android::EventLoopBuilderExtAndroid;
+                builder.with_android_app(app);
+            })),
             ..Default::default()
         };
 
