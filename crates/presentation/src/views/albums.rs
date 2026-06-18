@@ -116,6 +116,15 @@ pub fn grid(
                             }
                             ui.close_menu();
                         }
+                        if ui.button("Supprimer l'album").clicked() {
+                            let ids: Vec<TrackId> =
+                                album.tracks.iter().map(|t| t.id.clone()).collect();
+                            actions.push(Action::RequestDelete {
+                                ids,
+                                label: album.title.clone(),
+                            });
+                            ui.close_menu();
+                        }
                     });
                 }
             });
@@ -230,6 +239,13 @@ pub fn detail(
                         if let Some(dir) = t.path.parent() {
                             actions.push(Action::PickAlbumCover(dir.to_path_buf()));
                         }
+                        ui.close_menu();
+                    }
+                    if ui.button("Supprimer").clicked() {
+                        actions.push(Action::RequestDelete {
+                            ids: vec![t.id.clone()],
+                            label: t.title.clone(),
+                        });
                         ui.close_menu();
                     }
                 });

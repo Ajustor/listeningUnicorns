@@ -55,6 +55,9 @@ impl SqliteTrackRepository {
                     track_number INTEGER,
                     year         INTEGER,
                     genre        TEXT
+                );
+                CREATE TABLE IF NOT EXISTS excluded (
+                    track_id TEXT PRIMARY KEY
                 );",
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
@@ -104,7 +107,7 @@ impl TrackRepository for SqliteTrackRepository {
                         COALESCE(o.genre,  t.genre),
                         t.has_artwork
                  FROM tracks t LEFT JOIN overrides o ON o.track_id = t.id
-                 WHERE t.id = ?1",
+                 WHERE t.id = ?1 AND t.id NOT IN (SELECT track_id FROM excluded)",
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
         let mut rows = stmt
@@ -129,6 +132,7 @@ impl TrackRepository for SqliteTrackRepository {
                         COALESCE(o.genre,  t.genre),
                         t.has_artwork
                  FROM tracks t LEFT JOIN overrides o ON o.track_id = t.id
+                 WHERE t.id NOT IN (SELECT track_id FROM excluded)
                  ORDER BY COALESCE(o.artist,t.artist), COALESCE(o.album,t.album), COALESCE(o.track_number,t.track_number), COALESCE(o.title,t.title)",
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
@@ -154,7 +158,8 @@ impl TrackRepository for SqliteTrackRepository {
                         COALESCE(o.genre,  t.genre),
                         t.has_artwork
                  FROM tracks t LEFT JOIN overrides o ON o.track_id = t.id
-                 WHERE lower(COALESCE(o.title,t.title)) LIKE ?1 OR lower(COALESCE(o.artist,t.artist)) LIKE ?1 OR lower(COALESCE(o.album,t.album)) LIKE ?1
+                 WHERE (lower(COALESCE(o.title,t.title)) LIKE ?1 OR lower(COALESCE(o.artist,t.artist)) LIKE ?1 OR lower(COALESCE(o.album,t.album)) LIKE ?1)
+                       AND t.id NOT IN (SELECT track_id FROM excluded)
                  ORDER BY COALESCE(o.title,t.title)",
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
@@ -261,6 +266,18 @@ impl TrackRepository for SqliteTrackRepository {
             .map_err(|e| DomainError::Storage(e.to_string()))?;
         Ok(())
     }
+
+    fn exclude(&mut self, id: &TrackId) -> Result<(), DomainError> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR IGNORE INTO excluded (track_id) VALUES (?1)",
+                params![id.0.to_string()],
+            )
+            .map_err(|e| DomainError::Storage(e.to_string()))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -305,6 +322,32 @@ mod tests {
             repo.find_by_id(&t.id).unwrap().unwrap().title,
             "Edited",
             "l'override survit"
+        );
+    }
+
+    #[test]
+    fn exclude_hides_track_and_survives_resave() {
+        let mut repo = SqliteTrackRepository::open_in_memory().unwrap();
+        let mut t = Track::new("Song", "Artist", "Album", PathBuf::from("/m/del.mp3"));
+        t.id = domain::entities::track::TrackId::from_path(&t.path);
+        repo.save(t.clone()).unwrap();
+        assert!(repo.find_by_id(&t.id).unwrap().is_some());
+
+        repo.exclude(&t.id).unwrap();
+        assert!(repo.find_by_id(&t.id).unwrap().is_none(), "masquée par id");
+        assert!(
+            !repo.find_all().unwrap().iter().any(|x| x.id == t.id),
+            "absente de find_all"
+        );
+
+        repo.save(t.clone()).unwrap(); // re-scan/re-save de la base
+        assert!(
+            repo.find_by_id(&t.id).unwrap().is_none(),
+            "l'exclusion survit au re-save"
+        );
+        assert!(
+            !repo.find_all().unwrap().iter().any(|x| x.id == t.id),
+            "toujours absente après re-save"
         );
     }
 }

@@ -177,5 +177,12 @@ fn track_context_menu(resp: &egui::Response, track: &Track, idx: usize, actions:
             }
             ui.close_menu();
         }
+        if ui.button("Supprimer").clicked() {
+            actions.push(Action::RequestDelete {
+                ids: vec![track.id.clone()],
+                label: track.title.clone(),
+            });
+            ui.close_menu();
+        }
     });
 }

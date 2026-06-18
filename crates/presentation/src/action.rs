@@ -42,6 +42,10 @@ pub enum Action {
     EditAlbum(String),
     PickAlbumCover(std::path::PathBuf),
     SaveOverride { ids: Vec<TrackId>, ov: TrackOverride },
+    /// Demande la confirmation de suppression durable (non destructive) de pistes.
+    RequestDelete { ids: Vec<TrackId>, label: String },
+    /// Supprime durablement les pistes de la bibliothèque (liste d'exclusion).
+    DeleteTracks(Vec<TrackId>),
     /// Lance une recherche YouTube Music (exécutée en thread de fond).
     YtSearch(String),
     /// Joue le résultat YouTube à l'index donné (téléchargé puis lu en thread de fond).

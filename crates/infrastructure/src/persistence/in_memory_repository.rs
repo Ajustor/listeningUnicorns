@@ -1,12 +1,13 @@
 use domain::entities::track::{Track, TrackId, TrackOverride};
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// In-memory store. Fast for < 100 k tracks; swap for SqliteRepository for persistence.
 pub struct InMemoryTrackRepository {
     tracks: HashMap<TrackId, Track>,
     overrides: HashMap<TrackId, TrackOverride>,
+    excluded: HashSet<TrackId>,
 }
 
 impl InMemoryTrackRepository {
@@ -14,6 +15,7 @@ impl InMemoryTrackRepository {
         Self {
             tracks: HashMap::new(),
             overrides: HashMap::new(),
+            excluded: HashSet::new(),
         }
     }
 }
@@ -51,6 +53,9 @@ impl Default for InMemoryTrackRepository {
 
 impl TrackRepository for InMemoryTrackRepository {
     fn find_by_id(&self, id: &TrackId) -> Result<Option<Track>, DomainError> {
+        if self.excluded.contains(id) {
+            return Ok(None);
+        }
         Ok(self
             .tracks
             .get(id)
@@ -62,6 +67,7 @@ impl TrackRepository for InMemoryTrackRepository {
         let mut tracks: Vec<Track> = self
             .tracks
             .values()
+            .filter(|t| !self.excluded.contains(&t.id))
             .cloned()
             .map(|t| {
                 let id = t.id.clone();
@@ -87,6 +93,7 @@ impl TrackRepository for InMemoryTrackRepository {
         let mut tracks: Vec<Track> = self
             .tracks
             .values()
+            .filter(|t| !self.excluded.contains(&t.id))
             .cloned()
             .map(|t| {
                 let id = t.id.clone();
@@ -127,6 +134,11 @@ impl TrackRepository for InMemoryTrackRepository {
         self.overrides.insert(id.clone(), ov);
         Ok(())
     }
+
+    fn exclude(&mut self, id: &TrackId) -> Result<(), DomainError> {
+        self.excluded.insert(id.clone());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -154,6 +166,32 @@ mod tests {
             repo.find_by_id(&t.id).unwrap().unwrap().title,
             "Edited",
             "l'override survit"
+        );
+    }
+
+    #[test]
+    fn exclude_hides_track_and_survives_resave() {
+        let mut repo = InMemoryTrackRepository::new();
+        let mut t = Track::new("Song", "Artist", "Album", PathBuf::from("/m/del.mp3"));
+        t.id = domain::entities::track::TrackId::from_path(&t.path);
+        repo.save(t.clone()).unwrap();
+        assert!(repo.find_by_id(&t.id).unwrap().is_some());
+
+        repo.exclude(&t.id).unwrap();
+        assert!(repo.find_by_id(&t.id).unwrap().is_none(), "masquée par id");
+        assert!(
+            !repo.find_all().unwrap().iter().any(|x| x.id == t.id),
+            "absente de find_all"
+        );
+
+        repo.save(t.clone()).unwrap(); // re-scan/re-save de la base
+        assert!(
+            repo.find_by_id(&t.id).unwrap().is_none(),
+            "l'exclusion survit au re-save"
+        );
+        assert!(
+            !repo.find_all().unwrap().iter().any(|x| x.id == t.id),
+            "toujours absente après re-save"
         );
     }
 }

@@ -52,6 +52,12 @@ struct EditState {
     heading: String,
 }
 
+/// Confirmation de suppression durable (clic droit → « Supprimer »).
+struct ConfirmDelete {
+    ids: Vec<TrackId>,
+    label: String,
+}
+
 /// `None` si la chaîne (après trim) est vide, `Some(valeur)` sinon.
 fn non_empty(s: String) -> Option<String> {
     let s = s.trim();
@@ -81,6 +87,8 @@ pub struct MusicPlayerApp {
     task_rx: Option<Receiver<TaskMsg>>,
     busy: bool,
     editing: Option<EditState>,
+    /// Boîte de confirmation de suppression durable (`None` = aucune en attente).
+    confirm_delete: Option<ConfirmDelete>,
     /// Contrôles média OS (touches multimédia + overlay Windows). `None` tant que la
     /// 1ʳᵉ frame n'a pas fourni le HWND, ou si l'OS refuse / sur Android.
     media: Option<MediaBridge>,
@@ -131,6 +139,7 @@ impl MusicPlayerApp {
             task_rx: None,
             busy: false,
             editing: None,
+            confirm_delete: None,
             media: None,
             media_init_done: false,
             last_published: (None, PlaybackStatus::Stopped),
@@ -401,6 +410,19 @@ impl MusicPlayerApp {
                 let _ = self.library.update_album_info(&ids, ov); // 1 ou N ids
                 self.refresh_tracks();
             }
+            Action::RequestDelete { ids, label } => {
+                self.confirm_delete = Some(ConfirmDelete { ids, label });
+            }
+            Action::DeleteTracks(ids) => {
+                let _ = self.library.delete_tracks(&ids);
+                self.refresh_tracks();
+                // L'album ouvert peut avoir disparu après suppression de toutes ses pistes.
+                if let Some(title) = self.selected_album.clone() {
+                    if !self.albums.iter().any(|a| a.title == title) {
+                        self.selected_album = None;
+                    }
+                }
+            }
             Action::YtSearch(q) => {
                 self.yt_query = q.clone();
                 self.spawn_yt_search(q);
@@ -670,6 +692,39 @@ impl eframe::App for MusicPlayerApp {
             }
         } else if !keep_open || cancel {
             self.editing = None;
+        }
+
+        // Fenêtre de confirmation de suppression durable (clic droit → « Supprimer »).
+        let mut del_keep_open = true;
+        let mut del_confirm = false;
+        let mut del_cancel = false;
+        if let Some(cd) = &self.confirm_delete {
+            egui::Window::new("Supprimer de la bibliothèque")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut del_keep_open)
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Supprimer « {} » de la bibliothèque ? Le fichier est conservé.",
+                        cd.label
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Supprimer").clicked() {
+                            del_confirm = true;
+                        }
+                        if ui.button("Annuler").clicked() {
+                            del_cancel = true;
+                        }
+                    });
+                });
+        }
+        if del_confirm {
+            if let Some(cd) = self.confirm_delete.take() {
+                actions.push(Action::DeleteTracks(cd.ids));
+            }
+        } else if !del_keep_open || del_cancel {
+            self.confirm_delete = None;
         }
 
         // Application des actions (après rendu)

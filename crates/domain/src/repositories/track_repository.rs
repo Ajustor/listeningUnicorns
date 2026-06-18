@@ -11,4 +11,7 @@ pub trait TrackRepository: Send + Sync {
     fn count(&self) -> Result<usize, DomainError>;
     /// Enregistre/maj la surcharge non destructive d'une piste.
     fn set_override(&mut self, id: &TrackId, ov: TrackOverride) -> Result<(), DomainError>;
+    /// Masque durablement une piste à la lecture (sans supprimer le fichier ni la ligne `tracks`).
+    /// L'exclusion survit à un re-scan/re-save de la piste de base.
+    fn exclude(&mut self, id: &TrackId) -> Result<(), DomainError>;
 }

@@ -41,6 +41,16 @@ impl LibraryUseCase {
         Ok(())
     }
 
+    /// Supprime durablement des pistes de la bibliothèque (liste d'exclusion appliquée à la
+    /// lecture). Non destructif : les fichiers sont conservés et l'exclusion survit à un re-scan.
+    pub fn delete_tracks(&self, ids: &[TrackId]) -> Result<(), DomainError> {
+        let mut repo = self.repository.write().unwrap();
+        for id in ids {
+            repo.exclude(id)?;
+        }
+        Ok(())
+    }
+
     /// Copie une image comme pochette d'album (clé dérivée du dossier de l'album).
     pub fn set_album_cover(&self, album_dir: &Path, source_image: &Path) -> Result<(), DomainError> {
         self.importer.ensure_dir(&self.covers_dir)?;
@@ -188,7 +198,7 @@ mod tests {
     use crate::ports::library_port::LibraryScannerPort;
     use domain::entities::track::{Track, TrackId, TrackOverride};
     use domain::repositories::track_repository::TrackRepository;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
@@ -253,6 +263,7 @@ mod tests {
         struct MemRepo {
             map: HashMap<TrackId, T>,
             overrides: HashMap<TrackId, TrackOverride>,
+            excluded: HashSet<TrackId>,
         }
         impl MemRepo {
             fn apply(&self, mut t: T) -> T {
@@ -281,10 +292,19 @@ mod tests {
         }
         impl TrackRepository for MemRepo {
             fn find_by_id(&self, id: &TrackId) -> Result<Option<T>, DomainError> {
+                if self.excluded.contains(id) {
+                    return Ok(None);
+                }
                 Ok(self.map.get(id).cloned().map(|t| self.apply(t)))
             }
             fn find_all(&self) -> Result<Vec<T>, DomainError> {
-                Ok(self.map.values().cloned().map(|t| self.apply(t)).collect())
+                Ok(self
+                    .map
+                    .values()
+                    .filter(|t| !self.excluded.contains(&t.id))
+                    .cloned()
+                    .map(|t| self.apply(t))
+                    .collect())
             }
             fn search(&self, _q: &str) -> Result<Vec<T>, DomainError> {
                 Ok(vec![])
@@ -308,6 +328,10 @@ mod tests {
             }
             fn set_override(&mut self, id: &TrackId, ov: TrackOverride) -> Result<(), DomainError> {
                 self.overrides.insert(id.clone(), ov);
+                Ok(())
+            }
+            fn exclude(&mut self, id: &TrackId) -> Result<(), DomainError> {
+                self.excluded.insert(id.clone());
                 Ok(())
             }
         }
@@ -463,6 +487,41 @@ mod tests {
         let all = uc.get_all_tracks().unwrap();
         assert_eq!(all.len(), 2);
         assert!(all.iter().all(|t| t.album == "X"), "album surchargé pour les 2 pistes");
+    }
+
+    #[test]
+    fn delete_tracks_excludes_and_survives_resave() {
+        let repository = repo();
+        let importer = Arc::new(FakeImporter::default());
+        let uc = LibraryUseCase::new(
+            Arc::new(FakeScanner),
+            repository.clone(),
+            importer,
+            PathBuf::from("/covers"),
+        );
+
+        let mut a = Track::new("Song A", "Artist", "Album", PathBuf::from("/m/a.mp3"));
+        a.id = TrackId::from_path(&a.path);
+        let mut b = Track::new("Song B", "Artist", "Album", PathBuf::from("/m/b.mp3"));
+        b.id = TrackId::from_path(&b.path);
+        {
+            let mut r = repository.write().unwrap();
+            r.save(a.clone()).unwrap();
+            r.save(b.clone()).unwrap();
+        }
+
+        uc.delete_tracks(&[a.id.clone()]).unwrap();
+        let all = uc.get_all_tracks().unwrap();
+        assert_eq!(all.len(), 1, "une piste masquée");
+        assert!(all.iter().all(|t| t.id != a.id), "la piste supprimée est absente");
+
+        // Re-save de la base (simule un re-scan) : l'exclusion doit survivre.
+        repository.write().unwrap().save(a.clone()).unwrap();
+        let all = uc.get_all_tracks().unwrap();
+        assert!(
+            all.iter().all(|t| t.id != a.id),
+            "l'exclusion survit au re-scan"
+        );
     }
 
     #[test]
