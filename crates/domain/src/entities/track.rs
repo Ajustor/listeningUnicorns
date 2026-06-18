@@ -58,6 +58,18 @@ fn default_source() -> TrackSource {
     TrackSource::Local(PathBuf::new())
 }
 
+/// Surcharge non destructive des métadonnées d'une piste (appliquée à la lecture).
+/// `None` = garder la valeur de base ; `Some` = valeur affichée.
+#[derive(Debug, Clone, Default)]
+pub struct TrackOverride {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub track_number: Option<u32>,
+    pub year: Option<u32>,
+    pub genre: Option<String>,
+}
+
 impl Track {
     pub fn new(
         title: impl Into<String>,

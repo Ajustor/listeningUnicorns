@@ -1,4 +1,4 @@
-use crate::entities::track::{Track, TrackId};
+use crate::entities::track::{Track, TrackId, TrackOverride};
 use crate::errors::DomainError;
 
 pub trait TrackRepository: Send + Sync {
@@ -9,4 +9,6 @@ pub trait TrackRepository: Send + Sync {
     fn save_many(&mut self, tracks: Vec<Track>) -> Result<(), DomainError>;
     fn delete(&mut self, id: &TrackId) -> Result<(), DomainError>;
     fn count(&self) -> Result<usize, DomainError>;
+    /// Enregistre/maj la surcharge non destructive d'une piste.
+    fn set_override(&mut self, id: &TrackId, ov: TrackOverride) -> Result<(), DomainError>;
 }

@@ -30,6 +30,7 @@ fn main() -> eframe::Result<()> {
         .join("music-player");
     std::fs::create_dir_all(&data_dir).ok();
     let db_path = data_dir.join("library.db");
+    let covers_dir = data_dir.join("covers");
 
     let repository: Arc<RwLock<dyn domain::repositories::track_repository::TrackRepository>> =
         Arc::new(RwLock::new(
@@ -51,9 +52,9 @@ fn main() -> eframe::Result<()> {
 
     let player = Arc::new(RwLock::new(PlayerUseCase::new(audio, repository.clone())));
     let importer = Arc::new(FsImporter::new());
-    let library = Arc::new(LibraryUseCase::new(scanner, repository, importer));
+    let library = Arc::new(LibraryUseCase::new(scanner, repository, importer, covers_dir.clone()));
 
-    let artwork_provider: Arc<dyn ArtworkPort> = Arc::new(LocalArtworkProvider::new());
+    let artwork_provider: Arc<dyn ArtworkPort> = Arc::new(LocalArtworkProvider::new(covers_dir));
     let artwork = ArtworkCache::new(artwork_provider);
 
     let library_root = dirs::audio_dir()

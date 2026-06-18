@@ -30,11 +30,13 @@ pub fn find_cover_file(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-pub struct LocalArtworkProvider;
+pub struct LocalArtworkProvider {
+    covers_dir: PathBuf,
+}
 
 impl LocalArtworkProvider {
-    pub fn new() -> Self {
-        Self
+    pub fn new(covers_dir: PathBuf) -> Self {
+        Self { covers_dir }
     }
 
     fn embedded(path: &Path) -> Option<Vec<u8>> {
@@ -45,14 +47,16 @@ impl LocalArtworkProvider {
     }
 }
 
-impl Default for LocalArtworkProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ArtworkPort for LocalArtworkProvider {
     fn load(&self, track: &Track) -> Option<ArtworkData> {
+        // Override de pochette d'album : prioritaire sur l'embarqué/voisin.
+        if let Some(parent) = track.path.parent() {
+            let key = domain::entities::track::TrackId::from_path(parent).to_string();
+            let candidate = self.covers_dir.join(&key);
+            if let Ok(bytes) = std::fs::read(&candidate) {
+                return Some(ArtworkData { bytes });
+            }
+        }
         if let Some(bytes) = Self::embedded(&track.path) {
             return Some(ArtworkData { bytes });
         }

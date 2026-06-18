@@ -1,4 +1,4 @@
-use domain::entities::track::{Track, TrackId, TrackSource};
+use domain::entities::track::{Track, TrackId, TrackOverride, TrackSource};
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
 use rusqlite::{params, Connection};
@@ -46,7 +46,16 @@ impl SqliteTrackRepository {
                     has_artwork  INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
-                CREATE INDEX IF NOT EXISTS idx_tracks_album  ON tracks(album);",
+                CREATE INDEX IF NOT EXISTS idx_tracks_album  ON tracks(album);
+                CREATE TABLE IF NOT EXISTS overrides (
+                    track_id     TEXT PRIMARY KEY,
+                    title        TEXT,
+                    artist       TEXT,
+                    album        TEXT,
+                    track_number INTEGER,
+                    year         INTEGER,
+                    genre        TEXT
+                );",
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
         // Migration idempotente pour bases pré-existantes ; échoue si déjà présente => ignoré.
@@ -85,8 +94,17 @@ impl TrackRepository for SqliteTrackRepository {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, artist, album, path, duration_ms, track_number, year, genre, has_artwork
-                 FROM tracks WHERE id = ?1",
+                "SELECT t.id,
+                        COALESCE(o.title,  t.title),
+                        COALESCE(o.artist, t.artist),
+                        COALESCE(o.album,  t.album),
+                        t.path, t.duration_ms,
+                        COALESCE(o.track_number, t.track_number),
+                        COALESCE(o.year,   t.year),
+                        COALESCE(o.genre,  t.genre),
+                        t.has_artwork
+                 FROM tracks t LEFT JOIN overrides o ON o.track_id = t.id
+                 WHERE t.id = ?1",
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
         let mut rows = stmt
@@ -101,8 +119,17 @@ impl TrackRepository for SqliteTrackRepository {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, artist, album, path, duration_ms, track_number, year, genre, has_artwork
-                 FROM tracks ORDER BY artist, album, track_number, title",
+                "SELECT t.id,
+                        COALESCE(o.title,  t.title),
+                        COALESCE(o.artist, t.artist),
+                        COALESCE(o.album,  t.album),
+                        t.path, t.duration_ms,
+                        COALESCE(o.track_number, t.track_number),
+                        COALESCE(o.year,   t.year),
+                        COALESCE(o.genre,  t.genre),
+                        t.has_artwork
+                 FROM tracks t LEFT JOIN overrides o ON o.track_id = t.id
+                 ORDER BY COALESCE(o.artist,t.artist), COALESCE(o.album,t.album), COALESCE(o.track_number,t.track_number), COALESCE(o.title,t.title)",
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
         let tracks: rusqlite::Result<Vec<Track>> = stmt
@@ -117,10 +144,18 @@ impl TrackRepository for SqliteTrackRepository {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, artist, album, path, duration_ms, track_number, year, genre, has_artwork
-                 FROM tracks
-                 WHERE lower(title) LIKE ?1 OR lower(artist) LIKE ?1 OR lower(album) LIKE ?1
-                 ORDER BY title",
+                "SELECT t.id,
+                        COALESCE(o.title,  t.title),
+                        COALESCE(o.artist, t.artist),
+                        COALESCE(o.album,  t.album),
+                        t.path, t.duration_ms,
+                        COALESCE(o.track_number, t.track_number),
+                        COALESCE(o.year,   t.year),
+                        COALESCE(o.genre,  t.genre),
+                        t.has_artwork
+                 FROM tracks t LEFT JOIN overrides o ON o.track_id = t.id
+                 WHERE lower(COALESCE(o.title,t.title)) LIKE ?1 OR lower(COALESCE(o.artist,t.artist)) LIKE ?1 OR lower(COALESCE(o.album,t.album)) LIKE ?1
+                 ORDER BY COALESCE(o.title,t.title)",
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
         let tracks: rusqlite::Result<Vec<Track>> = stmt
@@ -205,6 +240,27 @@ impl TrackRepository for SqliteTrackRepository {
             .map_err(|e| DomainError::Storage(e.to_string()))?;
         Ok(n)
     }
+
+    fn set_override(&mut self, id: &TrackId, ov: TrackOverride) -> Result<(), DomainError> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO overrides (track_id, title, artist, album, track_number, year, genre)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    id.0.to_string(),
+                    ov.title,
+                    ov.artist,
+                    ov.album,
+                    ov.track_number,
+                    ov.year,
+                    ov.genre
+                ],
+            )
+            .map_err(|e| DomainError::Storage(e.to_string()))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -227,5 +283,28 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert!(all[0].has_artwork);
         assert_eq!(all[0].title, "Song");
+    }
+
+    #[test]
+    fn override_overrides_at_read_and_survives_resave() {
+        let mut repo = SqliteTrackRepository::open_in_memory().unwrap();
+        let mut t = Track::new("Base", "BaseArtist", "BaseAlbum", PathBuf::from("/m/x.mp3"));
+        t.id = domain::entities::track::TrackId::from_path(&t.path);
+        repo.save(t.clone()).unwrap();
+        repo.set_override(
+            &t.id,
+            domain::entities::track::TrackOverride {
+                title: Some("Edited".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(repo.find_by_id(&t.id).unwrap().unwrap().title, "Edited");
+        repo.save(t.clone()).unwrap(); // re-scan/re-save de la base
+        assert_eq!(
+            repo.find_by_id(&t.id).unwrap().unwrap().title,
+            "Edited",
+            "l'override survit"
+        );
     }
 }

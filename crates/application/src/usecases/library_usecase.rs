@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use domain::entities::album::Album;
-use domain::entities::track::{Track, TrackId, TrackSource};
+use domain::entities::track::{Track, TrackId, TrackOverride, TrackSource};
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
 use crate::albums::group_albums;
@@ -14,6 +14,7 @@ pub struct LibraryUseCase {
     scanner: Arc<dyn LibraryScannerPort>,
     repository: Arc<RwLock<dyn TrackRepository>>,
     importer: Arc<dyn FileImportPort>,
+    covers_dir: PathBuf,
 }
 
 impl LibraryUseCase {
@@ -21,8 +22,30 @@ impl LibraryUseCase {
         scanner: Arc<dyn LibraryScannerPort>,
         repository: Arc<RwLock<dyn TrackRepository>>,
         importer: Arc<dyn FileImportPort>,
+        covers_dir: PathBuf,
     ) -> Self {
-        Self { scanner, repository, importer }
+        Self { scanner, repository, importer, covers_dir }
+    }
+
+    /// Surcharge non destructive d'une piste (appliquée à la lecture).
+    pub fn update_track_info(&self, id: &TrackId, ov: TrackOverride) -> Result<(), DomainError> {
+        self.repository.write().unwrap().set_override(id, ov)
+    }
+
+    /// Applique la même surcharge à plusieurs pistes (toutes les pistes d'un album).
+    pub fn update_album_info(&self, ids: &[TrackId], ov: TrackOverride) -> Result<(), DomainError> {
+        let mut repo = self.repository.write().unwrap();
+        for id in ids {
+            repo.set_override(id, ov.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Copie une image comme pochette d'album (clé dérivée du dossier de l'album).
+    pub fn set_album_cover(&self, album_dir: &Path, source_image: &Path) -> Result<(), DomainError> {
+        self.importer.ensure_dir(&self.covers_dir)?;
+        let key = TrackId::from_path(album_dir).to_string();
+        self.importer.copy_file(source_image, &self.covers_dir.join(key))
     }
 
     pub fn scan_and_index(&self, path: &Path) -> Result<usize, DomainError> {
@@ -163,7 +186,7 @@ mod tests {
     use super::*;
     use crate::ports::file_import_port::FileImportPort;
     use crate::ports::library_port::LibraryScannerPort;
-    use domain::entities::track::{Track, TrackId};
+    use domain::entities::track::{Track, TrackId, TrackOverride};
     use domain::repositories::track_repository::TrackRepository;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -229,13 +252,39 @@ mod tests {
         #[derive(Default)]
         struct MemRepo {
             map: HashMap<TrackId, T>,
+            overrides: HashMap<TrackId, TrackOverride>,
+        }
+        impl MemRepo {
+            fn apply(&self, mut t: T) -> T {
+                if let Some(o) = self.overrides.get(&t.id) {
+                    if let Some(v) = &o.title {
+                        t.title = v.clone();
+                    }
+                    if let Some(v) = &o.artist {
+                        t.artist = v.clone();
+                    }
+                    if let Some(v) = &o.album {
+                        t.album = v.clone();
+                    }
+                    if o.track_number.is_some() {
+                        t.track_number = o.track_number;
+                    }
+                    if o.year.is_some() {
+                        t.year = o.year;
+                    }
+                    if let Some(v) = &o.genre {
+                        t.genre = Some(v.clone());
+                    }
+                }
+                t
+            }
         }
         impl TrackRepository for MemRepo {
             fn find_by_id(&self, id: &TrackId) -> Result<Option<T>, DomainError> {
-                Ok(self.map.get(id).cloned())
+                Ok(self.map.get(id).cloned().map(|t| self.apply(t)))
             }
             fn find_all(&self) -> Result<Vec<T>, DomainError> {
-                Ok(self.map.values().cloned().collect())
+                Ok(self.map.values().cloned().map(|t| self.apply(t)).collect())
             }
             fn search(&self, _q: &str) -> Result<Vec<T>, DomainError> {
                 Ok(vec![])
@@ -257,6 +306,10 @@ mod tests {
             fn count(&self) -> Result<usize, DomainError> {
                 Ok(self.map.len())
             }
+            fn set_override(&mut self, id: &TrackId, ov: TrackOverride) -> Result<(), DomainError> {
+                self.overrides.insert(id.clone(), ov);
+                Ok(())
+            }
         }
         Arc::new(RwLock::new(MemRepo::default()))
     }
@@ -264,7 +317,12 @@ mod tests {
     #[test]
     fn import_into_library_copies_and_indexes() {
         let importer = Arc::new(FakeImporter::default());
-        let uc = LibraryUseCase::new(Arc::new(FakeScanner), repo(), importer.clone());
+        let uc = LibraryUseCase::new(
+            Arc::new(FakeScanner),
+            repo(),
+            importer.clone(),
+            PathBuf::from("/covers"),
+        );
         let n = uc
             .import_into_library(&[PathBuf::from("/src/Song.mp3")], Path::new("/lib"))
             .unwrap();
@@ -306,7 +364,12 @@ mod tests {
                 self.0.find_cover_in(dir)
             }
         }
-        let uc = LibraryUseCase::new(Arc::new(FakeScanner), repo(), Arc::new(AlwaysExists(importer)));
+        let uc = LibraryUseCase::new(
+            Arc::new(FakeScanner),
+            repo(),
+            Arc::new(AlwaysExists(importer)),
+            PathBuf::from("/covers"),
+        );
         let (ids, not_found) = uc.import_playlist(Path::new("/lists/p.m3u")).unwrap();
         assert_eq!(not_found, 0);
         assert_eq!(ids.len(), 2);
@@ -341,7 +404,12 @@ mod tests {
             cover: Some(PathBuf::from("/src/Best Of/cover.jpg")),
             ..Default::default()
         });
-        let uc = LibraryUseCase::new(Arc::new(TwoTrackScanner), repo(), importer.clone());
+        let uc = LibraryUseCase::new(
+            Arc::new(TwoTrackScanner),
+            repo(),
+            importer.clone(),
+            PathBuf::from("/covers"),
+        );
 
         let n = uc
             .import_folder_as_album(Path::new("/src/Best Of"), Path::new("/lib"))
@@ -363,5 +431,59 @@ mod tests {
             audio.iter().all(|(_, to)| to.to_string_lossy().contains("Best Of")),
             "copiés sous l'album 'Best Of'"
         );
+    }
+
+    #[test]
+    fn update_album_info_applies_to_all_tracks() {
+        let repository = repo();
+        let importer = Arc::new(FakeImporter::default());
+        let uc = LibraryUseCase::new(
+            Arc::new(FakeScanner),
+            repository.clone(),
+            importer,
+            PathBuf::from("/covers"),
+        );
+
+        let mut a = Track::new("Song A", "Artist", "OldAlbum", PathBuf::from("/m/a.mp3"));
+        a.id = TrackId::from_path(&a.path);
+        let mut b = Track::new("Song B", "Artist", "OldAlbum", PathBuf::from("/m/b.mp3"));
+        b.id = TrackId::from_path(&b.path);
+        {
+            let mut r = repository.write().unwrap();
+            r.save(a.clone()).unwrap();
+            r.save(b.clone()).unwrap();
+        }
+
+        let ov = TrackOverride {
+            album: Some("X".into()),
+            ..Default::default()
+        };
+        uc.update_album_info(&[a.id.clone(), b.id.clone()], ov).unwrap();
+
+        let all = uc.get_all_tracks().unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|t| t.album == "X"), "album surchargé pour les 2 pistes");
+    }
+
+    #[test]
+    fn set_album_cover_copies_to_covers_dir() {
+        let importer = Arc::new(FakeImporter::default());
+        let uc = LibraryUseCase::new(
+            Arc::new(FakeScanner),
+            repo(),
+            importer.clone(),
+            PathBuf::from("/covers"),
+        );
+
+        let album_dir = Path::new("/m/Best Of");
+        let source = Path::new("/pictures/art.jpg");
+        uc.set_album_cover(album_dir, source).unwrap();
+
+        let key = TrackId::from_path(album_dir).to_string();
+        let expected_dest = PathBuf::from("/covers").join(key);
+        let copies = importer.copies.lock().unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].0, source.to_path_buf());
+        assert_eq!(copies[0].1, expected_dest);
     }
 }

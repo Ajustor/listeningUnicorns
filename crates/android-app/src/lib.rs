@@ -69,6 +69,7 @@ mod android {
             .internal_data_path()
             .unwrap_or_else(|| PathBuf::from("/data/local/tmp/music-player"));
         std::fs::create_dir_all(&data_dir).ok();
+        let covers_dir = data_dir.join("covers");
 
         let repository: Arc<RwLock<dyn domain::repositories::track_repository::TrackRepository>> =
             Arc::new(RwLock::new(
@@ -93,9 +94,9 @@ mod android {
 
         let player = Arc::new(RwLock::new(PlayerUseCase::new(audio, repository.clone())));
         let importer = Arc::new(FsImporter::new());
-        let library = Arc::new(LibraryUseCase::new(scanner, repository, importer));
+        let library = Arc::new(LibraryUseCase::new(scanner, repository, importer, covers_dir.clone()));
 
-        let artwork_provider: Arc<dyn ArtworkPort> = Arc::new(LocalArtworkProvider::new());
+        let artwork_provider: Arc<dyn ArtworkPort> = Arc::new(LocalArtworkProvider::new(covers_dir));
         let artwork = ArtworkCache::new(artwork_provider);
 
         let music_dir = PathBuf::from("/sdcard/Music");
