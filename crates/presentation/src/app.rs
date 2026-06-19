@@ -275,7 +275,9 @@ impl MusicPlayerApp {
                 let _ = self.player.write().unwrap().previous();
             }
             Action::Seek(p) => {
-                let _ = self.player.write().unwrap().seek(p);
+                if let Err(e) = self.player.write().unwrap().seek(p) {
+                    self.scan_status = format!("Déplacement impossible : {e}");
+                }
             }
             Action::SetVolume(v) => {
                 let _ = self.player.write().unwrap().set_volume(v);
@@ -531,46 +533,70 @@ impl eframe::App for MusicPlayerApp {
 
         let mut actions: Vec<Action> = Vec::new();
 
-        // Sidebar
-        egui::SidePanel::left("sidebar")
-            .resizable(false)
-            .exact_width(210.0)
-            .frame(egui::Frame::none().fill(theme::BG_SIDEBAR).inner_margin(Margin::same(12.0)))
-            .show(ctx, |ui| {
-                sidebar::show(
-                    ui,
-                    self.view,
-                    &self.scan_status,
-                    self.busy,
-                    self.remote.is_some(),
-                    &mut actions,
-                );
-            });
+        // Navigation : sidebar large sur desktop/tablette, barre compacte en haut sur écran
+        // étroit (mobile). screen_rect() est en points (échelle déjà appliquée).
+        let narrow = ctx.screen_rect().width() < 600.0;
+        if narrow {
+            egui::TopBottomPanel::top("topnav")
+                .frame(
+                    egui::Frame::none()
+                        .fill(theme::BG_SIDEBAR)
+                        .inner_margin(Margin::symmetric(10.0, 8.0)),
+                )
+                .show(ctx, |ui| {
+                    sidebar::show_compact(
+                        ui,
+                        self.view,
+                        &self.scan_status,
+                        self.busy,
+                        self.remote.is_some(),
+                        &mut actions,
+                    );
+                });
+        } else {
+            egui::SidePanel::left("sidebar")
+                .resizable(false)
+                .exact_width(210.0)
+                .frame(egui::Frame::none().fill(theme::BG_SIDEBAR).inner_margin(Margin::same(12.0)))
+                .show(ctx, |ui| {
+                    sidebar::show(
+                        ui,
+                        self.view,
+                        &self.scan_status,
+                        self.busy,
+                        self.remote.is_some(),
+                        &mut actions,
+                    );
+                });
+        }
 
-        // Barre de lecture (bas)
-        let bar_state = player_bar::PlayerBarState {
-            status,
-            title: current_track
-                .as_ref()
-                .map(|t| (t.title.clone(), format!("{} — {}", t.artist, t.album))),
-            cover: cover.clone(),
-            position,
-            duration: total_dur,
-            volume,
-            shuffle,
-            repeat,
-        };
-        egui::TopBottomPanel::bottom("player_bar")
-            .frame(egui::Frame::none().fill(theme::BG_PANEL).inner_margin(Margin {
-                left: 16.0,
-                right: 16.0,
-                top: 8.0,
-                bottom: 8.0,
-            }))
-            .min_height(96.0)
-            .show(ctx, |ui| {
-                player_bar::show(ui, &bar_state, &mut actions);
-            });
+        // Barre de lecture (bas) — masquée en vue « En lecture » : le grand lecteur (disque)
+        // a ses propres contrôles + volume, le mini-lecteur du bas ferait doublon.
+        if self.view != View::NowPlaying {
+            let bar_state = player_bar::PlayerBarState {
+                status,
+                title: current_track
+                    .as_ref()
+                    .map(|t| (t.title.clone(), format!("{} — {}", t.artist, t.album))),
+                cover: cover.clone(),
+                position,
+                duration: total_dur,
+                volume,
+                shuffle,
+                repeat,
+            };
+            egui::TopBottomPanel::bottom("player_bar")
+                .frame(egui::Frame::none().fill(theme::BG_PANEL).inner_margin(Margin {
+                    left: 16.0,
+                    right: 16.0,
+                    top: 8.0,
+                    bottom: 8.0,
+                }))
+                .min_height(96.0)
+                .show(ctx, |ui| {
+                    player_bar::show(ui, &bar_state, &mut actions);
+                });
+        }
 
         // Vue centrale
         egui::CentralPanel::default()
@@ -602,6 +628,7 @@ impl eframe::App for MusicPlayerApp {
                         position,
                         duration: total_dur,
                         angle: self.turntable_angle,
+                        volume,
                     };
                     now_playing::show(ui, &np, &mut actions);
                 }

@@ -15,6 +15,7 @@ pub struct NowPlaying {
     pub position: Duration,
     pub duration: Duration,
     pub angle: f32,
+    pub volume: f32,
 }
 
 fn fmt(d: Duration) -> String {
@@ -39,11 +40,13 @@ pub fn show(ui: &mut egui::Ui, np: &NowPlaying, actions: &mut Vec<Action>) {
     const SP_AFTER_DISC: f32 = 26.0;
     const SP_AFTER_TITLE: f32 = 24.0;
     const SP_AFTER_BAR: f32 = 26.0;
-    const SP_AFTER_CTRL: f32 = 18.0;
+    const SP_AFTER_CTRL: f32 = 20.0;
+    const SP_AFTER_VOL: f32 = 16.0;
     // Hauteurs estimées des éléments texte/contrôles.
     let titles_h = 30.0 + 4.0 + 22.0; // titre + interligne + sous-titre (idem état vide)
     let bar_h = 18.0;
     let ctrl_h = 64.0;
+    let vol_h = 18.0;
     let back_h = 30.0;
     // egui insère un item_spacing.y entre CHAQUE élément empilé : on l'ajoute pour un
     // centrage réellement optique (sinon le bloc remonte d'environ 6 px par interstice).
@@ -56,8 +59,10 @@ pub fn show(ui: &mut egui::Ui, np: &NowPlaying, actions: &mut Vec<Action>) {
         + SP_AFTER_BAR
         + ctrl_h
         + SP_AFTER_CTRL
+        + vol_h
+        + SP_AFTER_VOL
         + back_h
-        + isp * 8.0;
+        + isp * 10.0;
 
     // Marge haute pour centrer verticalement (jamais collé tout en haut).
     let top_pad = ((avail_h - block_h) * 0.5).max(8.0);
@@ -139,6 +144,11 @@ pub fn show(ui: &mut egui::Ui, np: &NowPlaying, actions: &mut Vec<Action>) {
         });
 
         ui.add_space(SP_AFTER_CTRL);
+
+        // Réglage du volume (la barre du bas est masquée dans cette vue).
+        volume_control(ui, np.volume, actions);
+
+        ui.add_space(SP_AFTER_VOL);
 
         // Retour bibliothèque, discret (sans cadre).
         if ui
@@ -225,6 +235,75 @@ fn progress_bar(ui: &mut egui::Ui, np: &NowPlaying, width: f32, actions: &mut Ve
 
 /// Bouton « saut » circulaire discret (précédent / suivant), assorti au bouton play central.
 /// Un fond rond apparaît au survol => affordance claire, sans encombrer l'état au repos.
+/// Réglage du volume sur l'écran lecteur : icône haut-parleur (selon le niveau) + piste pilule
+/// avec remplissage accent et pastille au survol/glisser (même langage que la barre de
+/// progression). Clic/glisser → `Action::SetVolume(0..1)`.
+fn volume_control(ui: &mut egui::Ui, volume: f32, actions: &mut Vec<Action>) {
+    let v = volume.clamp(0.0, 1.0);
+    let glyph = if v <= 0.001 {
+        regular::SPEAKER_X
+    } else if v < 0.5 {
+        regular::SPEAKER_LOW
+    } else {
+        regular::SPEAKER_HIGH
+    };
+    let icon_w = 22.0;
+    let gap = 8.0;
+    let slider_w = 170.0;
+    let total = icon_w + gap + slider_w;
+
+    ui.horizontal(|ui| {
+        let pad = ((ui.available_width() - total) * 0.5).max(0.0);
+        ui.add_space(pad);
+
+        // Icône haut-parleur (indicateur de niveau).
+        let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_w, 18.0), Sense::hover());
+        ui.painter_at(ir).text(
+            ir.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            egui::FontId::proportional(16.0),
+            theme::TEXT_DIM,
+        );
+        ui.add_space(gap);
+
+        // Piste interactive (pilule).
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(slider_w, 18.0), Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        let track_h = 6.0;
+        let track = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), track_h));
+        let pill = egui::Rounding::same(track_h * 0.5);
+        painter.rect_filled(track, pill, theme::BG_ELEV);
+
+        let filled_w = track.width() * v;
+        if filled_w > 0.5 {
+            painter.rect_filled(
+                egui::Rect::from_min_size(track.min, egui::vec2(filled_w.max(track_h), track_h)),
+                pill,
+                theme::ACCENT,
+            );
+        }
+
+        if resp.hovered() || resp.dragged() {
+            let knob_r = 7.0;
+            let knob_x =
+                (track.left() + filled_w).clamp(track.left() + knob_r, track.right() - knob_r);
+            let kc = egui::pos2(knob_x, track.center().y);
+            painter.circle_filled(kc, knob_r + 3.0, theme::ACCENT.gamma_multiply(0.25));
+            painter.circle_filled(kc, knob_r, theme::TEXT);
+            painter.circle_stroke(kc, knob_r, egui::Stroke::new(1.0, theme::ACCENT));
+        }
+
+        if resp.clicked() || resp.dragged() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let nv = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
+                actions.push(Action::SetVolume(nv));
+            }
+        }
+    });
+}
+
 fn skip_button(ui: &mut egui::Ui, glyph: &str, diameter: f32, row_h: f32) -> egui::Response {
     // Hauteur de boîte = hauteur de la rangée (= bouton play) : dans une rangée horizontale egui
     // ne recentre pas les items déjà posés quand un item plus grand l'agrandit. Des hauteurs

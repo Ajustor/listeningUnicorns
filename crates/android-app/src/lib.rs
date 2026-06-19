@@ -109,6 +109,11 @@ mod android {
         // Android n'active pas la feature `youtube` : aucune source distante.
         let remote: Option<Arc<dyn application::ports::remote_source_port::RemoteSourcePort>> = None;
 
+        // Échelle de l'UI : winit/eframe peut rapporter un facteur d'échelle erroné sur Android
+        // (résultat : interface minuscule). On force le pixels_per_point canonique d'Android,
+        // soit densité_dpi / 160 (la conversion standard dp→px ; 160 dpi = 1×).
+        let ppp = (app.config().density().unwrap_or(160) as f32 / 160.0).clamp(1.0, 4.0);
+
         // eframe 0.27 n'a pas de champ `android_app` : on passe l'AndroidApp à winit
         // via le hook `event_loop_builder` (with_android_app).
         let options = eframe::NativeOptions {
@@ -124,6 +129,8 @@ mod android {
             options,
             Box::new(move |cc| -> Box<dyn eframe::App> {
                 presentation::theme::apply(&cc.egui_ctx);
+                // Applique l'échelle calculée depuis la densité écran (cf. `ppp` ci-dessus).
+                cc.egui_ctx.set_pixels_per_point(ppp);
                 Box::new(MusicPlayerApp::new(
                     player,
                     library,
