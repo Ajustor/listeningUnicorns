@@ -31,6 +31,14 @@ android {
     }
 }
 
+// Tag d'hôte du NDK (sous-dossier des toolchains prebuilt).
+def ndkHostTag = {
+    def os = System.getProperty('os.name').toLowerCase()
+    if (os.contains('windows')) return 'windows-x86_64'
+    if (os.contains('mac') || os.contains('darwin')) return 'darwin-x86_64'
+    return 'linux-x86_64'
+}()
+
 // Task to build Rust libraries for Android
 task buildRust {
     doLast {
@@ -39,6 +47,10 @@ task buildRust {
             'aarch64-linux-android': 'arm64-v8a',
             'x86_64-linux-android': 'x86_64'
         ]
+
+        // libc++_shared.so vit dans le sysroot du NDK, indexé par triplet.
+        def ndkDir = android.ndkDirectory
+        def sysrootLib = "${ndkDir}/toolchains/llvm/prebuilt/${ndkHostTag}/sysroot/usr/lib"
 
         targets.each { target ->
             exec {
@@ -56,6 +68,19 @@ task buildRust {
             copy {
                 from "../../target/${target}/release/libmusic_player_android.so"
                 into libDir
+            }
+
+            // rodio/cpal (oboe) est lié à libc++_shared.so (feature cpal-shared-stdcxx) :
+            // sans cette lib dans l'APK, le chargement de la .so échoue et l'app ne démarre pas.
+            def libcxx = file("${sysrootLib}/${target}/libc++_shared.so")
+            if (libcxx.exists()) {
+                copy {
+                    from libcxx
+                    into libDir
+                }
+            } else {
+                logger.warn("libc++_shared.so introuvable pour ${target} : ${libcxx} — " +
+                    "l'app risque de planter au lancement. Vérifie ndkVersion / ANDROID_NDK_HOME.")
             }
         }
     }

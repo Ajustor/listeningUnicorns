@@ -1,4 +1,4 @@
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, RichText, Sense};
 use egui_phosphor::regular;
 
 use crate::action::{Action, View};
@@ -33,19 +33,19 @@ pub fn show(
     ui.label(RichText::new("IMPORT").size(11.0).color(theme::TEXT_DIM));
     ui.add_space(4.0);
 
-    if ui.add_enabled(!busy, egui::Button::new(format!("{}  Choisir un dossier…", regular::FOLDER_OPEN))).clicked() {
+    if import_btn(ui, busy, &format!("{}  Choisir un dossier…", regular::FOLDER_OPEN)) {
         actions.push(Action::PickFolderAndScan);
     }
-    if ui.add_enabled(!busy, egui::Button::new(format!("{}  Ajouter des fichiers…", regular::FILE_PLUS))).clicked() {
+    if import_btn(ui, busy, &format!("{}  Ajouter des fichiers…", regular::FILE_PLUS)) {
         actions.push(Action::PickFilesAndAdd);
     }
-    if ui.add_enabled(!busy, egui::Button::new(format!("{}  Importer (copie)…", regular::COPY))).clicked() {
+    if import_btn(ui, busy, &format!("{}  Importer (copie)…", regular::COPY)) {
         actions.push(Action::PickFolderAndImportCopy);
     }
-    if ui.add_enabled(!busy, egui::Button::new(format!("{}  Importer un dossier comme album…", regular::DISC))).clicked() {
+    if import_btn(ui, busy, &format!("{}  Importer comme album…", regular::DISC)) {
         actions.push(Action::PickFolderAsAlbum);
     }
-    if ui.add_enabled(!busy, egui::Button::new(format!("{}  Importer une playlist…", regular::PLAYLIST))).clicked() {
+    if import_btn(ui, busy, &format!("{}  Importer une playlist…", regular::PLAYLIST)) {
         actions.push(Action::PickPlaylist);
     }
 
@@ -65,14 +65,41 @@ pub fn show(
     }
 }
 
+/// Bouton d'import pleine largeur, désactivé pendant une tâche. Renvoie `true` si cliqué.
+fn import_btn(ui: &mut egui::Ui, busy: bool, label: &str) -> bool {
+    let w = ui.available_width();
+    ui.add_enabled(
+        !busy,
+        egui::Button::new(RichText::new(label).size(13.0))
+            .min_size(egui::vec2(w, 32.0)),
+    )
+    .clicked()
+}
+
 fn nav_item(ui: &mut egui::Ui, label: &str, active: bool, mut on_click: impl FnMut()) {
-    let color = if active { theme::ACCENT } else { theme::TEXT };
-    let resp = ui.add(
-        egui::Button::new(RichText::new(label).size(14.0).color(color))
-            .frame(false)
-            .min_size(egui::vec2(180.0, 26.0)),
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::click());
+    let painter = ui.painter_at(rect);
+    if active {
+        painter.rect_filled(rect, theme::ROUND, theme::ACCENT.linear_multiply(0.16));
+    } else if resp.hovered() {
+        painter.rect_filled(rect, theme::ROUND, theme::BG_ROW_HOVER);
+    }
+    let color = if active {
+        theme::ACCENT
+    } else if resp.hovered() {
+        theme::TEXT
+    } else {
+        theme::TEXT_DIM
+    };
+    painter.text(
+        rect.left_center() + egui::vec2(12.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(14.5),
+        color,
     );
     if resp.clicked() {
         on_click();
     }
+    ui.add_space(2.0);
 }

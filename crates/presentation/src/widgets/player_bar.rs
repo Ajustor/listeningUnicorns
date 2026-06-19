@@ -77,8 +77,7 @@ pub fn show(ui: &mut egui::Ui, st: &PlayerBarState, actions: &mut Vec<Action>) {
             if icon(ui, regular::SKIP_FORWARD, theme::TEXT).clicked() {
                 actions.push(Action::Next);
             }
-            let play_lbl = if st.status == PlaybackStatus::Playing { regular::PAUSE } else { regular::PLAY };
-            if ui.add_sized([36.0, 28.0], egui::Button::new(RichText::new(play_lbl).size(16.0))).clicked() {
+            if play_button(ui, st.status == PlaybackStatus::Playing, 34.0).clicked() {
                 actions.push(Action::TogglePlay);
             }
             if icon(ui, regular::SKIP_BACK, theme::TEXT).clicked() {
@@ -118,6 +117,44 @@ pub fn show(ui: &mut egui::Ui, st: &PlayerBarState, actions: &mut Vec<Action>) {
     });
 }
 
+/// Bouton-icône de la barre, à HAUTEUR FIXE (= bouton play 34 px) pour que tous les contrôles
+/// de transport s'alignent verticalement sur le cercle vert (sinon les boutons texte, plus
+/// courts, flottaient au-dessus). Survol : éclaircit (et garde le vert sur les icônes actives).
 fn icon(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(label).size(16.0).color(color)).frame(false))
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 34.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let c = if resp.hovered() {
+            if color == theme::ACCENT { theme::ACCENT_HOVER } else { theme::TEXT }
+        } else {
+            color
+        };
+        ui.painter_at(rect).text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(17.0),
+            c,
+        );
+    }
+    resp
+}
+
+/// Bouton lecture/pause circulaire rempli à l'accent (style « disque »).
+pub fn play_button(ui: &mut egui::Ui, playing: bool, diameter: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(diameter, diameter), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        let fill = if resp.hovered() { theme::ACCENT_HOVER } else { theme::ACCENT };
+        let r = diameter * 0.5 + if resp.hovered() { 1.0 } else { 0.0 };
+        painter.circle_filled(rect.center(), r, fill);
+        let glyph = if playing { regular::PAUSE } else { regular::PLAY };
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            egui::FontId::proportional(diameter * 0.5),
+            Color32::from_rgb(8, 10, 9),
+        );
+    }
+    resp
 }

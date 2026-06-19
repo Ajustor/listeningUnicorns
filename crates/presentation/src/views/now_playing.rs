@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use domain::entities::player_state::PlaybackStatus;
-use eframe::egui::{self, Color32, RichText, Sense, TextureHandle};
+use eframe::egui::{self, RichText, Sense, TextureHandle};
 use egui_phosphor::regular;
 
 use crate::action::Action;
@@ -23,81 +23,226 @@ fn fmt(d: Duration) -> String {
 }
 
 pub fn show(ui: &mut egui::Ui, np: &NowPlaying, actions: &mut Vec<Action>) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(16.0);
+    let playing = np.status == PlaybackStatus::Playing;
+    let angle = np.angle;
 
-        // Platine
-        let side = ui.available_width().min(360.0);
+    // ── Géométrie ────────────────────────────────────────────────────────────────
+    // On calcule d'abord le côté du disque et la hauteur estimée du bloc complet
+    // (disque + titres + barre + contrôles + retour), pour CENTRER verticalement
+    // (vertical_centered ne centre qu'en horizontal) et peindre le halo SOUS le bloc.
+    let avail_w = ui.available_width();
+    let avail_h = ui.available_height();
+    // Disque : grand mais borné par la largeur ET la hauteur dispo (jamais d'overflow).
+    let side = avail_w.min(340.0).min(avail_h * 0.46).max(160.0);
+
+    // Espacements verticaux du bloc (réutilisés pour l'estimation de hauteur).
+    const SP_AFTER_DISC: f32 = 26.0;
+    const SP_AFTER_TITLE: f32 = 24.0;
+    const SP_AFTER_BAR: f32 = 26.0;
+    const SP_AFTER_CTRL: f32 = 18.0;
+    // Hauteurs estimées des éléments texte/contrôles.
+    let titles_h = 30.0 + 4.0 + 22.0; // titre + interligne + sous-titre (idem état vide)
+    let bar_h = 18.0;
+    let ctrl_h = 64.0;
+    let back_h = 30.0;
+    // egui insère un item_spacing.y entre CHAQUE élément empilé : on l'ajoute pour un
+    // centrage réellement optique (sinon le bloc remonte d'environ 6 px par interstice).
+    let isp = ui.spacing().item_spacing.y;
+    let block_h = side
+        + SP_AFTER_DISC
+        + titles_h
+        + SP_AFTER_TITLE
+        + bar_h
+        + SP_AFTER_BAR
+        + ctrl_h
+        + SP_AFTER_CTRL
+        + back_h
+        + isp * 8.0;
+
+    // Marge haute pour centrer verticalement (jamais collé tout en haut).
+    let top_pad = ((avail_h - block_h) * 0.5).max(8.0);
+
+    // ── Halo ambiant en fond ──────────────────────────────────────────────────────
+    // Rempli toute la zone et descend vers le bas : l'espace autour du disque n'est plus
+    // du noir mort mais un dégradé teinté accent. Centré légèrement sous le disque pour
+    // habiter aussi le bas (titres/contrôles). Doux au repos, présent en lecture.
+    let area = ui.max_rect();
+    let glow_center = egui::pos2(area.center().x, area.top() + top_pad + side * 0.70);
+    let intensity = if playing { 1.0 } else { 0.5 };
+    turntable::draw_ambient(ui, area, glow_center, intensity);
+
+    // ── Bloc centré ───────────────────────────────────────────────────────────────
+    ui.vertical_centered(|ui| {
+        ui.add_space(top_pad);
+
+        // Platine (vinyle + pochette tournante).
         let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), Sense::hover());
-        let playing = np.status == PlaybackStatus::Playing;
-        let angle = np.angle;
         turntable::draw(ui, rect, np.cover.as_ref(), angle, playing);
 
-        ui.add_space(16.0);
+        ui.add_space(SP_AFTER_DISC);
+
+        // Titres, ou état vide élégant (deux lignes, même rythme vertical).
         match &np.title {
             Some((t, artist, album)) => {
-                ui.label(RichText::new(t).size(22.0).strong().color(theme::TEXT));
-                ui.label(RichText::new(format!("{artist} — {album}")).size(14.0).color(theme::TEXT_DIM));
+                ui.label(RichText::new(t).size(24.0).strong().color(theme::TEXT));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("{artist} — {album}"))
+                        .size(14.0)
+                        .color(theme::TEXT_DIM),
+                );
             }
             None => {
-                ui.label(RichText::new("Aucune piste en cours").size(18.0).color(theme::TEXT_DIM));
+                ui.label(
+                    RichText::new("Aucune piste en cours")
+                        .size(20.0)
+                        .strong()
+                        .color(theme::TEXT),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Choisissez un morceau dans la bibliothèque")
+                        .size(13.0)
+                        .color(theme::TEXT_DIM),
+                );
             }
         }
 
-        ui.add_space(16.0);
-        // Progression
-        let bar_w = side;
-        ui.horizontal(|ui| {
-            let pad = ((ui.available_width() - bar_w) / 2.0).max(0.0);
-            ui.add_space(pad);
-            ui.label(RichText::new(fmt(np.position)).size(12.0).color(theme::TEXT_DIM));
-            let avail = bar_w - 90.0;
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail, 8.0), Sense::click_and_drag());
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 4.0, Color32::from_rgb(70, 70, 70));
-            let dur = np.duration.as_secs_f32().max(1.0);
-            let ratio = (np.position.as_secs_f32() / dur).clamp(0.0, 1.0);
-            let filled = rect.width() * ratio;
-            if filled > 0.0 {
-                painter.rect_filled(
-                    egui::Rect::from_min_size(rect.min, egui::vec2(filled, rect.height())),
-                    4.0,
-                    theme::ACCENT,
-                );
-            }
-            if resp.clicked() || resp.dragged() {
-                if let Some(p) = resp.interact_pointer_pos() {
-                    let r = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                    actions.push(Action::Seek(Duration::from_secs_f32(r * dur)));
-                }
-            }
-            ui.label(RichText::new(fmt(np.duration)).size(12.0).color(theme::TEXT_DIM));
-        });
+        ui.add_space(SP_AFTER_TITLE);
 
-        ui.add_space(16.0);
-        // Gros contrôles
+        // Barre de progression (largeur alignée sur le disque).
+        progress_bar(ui, np, side, actions);
+
+        ui.add_space(SP_AFTER_BAR);
+
+        // Contrôles centrés : précédent / lecture-pause (helper partagé) / suivant.
+        let play_d = 64.0;
+        let skip_d = 48.0;
+        let gap = 18.0;
+        let group_w = play_d + 2.0 * skip_d + 2.0 * gap;
         ui.horizontal(|ui| {
-            let pad = ((ui.available_width() - 200.0) / 2.0).max(0.0);
+            let pad = ((ui.available_width() - group_w) * 0.5).max(0.0);
             ui.add_space(pad);
-            if ui.add_sized([48.0, 40.0], egui::Button::new(RichText::new(regular::SKIP_BACK).size(22.0))).clicked() {
+
+            if skip_button(ui, regular::SKIP_BACK, skip_d, play_d).clicked() {
                 actions.push(Action::Prev);
             }
-            let play_lbl = if playing { regular::PAUSE } else { regular::PLAY };
-            if ui.add_sized([56.0, 44.0], egui::Button::new(RichText::new(play_lbl).size(24.0))).clicked() {
+            ui.add_space(gap);
+            // Bouton vert circulaire lecture/pause — helper partagé (contrat).
+            if crate::widgets::player_bar::play_button(ui, playing, play_d).clicked() {
                 actions.push(Action::TogglePlay);
             }
-            if ui.add_sized([48.0, 40.0], egui::Button::new(RichText::new(regular::SKIP_FORWARD).size(22.0))).clicked() {
+            ui.add_space(gap);
+            if skip_button(ui, regular::SKIP_FORWARD, skip_d, play_d).clicked() {
                 actions.push(Action::Next);
             }
         });
 
-        if ui.button(format!("{}  Bibliothèque", regular::ARROW_LEFT)).clicked() {
+        ui.add_space(SP_AFTER_CTRL);
+
+        // Retour bibliothèque, discret (sans cadre).
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(format!("{}  Bibliothèque", regular::ARROW_LEFT))
+                        .size(13.0)
+                        .color(theme::TEXT_DIM),
+                )
+                .frame(false),
+            )
+            .clicked()
+        {
             actions.push(Action::Show(crate::action::View::Library));
         }
     });
 
-    // Animation fluide pendant la lecture
-    if np.status == PlaybackStatus::Playing {
+    // Animation fluide pendant la lecture (rotation du disque + halo vivant).
+    if playing {
         ui.ctx().request_repaint();
     }
+}
+
+/// Barre de progression : temps écoulé | piste pilule arrondie (rail + remplissage accent
+/// + pastille déplaçable, visible au survol/drag) | durée totale. Largeur totale ≈ `width`.
+fn progress_bar(ui: &mut egui::Ui, np: &NowPlaying, width: f32, actions: &mut Vec<Action>) {
+    let dur = np.duration.as_secs_f32().max(1.0);
+    let ratio = (np.position.as_secs_f32() / dur).clamp(0.0, 1.0);
+
+    ui.horizontal(|ui| {
+        // Centre la rangée de largeur fixe dans l'espace dispo.
+        let pad = ((ui.available_width() - width) * 0.5).max(0.0);
+        ui.add_space(pad);
+
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.label(RichText::new(fmt(np.position)).size(12.0).color(theme::TEXT_DIM));
+
+        // Piste interactive. On réserve un peu de hauteur pour la pastille au survol.
+        let track_w = (width - 96.0).max(40.0);
+        let h = 16.0;
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(track_w, h), Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+
+        // Rail : pilule arrondie centrée verticalement.
+        let track_h = 6.0;
+        let track = egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), track_h));
+        let pill = egui::Rounding::same(track_h * 0.5);
+        painter.rect_filled(track, pill, theme::BG_ELEV);
+
+        // Remplissage accent (au moins la hauteur du rail pour que la calotte ronde apparaisse).
+        let filled_w = track.width() * ratio;
+        if filled_w > 0.5 {
+            painter.rect_filled(
+                egui::Rect::from_min_size(track.min, egui::vec2(filled_w.max(track_h), track_h)),
+                pill,
+                theme::ACCENT,
+            );
+        }
+
+        // Pastille au point de lecture, visible au survol/drag (état au repos épuré).
+        let hot = resp.hovered() || resp.dragged();
+        if hot {
+            let knob_r = 7.0;
+            // Clamp pour que la pastille ne déborde jamais des extrémités du rail.
+            let knob_x = (track.left() + filled_w).clamp(track.left() + knob_r, track.right() - knob_r);
+            let knob_c = egui::pos2(knob_x, track.center().y);
+            painter.circle_filled(knob_c, knob_r + 3.0, theme::ACCENT.gamma_multiply(0.25));
+            painter.circle_filled(knob_c, knob_r, theme::TEXT);
+            painter.circle_stroke(knob_c, knob_r, egui::Stroke::new(1.0, theme::ACCENT));
+        }
+
+        // Seek au clic / drag.
+        if resp.clicked() || resp.dragged() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let rr = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
+                actions.push(Action::Seek(Duration::from_secs_f32(rr * dur)));
+            }
+        }
+
+        ui.label(RichText::new(fmt(np.duration)).size(12.0).color(theme::TEXT_DIM));
+    });
+}
+
+/// Bouton « saut » circulaire discret (précédent / suivant), assorti au bouton play central.
+/// Un fond rond apparaît au survol => affordance claire, sans encombrer l'état au repos.
+fn skip_button(ui: &mut egui::Ui, glyph: &str, diameter: f32, row_h: f32) -> egui::Response {
+    // Hauteur de boîte = hauteur de la rangée (= bouton play) : dans une rangée horizontale egui
+    // ne recentre pas les items déjà posés quand un item plus grand l'agrandit. Des hauteurs
+    // identiques garantissent un alignement vertical parfait des trois contrôles.
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(diameter, row_h), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        if resp.hovered() {
+            painter.circle_filled(rect.center(), diameter * 0.5, theme::BG_ELEV);
+        }
+        let col = if resp.hovered() { theme::TEXT } else { theme::TEXT_DIM };
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            egui::FontId::proportional(22.0),
+            col,
+        );
+    }
+    resp
 }
