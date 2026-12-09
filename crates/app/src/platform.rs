@@ -59,6 +59,55 @@ pub fn request_storage() -> bool {
     }
 }
 
+/// Audio focus changes reported by Android, oldest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    /// Focus is back after a transient loss.
+    Gain,
+    /// Another app took over for good: pause.
+    Loss,
+    /// A call or a short sound: pause, resume on `Gain`.
+    LossTransient,
+    /// A notification: lower the volume, restore on `Gain`.
+    Duck,
+    /// Headphones unplugged: pause.
+    Noisy,
+}
+
+static FOCUS: Mutex<Vec<Focus>> = Mutex::new(Vec::new());
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn push_focus(change: i32) {
+    // android.media.AudioManager.AUDIOFOCUS_* values.
+    let f = match change {
+        1 => Focus::Gain,
+        -1 => Focus::Loss,
+        -2 => Focus::LossTransient,
+        -3 => Focus::Duck,
+        100 => Focus::Noisy,
+        _ => return,
+    };
+    FOCUS.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+    if let Some(w) = WAKER.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        w();
+    }
+}
+
+pub fn take_focus_events() -> Vec<Focus> {
+    std::mem::take(&mut *FOCUS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Asks Android to pause the other players while this one plays.
+pub fn request_audio_focus() {
+    #[cfg(target_os = "android")]
+    android::call("requestAudioFocus");
+}
+
+pub fn abandon_audio_focus() {
+    #[cfg(target_os = "android")]
+    android::call("abandonAudioFocus");
+}
+
 /// Opens the app's page in Android's settings.
 pub fn open_app_settings() -> bool {
     #[cfg(target_os = "android")]
@@ -135,6 +184,15 @@ mod android {
         granted: jboolean,
     ) {
         super::set_access(granted != 0);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_ajustor_musicplayer_MusicActivity_nativeAudioFocus(
+        _env: JNIEnv,
+        _this: JObject,
+        change: jni::sys::jint,
+    ) {
+        super::push_focus(change);
     }
 
     /// Calls a `()V` method of the running MusicActivity.

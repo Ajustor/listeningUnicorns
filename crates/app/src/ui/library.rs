@@ -10,7 +10,7 @@ use rune::{
 use super::theme::{Palette, SNAPPY, font};
 use super::widgets::{artwork, empty, equalizer, pill};
 use crate::icons;
-use crate::state::{App, View, fmt_time};
+use crate::state::{App, Sort, View, fmt_time};
 
 /// The scrolling content column for the current view.
 pub fn content(s: &App, cx: &mut Cx<App>, p: &Palette, wide: bool) -> El {
@@ -181,8 +181,121 @@ fn tracks_page(s: &App, p: &Palette, pad: f32) -> El {
                 move |s: &mut App| s.shuffle_list(&list)
             },
         ));
-    page = page.child(actions);
-    page.child(track_rows("rows", list, pad, true, p))
+    page = page.child(actions).child(sort_bar(s, p, pad));
+    if s.sort == Sort::Folders {
+        page.child(folder_rows(s, list, pad, p))
+    } else {
+        page.child(track_rows("rows", list, pad, true, p))
+    }
+}
+
+/// Segmented control choosing the library order (kept between launches).
+pub fn sort_bar(s: &App, p: &Palette, pad: f32) -> El {
+    let mut bar = row()
+        .key("sort-bar")
+        .px(pad)
+        .pb(10.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(text("Trier par").font(font::SMALL).color(p.faint).pr(4.0));
+    for sort in Sort::ALL {
+        let on = s.sort == sort;
+        bar = bar.child(
+            el().key(format!("sort-{}", sort.label()))
+                .role("radio")
+                .label(format!("Trier par {}", sort.label().to_lowercase()))
+                .checked(on)
+                .px(12.0)
+                .h(30.0)
+                .center()
+                .radius(15.0)
+                .fill(if on { p.accent.alpha(0.2) } else { Color::WHITE.alpha(0.05) })
+                .border(1.0, if on { p.accent.alpha(0.5) } else { Color::TRANSPARENT })
+                .hover_brightness(1.15)
+                .press_scale(0.95)
+                .motion(SNAPPY)
+                .on_press(move |s: &mut App| s.set_sort(sort))
+                .child(text(sort.label()).font(font::SMALL).color(if on { p.accent } else { p.dim })),
+        );
+    }
+    bar
+}
+
+enum FolderRow {
+    /// Folder name and the position of its first track in the list.
+    Header(String, usize),
+    /// Position in the track list.
+    Track(usize),
+}
+
+/// Tracks grouped under their folder, in the order of the tree on disk.
+/// Tapping a folder plays from its first track.
+fn folder_rows(s: &App, list: Rc<Vec<usize>>, pad: f32, p: &Palette) -> El {
+    let mut rows = Vec::with_capacity(list.len() + 16);
+    let mut last: Option<String> = None;
+    for (pos, &t) in list.iter().enumerate() {
+        let folder = s.folder_of(t);
+        if last.as_ref() != Some(&folder) {
+            rows.push(FolderRow::Header(folder.clone(), pos));
+            last = Some(folder);
+        }
+        rows.push(FolderRow::Track(pos));
+    }
+    let rows = Rc::new(rows);
+    let keys = rows.clone();
+    let keys_list = list.clone();
+    let p = *p;
+    col()
+        .key(format!("folder-rows-{}", list.len()))
+        .w_full()
+        .px(pad - 8.0)
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            rows.len(),
+            60.0,
+            move |s: &App, i| {
+                Cow::Owned(match &keys[i] {
+                    FolderRow::Header(name, _) => format!("dir/{name}"),
+                    FolderRow::Track(pos) => format!("rows/{}", s.tracks[keys_list[*pos]].id),
+                })
+            },
+            move |s: &App, i| match &rows[i] {
+                FolderRow::Header(name, start) => folder_header(name, *start, &list, &p),
+                FolderRow::Track(pos) => track_row(s, &list, *pos, true, &p),
+            },
+        )
+}
+
+fn folder_header(name: &str, start: usize, list: &Rc<Vec<usize>>, p: &Palette) -> El {
+    let label = if name.is_empty() { "Dossier principal".to_string() } else { name.to_string() };
+    let list = list.clone();
+    row()
+        .key(format!("dir-{name}"))
+        .role("button")
+        .label(format!("Lire le dossier {label}"))
+        .w_full()
+        .h(60.0)
+        .px(8.0)
+        .pt(14.0)
+        .gap(10.0)
+        .center_y()
+        .hover_group()
+        .on_press(move |s: &mut App| s.play_list(&list, start))
+        .child(icon(&icons::FOLDER, 16.0).color(p.accent))
+        .child(
+            text(label)
+                .font(font::SMALL)
+                .color(p.text)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            el().group_opacity(0.45, 1.0)
+                .child(icon(&icons::PLAY, 14.0).color(p.dim)),
+        )
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
 }
 
 /// Virtualized list of tracks; tapping one plays the whole list from there.
@@ -361,7 +474,8 @@ fn albums_page(s: &App, p: &Palette, pad: f32, width: f32) -> El {
             p,
         ));
     }
-    page.child(album_grid(s, "album-grid", &albums, p, pad, width))
+    page.child(sort_bar(s, p, pad))
+        .child(album_grid(s, "album-grid", &albums, p, pad, width))
 }
 
 fn album_grid(s: &App, key: &str, albums: &[usize], p: &Palette, pad: f32, width: f32) -> El {

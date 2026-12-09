@@ -17,7 +17,7 @@ use domain::entities::track::{Track, TrackId};
 use rune::{Color, Image, ImageCache, TextEdit, Tx, Waker};
 
 use crate::folders::Browser;
-use crate::platform::{self, Access};
+use crate::platform::{self, Access, Focus};
 use crate::ui::theme;
 use crate::update::{self, UpdateState};
 
@@ -57,6 +57,42 @@ pub struct Artist {
     /// Indices into `App::albums`.
     pub albums: Vec<usize>,
     pub track_count: usize,
+}
+
+/// Order of the library lists.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sort {
+    /// The folder tree on disk, file names in natural order ("2" before "10").
+    Folders,
+    Title,
+    Artist,
+    Album,
+}
+
+impl Sort {
+    pub const ALL: [Sort; 4] = [Sort::Folders, Sort::Title, Sort::Artist, Sort::Album];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sort::Folders => "Dossiers",
+            Sort::Title => "Titre",
+            Sort::Artist => "Artiste",
+            Sort::Album => "Album",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Sort::Folders => "folders",
+            Sort::Title => "title",
+            Sort::Artist => "artist",
+            Sort::Album => "album",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Sort> {
+        Sort::ALL.into_iter().find(|s| s.id() == id.trim())
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -144,8 +180,14 @@ pub struct App {
     pub album_of: Vec<usize>,
     pub albums: Vec<Album>,
     pub artists: Vec<Artist>,
-    /// Track indices sorted by title.
-    pub by_title: Vec<usize>,
+    /// Track indices in the chosen `sort` order.
+    pub order: Vec<usize>,
+    /// Album and artist indices in the chosen order.
+    album_order: Vec<usize>,
+    artist_order: Vec<usize>,
+    pub sort: Sort,
+    /// Folder the library was scanned from (folder headers are relative to it).
+    pub lib_root: PathBuf,
 
     pub search: TextEdit,
     filter_cache: RefCell<Option<(String, Rc<Vec<usize>>)>>,
@@ -169,6 +211,12 @@ pub struct App {
     pub browser: Option<Browser>,
     /// Can the music files be read (Android permission)?
     pub access: Access,
+    /// Audio focus held (other apps' players are paused).
+    focus: bool,
+    /// Paused by a call or another short sound: resume when it ends.
+    resume_on_gain: bool,
+    /// Volume before Android asked to duck it.
+    ducked: Option<f32>,
     pub scanning: bool,
     pub loaded: bool,
     pub toasts: Vec<Toast>,
@@ -204,7 +252,11 @@ impl App {
             album_of: Vec::new(),
             albums: Vec::new(),
             artists: Vec::new(),
-            by_title: Vec::new(),
+            order: Vec::new(),
+            album_order: Vec::new(),
+            artist_order: Vec::new(),
+            sort: load_setting("sort").and_then(|v| Sort::from_id(&v)).unwrap_or(Sort::Folders),
+            lib_root: dir.clone(),
             search: TextEdit::new(""),
             filter_cache: RefCell::new(None),
             view: View::Tracks,
@@ -220,6 +272,9 @@ impl App {
             music_dir: TextEdit::new(dir.to_string_lossy().into_owned()),
             browser: None,
             access: platform::storage_access(),
+            focus: false,
+            resume_on_gain: false,
+            ducked: None,
             scanning: false,
             loaded: false,
             toasts: Vec::new(),
@@ -251,9 +306,9 @@ impl App {
             return list.clone();
         }
         let list: Rc<Vec<usize>> = Rc::new(if q.is_empty() {
-            self.by_title.clone()
+            self.order.clone()
         } else {
-            self.by_title
+            self.order
                 .iter()
                 .copied()
                 .filter(|&i| self.haystack[i].contains(&q))
@@ -265,7 +320,9 @@ impl App {
 
     pub fn filtered_albums(&self) -> Vec<usize> {
         let q = self.query();
-        (0..self.albums.len())
+        self.album_order
+            .iter()
+            .copied()
             .filter(|&i| {
                 q.is_empty()
                     || normalize(&format!(
@@ -279,7 +336,9 @@ impl App {
 
     pub fn filtered_artists(&self) -> Vec<usize> {
         let q = self.query();
-        (0..self.artists.len())
+        self.artist_order
+            .iter()
+            .copied()
             .filter(|&i| q.is_empty() || normalize(&self.artists[i].name).contains(&q))
             .collect()
     }
@@ -413,6 +472,7 @@ impl App {
     }
 
     pub fn set_volume(&mut self, v: f32) {
+        self.ducked = None;
         let res = services().player.lock().unwrap().set_volume(v);
         self.after(res);
     }
@@ -431,11 +491,71 @@ impl App {
         if let Err(e) = res {
             self.toast(format!("Lecture impossible : {e}"));
         }
+        // The user acted: an earlier interruption no longer resumes playback.
+        self.resume_on_gain = false;
         self.refresh();
+        self.sync_focus();
+    }
+
+    /// Holds audio focus exactly while playing, so other apps pause.
+    fn sync_focus(&mut self) {
+        if self.demo {
+            return;
+        }
+        let playing = self.player.playing();
+        if playing && !self.focus {
+            self.focus = true;
+            platform::request_audio_focus();
+        } else if !playing && self.focus && !self.resume_on_gain {
+            self.focus = false;
+            platform::abandon_audio_focus();
+        }
+    }
+
+    /// Reacts to other apps taking or giving back the audio output.
+    fn on_focus(&mut self, change: Focus) {
+        let playing = self.player.playing();
+        match change {
+            Focus::Gain => {
+                if let Some(v) = self.ducked.take() {
+                    let _ = services().player.lock().unwrap().set_volume(v);
+                }
+                if std::mem::take(&mut self.resume_on_gain) && !playing {
+                    let _ = services().player.lock().unwrap().toggle_play_pause();
+                }
+            }
+            Focus::LossTransient => {
+                if playing {
+                    self.resume_on_gain = true;
+                    let _ = services().player.lock().unwrap().toggle_play_pause();
+                }
+            }
+            Focus::Duck => {
+                if playing && self.ducked.is_none() {
+                    let v = self.player.volume;
+                    self.ducked = Some(v);
+                    let _ = services().player.lock().unwrap().set_volume(v * 0.25);
+                }
+            }
+            Focus::Loss | Focus::Noisy => {
+                self.resume_on_gain = false;
+                if change == Focus::Loss {
+                    self.focus = false;
+                }
+                if playing {
+                    let _ = services().player.lock().unwrap().toggle_play_pause();
+                }
+            }
+        }
+        self.refresh();
+        self.sync_focus();
     }
 
     fn refresh(&mut self) {
         self.player = PlayerSnap::read();
+        if let Some(v) = self.ducked {
+            self.player.volume = v; // the slider keeps showing the user's volume
+        }
         self.update_accent();
     }
 
@@ -535,6 +655,74 @@ impl App {
         }
     }
 
+    // ── Sorting ───────────────────────────────────────────────────────────────
+
+    pub fn set_sort(&mut self, sort: Sort) {
+        if sort == self.sort {
+            return;
+        }
+        self.sort = sort;
+        self.resort();
+        if !self.demo {
+            save_setting("sort", sort.id());
+        }
+    }
+
+    /// Recomputes the track, album and artist orders for `self.sort`.
+    fn resort(&mut self) {
+        let tracks = &self.tracks;
+        let root = &self.lib_root;
+        let mut order: Vec<usize> = (0..tracks.len()).collect();
+        match self.sort {
+            Sort::Folders => order.sort_by_cached_key(|&i| {
+                path_key(tracks[i].path.strip_prefix(root).unwrap_or(&tracks[i].path))
+            }),
+            Sort::Title => order.sort_by_cached_key(|&i| natural(&tracks[i].title)),
+            Sort::Artist => order.sort_by_cached_key(|&i| {
+                let t = &tracks[i];
+                (natural(&t.artist), t.year, natural(&t.album), t.track_number.unwrap_or(u32::MAX), natural(&t.title))
+            }),
+            Sort::Album => order.sort_by_cached_key(|&i| {
+                let t = &tracks[i];
+                (natural(&t.album), natural(&t.artist), t.track_number.unwrap_or(u32::MAX), natural(&t.title))
+            }),
+        }
+        // Rank of each track in that order: albums and artists follow it.
+        let mut rank = vec![0; tracks.len()];
+        for (r, &i) in order.iter().enumerate() {
+            rank[i] = r;
+        }
+        let first = |a: &Album| a.tracks.iter().map(|&t| rank[t]).min().unwrap_or(usize::MAX);
+        let mut album_order: Vec<usize> = (0..self.albums.len()).collect();
+        match self.sort {
+            Sort::Folders | Sort::Artist => album_order.sort_by_key(|&a| first(&self.albums[a])),
+            Sort::Title | Sort::Album => {
+                album_order.sort_by_cached_key(|&a| (natural(&self.albums[a].title), natural(&self.albums[a].artist)))
+            }
+        }
+        let mut artist_order: Vec<usize> = (0..self.artists.len()).collect();
+        if self.sort == Sort::Folders {
+            artist_order.sort_by_key(|&ar| {
+                self.artists[ar].albums.iter().map(|&a| first(&self.albums[a])).min().unwrap_or(usize::MAX)
+            });
+        }
+        self.order = order;
+        self.album_order = album_order;
+        self.artist_order = artist_order;
+        *self.filter_cache.borrow_mut() = None;
+    }
+
+    /// Folder of a track, relative to the library folder ("" at its top).
+    pub fn folder_of(&self, track: usize) -> String {
+        let path = &self.tracks[track].path;
+        let dir = path.parent().unwrap_or(path);
+        let rel = dir.strip_prefix(&self.lib_root).unwrap_or(dir);
+        rel.components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+
     // ── Music folder ──────────────────────────────────────────────────────────
 
     pub fn open_browser(&mut self) {
@@ -578,10 +766,6 @@ impl App {
             .map(|(i, t)| (t.id.clone(), i))
             .collect();
 
-        let mut by_title: Vec<usize> = (0..self.tracks.len()).collect();
-        by_title.sort_by_cached_key(|&i| normalize(&self.tracks[i].title));
-        self.by_title = by_title;
-
         // Albums, keyed by (album, artist), sorted by title.
         let mut index: HashMap<(String, String), usize> = HashMap::new();
         let mut albums: Vec<Album> = Vec::new();
@@ -601,10 +785,10 @@ impl App {
         }
         for a in &mut albums {
             let tracks = &self.tracks;
-            a.tracks.sort_by_key(|&i| {
+            a.tracks.sort_by_cached_key(|&i| {
                 (
                     tracks[i].track_number.unwrap_or(u32::MAX),
-                    normalize(&tracks[i].title),
+                    path_key(&tracks[i].path),
                 )
             });
         }
@@ -633,8 +817,8 @@ impl App {
         }
         artists.sort_by_cached_key(|a| normalize(&a.name));
         self.artists = artists;
+        self.resort();
 
-        *self.filter_cache.borrow_mut() = None;
         self.covers.clear();
         self.requested = vec![false; self.albums.len()];
         if !matches!(
@@ -740,6 +924,11 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    for change in platform::take_focus_events() {
+        changed = true;
+        s.on_focus(change);
+    }
+
     while let Ok(msg) = s.rx.try_recv() {
         changed = true;
         match msg {
@@ -748,6 +937,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                 let first = !s.loaded;
                 s.loaded = true;
                 let n = tracks.len();
+                s.lib_root = dir.clone();
                 s.set_library(tracks);
                 save_dir(&dir);
                 if !first || n > 0 {
@@ -826,13 +1016,18 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         let mut p = services().player.lock().unwrap();
         p.tick();
     }
-    let snap = PlayerSnap::read();
+    let mut snap = PlayerSnap::read();
+    if let Some(v) = s.ducked {
+        snap.volume = v;
+    }
     if snap != was {
         let track_changed = snap.current != was.current;
         s.player = snap;
         if track_changed {
             s.update_accent();
         }
+        // End of the queue: let other apps have the output back.
+        s.sync_focus();
         changed = true;
     }
     if s.player.playing() {
@@ -925,7 +1120,55 @@ fn accent_from_rgba(px: &[u8]) -> Color {
 }
 
 fn config_file() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("music-player").join("music_dir"))
+    setting_file("music_dir")
+}
+
+fn setting_file(name: &str) -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("music-player").join(name))
+}
+
+fn load_setting(name: &str) -> Option<String> {
+    std::fs::read_to_string(setting_file(name)?).ok()
+}
+
+fn save_setting(name: &str, value: &str) {
+    if let Some(f) = setting_file(name) {
+        if let Some(parent) = f.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(f, value);
+    }
+}
+
+/// Sort key where numbers compare by value: "2 x" < "10 x".
+pub fn natural(s: &str) -> String {
+    let n = normalize(s);
+    let mut out = String::with_capacity(n.len() + 8);
+    let mut digits = String::new();
+    let flush = |digits: &mut String, out: &mut String| {
+        if !digits.is_empty() {
+            let trimmed = digits.trim_start_matches('0');
+            out.push_str(&format!("{:0>12}", if trimmed.is_empty() { "0" } else { trimmed }));
+            digits.clear();
+        }
+    };
+    for c in n.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else {
+            flush(&mut digits, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut digits, &mut out);
+    out
+}
+
+/// Path compared folder by folder, each name in natural order.
+fn path_key(path: &std::path::Path) -> Vec<String> {
+    path.components()
+        .map(|c| natural(&c.as_os_str().to_string_lossy()))
+        .collect()
 }
 
 fn load_dir() -> Option<PathBuf> {
@@ -957,6 +1200,8 @@ pub fn demo_scene(s: &mut App) {
     s.set_library(lib.get_all_tracks().unwrap_or_default());
     s.loaded = true;
     s.music_dir = TextEdit::new(dir.to_string_lossy().into_owned());
+    s.lib_root = dir.clone();
+    s.resort();
     let images = ImageCache::new(Arc::new(|| {}));
     for a in 0..s.albums.len() {
         let first = s.albums[a].tracks[0];

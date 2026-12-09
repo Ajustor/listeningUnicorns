@@ -135,3 +135,36 @@ fn folder_browser_picks_a_folder() {
     assert_eq!(rt.state.music_dir.text, root.join("Musique").to_string_lossy());
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn sorting_follows_the_folder_tree_and_can_be_changed() {
+    use crate::state::{Sort, natural};
+    assert!(natural("2 Intro") < natural("10 Outro"));
+    assert!(natural("Écume") < natural("phare"));
+
+    let mut s = app();
+    s.lib_root = PathBuf::from("/m");
+    s.set_sort(Sort::Title);
+    s.set_sort(Sort::Folders);
+    let titles = |s: &App| s.filtered().iter().map(|&i| s.tracks[i].title.clone()).collect::<Vec<_>>();
+    // /m/Marées/{Écume,Phare,Sel}.mp3 then /m/Soleil/…, file names in natural order.
+    assert_eq!(titles(&s), ["Écume", "Phare", "Sel", "Chaleur", "Oasis", "Sable"]);
+    assert_eq!(s.folder_of(s.filtered()[0]), "Marées");
+
+    s.set_sort(Sort::Title);
+    assert_eq!(titles(&s), ["Chaleur", "Écume", "Oasis", "Phare", "Sable", "Sel"]);
+    s.set_sort(Sort::Artist);
+    assert_eq!(titles(&s)[0], "Chaleur"); // Kaïo before Nova Lune, disc order inside
+    let albums: Vec<_> = s.filtered_albums().iter().map(|&a| s.albums[a].title.clone()).collect();
+    assert_eq!(albums, ["Soleil", "Marées"]);
+    s.set_sort(Sort::Folders);
+}
+
+#[test]
+fn sort_bar_changes_the_order() {
+    let mut rt = runtime((390.0, 844.0));
+    tap(&mut rt, "sort-Titre");
+    assert_eq!(rt.state.sort, crate::state::Sort::Title);
+    tap(&mut rt, "sort-Dossiers");
+    assert_eq!(rt.state.sort, crate::state::Sort::Folders);
+}
