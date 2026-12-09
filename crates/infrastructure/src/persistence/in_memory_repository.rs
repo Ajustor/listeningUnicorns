@@ -71,6 +71,11 @@ impl TrackRepository for InMemoryTrackRepository {
         Ok(())
     }
 
+    fn clear(&mut self) -> Result<(), DomainError> {
+        self.tracks.clear();
+        Ok(())
+    }
+
     fn delete(&mut self, id: &TrackId) -> Result<(), DomainError> {
         self.tracks.remove(id);
         Ok(())

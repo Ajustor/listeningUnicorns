@@ -3,7 +3,8 @@ use std::sync::{Arc, RwLock};
 use domain::entities::track::Track;
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
-use crate::ports::library_port::LibraryScannerPort;
+use crate::ports::library_port::{Artwork, LibraryScannerPort};
+use domain::entities::track::TrackId;
 
 pub struct LibraryUseCase {
     scanner: Arc<dyn LibraryScannerPort>,
@@ -18,11 +19,26 @@ impl LibraryUseCase {
         Self { scanner, repository }
     }
 
+    /// Scan `path` and make it the content of the library (previous
+    /// content is replaced).
     pub fn scan_and_index(&self, path: &Path) -> Result<usize, DomainError> {
+        if !path.is_dir() {
+            return Err(DomainError::Io(format!(
+                "dossier introuvable : {}",
+                path.display()
+            )));
+        }
         let tracks = self.scanner.scan_directory(path)?;
         let count = tracks.len();
-        self.repository.write().unwrap().save_many(tracks)?;
+        let mut repo = self.repository.write().unwrap();
+        repo.clear()?;
+        repo.save_many(tracks)?;
         Ok(count)
+    }
+
+    pub fn artwork(&self, id: &TrackId) -> Result<Option<Artwork>, DomainError> {
+        let track = self.repository.read().unwrap().find_by_id(id)?;
+        Ok(track.and_then(|t| self.scanner.read_artwork(&t.path)))
     }
 
     pub fn get_all_tracks(&self) -> Result<Vec<Track>, DomainError> {

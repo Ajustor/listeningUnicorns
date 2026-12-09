@@ -10,6 +10,12 @@ impl TrackId {
     pub fn new() -> Self {
         Self(Uuid::new_v4())
     }
+
+    /// Stable identifier derived from the file path: rescanning the same
+    /// library yields the same ids, so tracks are never duplicated.
+    pub fn from_path(path: &std::path::Path) -> Self {
+        Self(Uuid::new_v5(&Uuid::NAMESPACE_URL, path.to_string_lossy().as_bytes()))
+    }
 }
 
 impl Default for TrackId {
@@ -45,7 +51,7 @@ impl Track {
         path: PathBuf,
     ) -> Self {
         Self {
-            id: TrackId::new(),
+            id: TrackId::from_path(&path),
             title: title.into(),
             artist: artist.into(),
             album: album.into(),

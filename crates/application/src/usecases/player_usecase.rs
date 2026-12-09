@@ -54,7 +54,11 @@ impl PlayerUseCase {
                 self.audio.resume()?;
                 self.state.status = PlaybackStatus::Playing;
             }
-            PlaybackStatus::Stopped => {}
+            PlaybackStatus::Stopped => {
+                if let Some(id) = self.state.current_track_id.clone() {
+                    self.play_track(&id)?;
+                }
+            }
         }
         Ok(())
     }
@@ -90,6 +94,9 @@ impl PlayerUseCase {
         }
         if let Some(id) = self.queue.prev() {
             self.play_track(&id)?;
+        } else if let Some(id) = self.state.current_track_id.clone() {
+            // First track of the queue: restart it.
+            self.play_track(&id)?;
         }
         Ok(())
     }
@@ -111,8 +118,20 @@ impl PlayerUseCase {
         self.queue.replace(track_ids);
     }
 
+    /// Replace the queue and start playing the track at `index`.
+    pub fn play_queue(&mut self, track_ids: Vec<TrackId>, index: usize) -> Result<(), DomainError> {
+        self.queue.replace(track_ids);
+        self.play_queue_at(index)
+    }
+
     pub fn play_queue_at(&mut self, index: usize) -> Result<(), DomainError> {
+        if self.queue.is_shuffled() {
+            self.queue.unshuffle();
+        }
         self.queue.set_current(index);
+        if self.state.shuffle {
+            self.queue.shuffle();
+        }
         if let Some(id) = self.queue.current().cloned() {
             self.play_track(&id)?;
         }
@@ -152,8 +171,10 @@ impl PlayerUseCase {
                 if let Some(id) = id {
                     self.play_track(&id)?;
                 } else {
+                    // End of queue: keep the last track displayed, rewound.
+                    self.audio.stop()?;
                     self.state.status = PlaybackStatus::Stopped;
-                    self.state.current_track_id = None;
+                    self.state.position = Duration::ZERO;
                 }
             }
         }
@@ -162,6 +183,11 @@ impl PlayerUseCase {
 
     pub fn toggle_shuffle(&mut self) {
         self.state.shuffle = !self.state.shuffle;
+        if self.state.shuffle {
+            self.queue.shuffle();
+        } else {
+            self.queue.unshuffle();
+        }
     }
 
     pub fn cycle_repeat(&mut self) {

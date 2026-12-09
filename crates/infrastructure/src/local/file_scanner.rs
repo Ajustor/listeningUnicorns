@@ -1,4 +1,4 @@
-use application::ports::library_port::LibraryScannerPort;
+use application::ports::library_port::{Artwork, LibraryScannerPort};
 use domain::entities::track::Track;
 use domain::errors::DomainError;
 use std::path::Path;
@@ -46,8 +46,8 @@ impl LocalFileScanner {
         if let Some(v) = tag.get_string(&ItemKey::TrackTitle) {
             if !v.is_empty() { track.title = v.to_string(); }
         }
-        if let Some(v) = tag.get_string(&ItemKey::AlbumArtist)
-            .or_else(|| tag.get_string(&ItemKey::TrackArtist)) {
+        if let Some(v) = tag.get_string(&ItemKey::TrackArtist)
+            .or_else(|| tag.get_string(&ItemKey::AlbumArtist)) {
             if !v.is_empty() { track.artist = v.to_string(); }
         }
         if let Some(v) = tag.get_string(&ItemKey::AlbumTitle) {
@@ -55,7 +55,8 @@ impl LocalFileScanner {
         }
 
         if let Some(v) = tag.get_string(&ItemKey::TrackNumber) {
-            track.track_number = v.parse::<u32>().ok();
+            // Handle "3/12" style numbers.
+            track.track_number = v.split('/').next().and_then(|n| n.trim().parse::<u32>().ok());
         }
 
         if let Some(v) = tag.get_string(&ItemKey::Year) {
@@ -67,6 +68,46 @@ impl LocalFileScanner {
         }
 
         Some(track)
+    }
+}
+
+impl LocalFileScanner {
+    fn embedded_artwork(path: &Path) -> Option<Artwork> {
+        use lofty::{PictureType, Probe, TaggedFileExt};
+
+        let tagged = Probe::open(path).ok()?.read().ok()?;
+        let pictures: Vec<_> = tagged.tags().iter().flat_map(|t| t.pictures()).collect();
+        let pic = pictures
+            .iter()
+            .find(|p| p.pic_type() == PictureType::CoverFront)
+            .or_else(|| pictures.first())?;
+        let mime_type = pic.mime_type().as_str().to_string();
+        Some(Artwork { mime_type, data: pic.data().to_vec() })
+    }
+
+    fn sidecar_artwork(path: &Path) -> Option<Artwork> {
+        let dir = path.parent()?;
+        const NAMES: [&str; 4] = ["cover", "folder", "front", "album"];
+        let entries = std::fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let stem = p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_lowercase());
+            let ext = p.extension().and_then(|s| s.to_str()).map(|s| s.to_lowercase());
+            let (Some(stem), Some(ext)) = (stem, ext) else { continue };
+            if !NAMES.contains(&stem.as_str()) {
+                continue;
+            }
+            let mime_type = match ext.as_str() {
+                "jpg" | "jpeg" => "image/jpeg",
+                "png" => "image/png",
+                "webp" => "image/webp",
+                _ => continue,
+            };
+            if let Ok(data) = std::fs::read(&p) {
+                return Some(Artwork { mime_type: mime_type.to_string(), data });
+            }
+        }
+        None
     }
 }
 
@@ -93,6 +134,10 @@ impl LibraryScannerPort for LocalFileScanner {
             .map(|e| Self::read_metadata(e.path()))
             .collect();
         Ok(tracks)
+    }
+
+    fn read_artwork(&self, path: &Path) -> Option<Artwork> {
+        Self::embedded_artwork(path).or_else(|| Self::sidecar_artwork(path))
     }
 
     fn supported_extensions(&self) -> &[&str] {

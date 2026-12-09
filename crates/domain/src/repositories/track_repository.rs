@@ -8,5 +8,6 @@ pub trait TrackRepository: Send + Sync {
     fn save(&mut self, track: Track) -> Result<(), DomainError>;
     fn save_many(&mut self, tracks: Vec<Track>) -> Result<(), DomainError>;
     fn delete(&mut self, id: &TrackId) -> Result<(), DomainError>;
+    fn clear(&mut self) -> Result<(), DomainError>;
     fn count(&self) -> Result<usize, DomainError>;
 }

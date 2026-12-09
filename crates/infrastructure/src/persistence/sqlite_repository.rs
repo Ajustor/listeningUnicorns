@@ -184,6 +184,15 @@ impl TrackRepository for SqliteTrackRepository {
         Ok(())
     }
 
+    fn clear(&mut self) -> Result<(), DomainError> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM tracks", [])
+            .map_err(|e| DomainError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     fn count(&self) -> Result<usize, DomainError> {
         let n: usize = self
             .conn
