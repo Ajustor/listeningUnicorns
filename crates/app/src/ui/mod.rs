@@ -20,7 +20,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let (w, h) = cx.window_size();
     let safe = cx.safe_area();
     let [top, right, bottom, left] = safe;
-    let p = Palette::new(s.accent);
+    let p = Palette::unicorn();
     let wide = w >= WIDE;
 
     let content = library::content(s, cx, &p, wide);

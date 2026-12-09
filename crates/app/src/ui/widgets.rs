@@ -77,12 +77,14 @@ pub fn artwork(
         Some(sz) => base.size(sz, sz),
         None => base.w_full().aspect_ratio(1.0),
     };
-    let hue_seed = album.map(|a| a as f32 * 47.0).unwrap_or(270.0);
+    // Placeholder: a night gradient whose hue stays in the suite's
+    // teal-to-violet range (215°-305°).
+    let hue = album.map(|a| 215.0 + (a as f32 * 47.0) % 90.0).unwrap_or(290.0);
     base = base.linear_gradient(
         2.4,
         [
-            (0.0, rune::oklch(0.32, 0.05, hue_seed % 360.0)),
-            (1.0, rune::oklch(0.2, 0.03, (hue_seed + 60.0) % 360.0)),
+            (0.0, rune::oklch(0.34, 0.07, hue)),
+            (1.0, rune::oklch(0.2, 0.05, hue + 25.0)),
         ],
     );
     let glyph = (size.unwrap_or(120.0) * 0.36).clamp(14.0, 56.0);

@@ -1,6 +1,6 @@
 //! Navigation: sidebar on wide windows, tab bar on phones.
 
-use rune::{Color, El, Icon, col, el, icon, row, text};
+use rune::{Color, El, Icon, SurfaceFit, col, el, icon, row, text};
 
 use super::theme::{Palette, SNAPPY, font};
 use crate::icons;
@@ -66,17 +66,8 @@ pub fn sidebar(s: &App, p: &Palette) -> El {
         .pb(18.0)
         .gap(10.0)
         .center_y()
-        .child(
-            el().size(30.0, 30.0)
-                .radius(9.0)
-                .center()
-                .linear_gradient(
-                    2.3,
-                    [(0.0, p.accent), (1.0, p.accent.mix(Color::BLACK, 0.45))],
-                )
-                .child(icon(&icons::MUSIC, 16.0).color(p.bg)),
-        )
-        .child(text("Musique").font(font::H2).color(p.text));
+        .child(logo(s, p, 30.0))
+        .child(text("listeningUnicorns").font(font::H2).color(p.text));
     let mut stats = col().key("side/stats").px(12.0).gap(2.0);
     if !s.tracks.is_empty() {
         stats = stats
@@ -156,4 +147,26 @@ pub fn tabs(s: &App, p: &Palette, bottom_inset: f32) -> El {
         );
     }
     r
+}
+
+/// The app icon (a unicorn with a music note); until it is decoded, a tile in
+/// the suite gradient with a note.
+pub fn logo(s: &App, p: &Palette, size: f32) -> El {
+    let tile = el()
+        .key("brand/logo")
+        .size(size, size)
+        .radius(size * 0.3)
+        .clip_rounded(size * 0.3)
+        .center();
+    match s.logo.as_ref().filter(|img| img.is_ready()) {
+        Some(img) => tile.child(
+            el().key("brand/logo/img")
+                .w_full()
+                .h_full()
+                .pixels_fit(img.pixels(), SurfaceFit::Fill),
+        ),
+        None => tile
+            .linear_gradient(2.1, p.gradient_stops())
+            .child(icon(&icons::MUSIC, size * 0.53).color(Color::WHITE)),
+    }
 }

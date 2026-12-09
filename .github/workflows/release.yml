@@ -21,21 +21,21 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            bin: music-player
-            asset: music-player-linux-x86_64
+            bin: listening-unicorns
+            asset: listening-unicorns-linux-x86_64
           - os: windows-latest
-            bin: music-player.exe
-            asset: music-player-windows-x86_64.exe
+            bin: listening-unicorns.exe
+            asset: listening-unicorns-windows-x86_64.exe
           - os: macos-latest
-            bin: music-player
-            asset: music-player-macos-aarch64
+            bin: listening-unicorns
+            asset: listening-unicorns-macos-aarch64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
-      - run: cargo build --release -p music-player
+      - run: cargo build --release -p listening-unicorns
       - shell: bash
         run: mkdir -p out && cp "target/release/${{ matrix.bin }}" "out/${{ matrix.asset }}"
       - uses: actions/upload-artifact@v4
@@ -44,7 +44,7 @@ jobs:
           path: out/${{ matrix.asset }}
 
   android:
-    name: music-player-android-arm64.apk
+    name: listening-unicorns-android-arm64.apk
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,11 +71,11 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           scripts/android-build.sh --release --abi arm64-v8a
-          mkdir -p out && cp target/android/arm64-v8a/music-player-arm64-v8a.apk out/music-player-android-arm64.apk
+          mkdir -p out && cp target/android/arm64-v8a/listening-unicorns-arm64-v8a.apk out/listening-unicorns-android-arm64.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: music-player-android-arm64.apk
-          path: out/music-player-android-arm64.apk
+          name: listening-unicorns-android-arm64.apk
+          path: out/listening-unicorns-android-arm64.apk
 
   publish:
     needs: [desktop, android]
