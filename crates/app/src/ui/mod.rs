@@ -7,6 +7,7 @@ pub mod nav;
 pub mod player;
 pub mod settings;
 pub mod theme;
+pub mod update;
 pub mod widgets;
 
 use rune::{Color, Cx, El, Key, KeyEvent, Transition, Tx, col, el, row, text};
@@ -53,6 +54,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let mut root = el().key("root").w_full().h_full().fill(p.bg).child(body);
     if s.now_playing {
         root = root.child(player::now_playing(s, cx, &p, w, h, safe));
+    }
+    if let Some(banner) = update::banner(s, &p, w, top, wide) {
+        root = root.child(banner);
     }
     if !s.toasts.is_empty() {
         let mut stack = col()

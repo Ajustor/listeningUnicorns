@@ -123,6 +123,7 @@ pub fn page(s: &App, p: &Palette, pad: f32) -> El {
         ))
         .child(card("card-stats", "Statistiques", stats))
         .child(card("card-keys", "Raccourcis clavier", keys))
+        .child(card("card-about", "À propos", super::update::about(s, p)))
 }
 
 fn stat(label: &str, n: usize, p: &Palette) -> El {

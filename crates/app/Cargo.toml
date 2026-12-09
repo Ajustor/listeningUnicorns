@@ -18,3 +18,8 @@ application = { path = "../application" }
 infrastructure = { path = "../infrastructure" }
 rune = { workspace = true }
 dirs = "5"
+serde = { version = "1", features = ["derive"] }
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+self-replace = "1"

@@ -3,6 +3,11 @@
 # scripts/android-run.sh, MIT).
 # Usage: scripts/android-build.sh [--release] [--abi arm64-v8a|x86_64] [--install]
 # Needs: ANDROID_HOME (platform + build-tools), an NDK, kotlinc and keytool.
+#
+# Signing: set ANDROID_KEYSTORE (path), ANDROID_KEYSTORE_PASSWORD and
+# optionally ANDROID_KEY_ALIAS (default "music-player"). Without them a local
+# key is created once in ~/.android/music-player.keystore. Android only
+# installs an update over an app signed with the same key: keep it.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -51,17 +56,32 @@ KOTLIN_HOME="$(cd "$(dirname "$(command -v kotlinc)")/.." && pwd)"
 STDLIB="$(ls "$KOTLIN_HOME"/lib/kotlin-stdlib.jar "$KOTLIN_HOME"/libexec/lib/kotlin-stdlib.jar 2>/dev/null | head -n 1 || true)"
 "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" "$OUT/classes.jar" ${STDLIB:+"$STDLIB"}
 
-"$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$ROOT/android/AndroidManifest.xml" -o "$OUT/unaligned.apk"
+# versionName/versionCode follow the crate version (x.y.z -> x*10000+y*100+z).
+VERSION="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "$ROOT/crates/app/Cargo.toml")"
+IFS=. read -r V_MAJ V_MIN V_PATCH <<< "${VERSION%%-*}"
+VERSION_CODE=$(( V_MAJ * 10000 + V_MIN * 100 + V_PATCH ))
+sed -e "s/android:versionCode=\"[0-9]*\"/android:versionCode=\"$VERSION_CODE\"/" \
+    -e "s/android:versionName=\"[^\"]*\"/android:versionName=\"$VERSION\"/" \
+    "$ROOT/android/AndroidManifest.xml" > "$OUT/AndroidManifest.xml"
+"$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$OUT/AndroidManifest.xml" -o "$OUT/unaligned.apk"
 cp "$OUT/dex/classes.dex" "$OUT/apk/classes.dex"
 cp "$SO" "$OUT/apk/lib/$ABI/libmusic_player.so"
 # oboe (audio) links the shared C++ runtime.
 cp "$NDK/toolchains/llvm/prebuilt/$PREBUILT/sysroot/usr/lib/$TARGET/libc++_shared.so" "$OUT/apk/lib/$ABI/" 2>/dev/null || true
 (cd "$OUT/apk" && zip -q -r "$OUT/unaligned.apk" classes.dex lib)
 "$BUILD_TOOLS/zipalign" -f -p 4 "$OUT/unaligned.apk" "$OUT/aligned.apk"
-keytool -genkeypair -noprompt -keystore "$OUT/debug.keystore" -storepass android -keypass android \
-  -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Debug,O=Music,C=FR" >/dev/null 2>&1
+KEYSTORE="${ANDROID_KEYSTORE:-$HOME/.android/music-player.keystore}"
+KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-android}"
+KEY_ALIAS="${ANDROID_KEY_ALIAS:-music-player}"
+if [ ! -f "$KEYSTORE" ]; then
+  mkdir -p "$(dirname "$KEYSTORE")"
+  keytool -genkeypair -noprompt -keystore "$KEYSTORE" -storepass "$KS_PASS" -keypass "$KS_PASS" \
+    -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Music Player,C=FR" >/dev/null 2>&1
+  echo "Nouvelle clé de signature : $KEYSTORE (garde-la pour les mises à jour)"
+fi
 APK="$OUT/music-player-$ABI.apk"
-"$BUILD_TOOLS/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android --key-pass pass:android --out "$APK" "$OUT/aligned.apk"
+"$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
+  --out "$APK" "$OUT/aligned.apk"
 echo "APK : $APK"
 
 if [ "$INSTALL" -eq 1 ]; then

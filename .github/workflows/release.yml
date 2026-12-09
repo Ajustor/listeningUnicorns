@@ -1,0 +1,91 @@
+name: Release
+
+# Push a tag `vX.Y.Z` (matching crates/app/Cargo.toml) to publish binaries.
+# The apps look for new versions here (auto-update).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  desktop:
+    name: ${{ matrix.asset }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bin: music-player
+            asset: music-player-linux-x86_64
+          - os: windows-latest
+            bin: music-player.exe
+            asset: music-player-windows-x86_64.exe
+          - os: macos-latest
+            bin: music-player
+            asset: music-player-macos-aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - run: cargo build --release -p music-player
+      - shell: bash
+        run: mkdir -p out && cp "target/release/${{ matrix.bin }}" "out/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: out/${{ matrix.asset }}
+
+  android:
+    name: music-player-android-arm64.apk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show && rustup target add aarch64-linux-android
+      - name: Kotlin compiler
+        run: |
+          curl -sSfL -o kotlin.zip https://github.com/JetBrains/kotlin/releases/download/v2.1.21/kotlin-compiler-2.1.21.zip
+          unzip -q kotlin.zip -d "$HOME" && echo "$HOME/kotlinc/bin" >> "$GITHUB_PATH"
+      - name: Build-tools & platform
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::Secret ANDROID_KEYSTORE_B64 manquant : sans la même clé, Android refuse d'installer les mises à jour."
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+      - name: Build APK
+        env:
+          ANDROID_KEYSTORE: ${{ runner.temp }}/release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          scripts/android-build.sh --release --abi arm64-v8a
+          mkdir -p out && cp target/android/arm64-v8a/music-player-arm64-v8a.apk out/music-player-android-arm64.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: music-player-android-arm64.apk
+          path: out/music-player-android-arm64.apk
+
+  publish:
+    needs: [desktop, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: assets/*
+          generate_release_notes: true

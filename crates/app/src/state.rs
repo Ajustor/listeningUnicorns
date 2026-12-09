@@ -17,6 +17,7 @@ use domain::entities::track::{Track, TrackId};
 use rune::{Color, Image, ImageCache, TextEdit, Tx, Waker};
 
 use crate::ui::theme;
+use crate::update::{self, UpdateState};
 
 // ── Services (shared with background threads) ────────────────────────────────
 
@@ -127,6 +128,7 @@ pub struct Toast {
 enum Msg {
     Scanned(Result<(PathBuf, Vec<Track>), String>),
     Artwork(usize, Option<Vec<u8>>),
+    Update(UpdateState),
 }
 
 // ── State ────────────────────────────────────────────────────────────────────
@@ -165,6 +167,9 @@ pub struct App {
     pub loaded: bool,
     pub toasts: Vec<Toast>,
     next_toast: u64,
+    pub update: UpdateState,
+    /// The "update available" banner was closed for this session.
+    pub update_dismissed: bool,
     /// Headless preview scenes: the player state is faked, not read.
     pub demo: bool,
 
@@ -212,6 +217,8 @@ impl App {
             toasts: Vec::new(),
             next_toast: 0,
             demo: false,
+            update: UpdateState::Idle,
+            update_dismissed: false,
             tx,
             rx,
             art_tx: None,
@@ -459,6 +466,67 @@ impl App {
         });
     }
 
+    /// Looks for a newer release in the background. `manual` reports the
+    /// outcome even when there is nothing new.
+    pub fn check_updates(&mut self, manual: bool) {
+        if matches!(self.update, UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Installed(_)) {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        self.update_dismissed = false;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let state = match update::check() {
+                Ok(Some(r)) => UpdateState::Available(r),
+                Ok(None) => UpdateState::UpToDate,
+                Err(e) if manual => UpdateState::Failed(e),
+                Err(_) => UpdateState::Idle,
+            };
+            let _ = tx.send(Msg::Update(state));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Installs the available release: in place on desktop, through the
+    /// system installer (download link) on mobile.
+    pub fn install_update(&mut self, tx: &mut Tx) {
+        let UpdateState::Available(rel) = self.update.clone() else { return };
+        if !update::SELF_REPLACE {
+            let url = rel.asset_url.clone().unwrap_or_else(|| rel.page_url.clone());
+            if tx.open_url(&url).is_err() {
+                self.toast("Impossible d'ouvrir le lien de téléchargement");
+            }
+            return;
+        }
+        if rel.asset_url.is_none() {
+            let _ = tx.open_url(&rel.page_url);
+            return;
+        }
+        self.update = UpdateState::Downloading(rel.clone());
+        let sender = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let state = match update::install(&rel) {
+                Ok(()) => UpdateState::Installed(rel),
+                Err(e) => UpdateState::Failed(e),
+            };
+            let _ = sender.send(Msg::Update(state));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn restart(&mut self, tx: &mut Tx) {
+        match update::relaunch() {
+            Ok(()) => tx.quit(),
+            Err(e) => self.toast(format!("Redémarrage impossible : {e}")),
+        }
+    }
+
     pub fn set_dir_and_scan(&mut self, dir: PathBuf) {
         self.music_dir = TextEdit::new(dir.to_string_lossy().into_owned());
         self.scan();
@@ -613,6 +681,9 @@ pub fn setup(s: &mut App, waker: Waker) {
     s.waker = Some(waker);
     if !s.demo {
         s.scan();
+        if std::env::var_os("MUSIC_PLAYER_NO_UPDATE").is_none() {
+            s.check_updates(false);
+        }
     }
 }
 
@@ -654,6 +725,14 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             }
             Msg::Artwork(album, None) => {
                 s.covers.insert(album, Cover::Missing);
+            }
+            Msg::Update(state) => {
+                match &state {
+                    UpdateState::Installed(r) => s.toast(format!("Version {} installée : redémarre pour l'utiliser", r.version)),
+                    UpdateState::Failed(e) => s.toast(format!("Mise à jour : {e}")),
+                    _ => {}
+                }
+                s.update = state;
             }
         }
     }

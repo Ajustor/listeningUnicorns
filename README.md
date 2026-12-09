@@ -72,19 +72,47 @@ cargo test --workspace
 Les tests de l'interface pilotent la vraie mise en page sans fenêtre (taps,
 navigation, mise en page téléphone / desktop).
 
+## Mises à jour automatiques
+
+Au démarrage, l'app interroge la dernière *release* GitHub du dépôt. Si elle est
+plus récente :
+
+- **desktop** : un bandeau propose « Mettre à jour » ; le binaire est téléchargé
+  et remplace l'exécutable en place, puis « Redémarrer » ;
+- **Android** : « Télécharger » ouvre l'APK, le système propose l'installation
+  par-dessus (même clé de signature obligatoire).
+
+**Réglages › À propos** affiche la version et permet de vérifier à la main.
+`MUSIC_PLAYER_NO_UPDATE=1` désactive la vérification ;
+`MUSIC_PLAYER_RELEASES_API=<url>` (à la compilation) change la source.
+
+> Le dépôt est privé : l'API GitHub refuse les requêtes anonymes, il faut donc
+> que les releases soient lisibles publiquement (dépôt public, ou releases
+> publiées dans un dépôt public dédié via `MUSIC_PLAYER_RELEASES_API`).
+
+### Publier une version
+
+1. Monter `version` dans `crates/app/Cargo.toml` (ex. `0.3.0`).
+2. `git tag v0.3.0 && git push origin v0.3.0`.
+
+Le workflow **Release** construit Linux, Windows, macOS et l'APK Android puis
+publie la release : les apps installées la proposent au lancement suivant.
+
+Secrets requis pour l'APK (Settings › Secrets and variables › Actions) :
+
+- `ANDROID_KEYSTORE_B64` : le keystore encodé en base64 (`base64 -w0 music-player-release.keystore`) ;
+- `ANDROID_KEYSTORE_PASSWORD` : son mot de passe.
+
 ## Android
 
 ```sh
 rustup target add aarch64-linux-android
-scripts/android-build.sh --abi arm64-v8a --install   # ANDROID_HOME, NDK, kotlinc, keytool
+ANDROID_KEYSTORE=… ANDROID_KEYSTORE_PASSWORD=… \
+  scripts/android-build.sh --release --abi arm64-v8a --install   # ANDROID_HOME, NDK, kotlinc, keytool
 ```
 
 L'app lit `/storage/emulated/0/Music`. Elle ne demande pas encore la permission
 « Musique et audio » au lancement : `--install` l'accorde via `adb`, sinon
-active-la dans les paramètres de l'app.
-
-> ⚠️ Le build Android n'a pas encore été testé sur un appareil. La sortie audio
-> passe par rodio/cpal (Oboe) ; si elle ne démarre pas, l'app reste utilisable
-> sans son.
+active-la dans les paramètres de l'app (Applis › Musique › Autorisations).
 
 iOS est supporté par Rune mais pas encore empaqueté ici.

@@ -5,6 +5,7 @@ mod icons;
 mod null_audio;
 pub mod state;
 pub mod ui;
+pub mod update;
 
 #[cfg(test)]
 mod tests;
@@ -93,6 +94,15 @@ pub fn spec() -> AppSpec<state::App> {
             ("settings", |s| {
                 state::demo_scene(s);
                 s.view = state::View::Settings;
+            }),
+            ("update", |s| {
+                state::demo_scene(s);
+                s.update = update::UpdateState::Available(update::Release {
+                    version: "0.3.0".into(),
+                    notes: String::new(),
+                    page_url: String::new(),
+                    asset_url: None,
+                });
             }),
             ("empty", |s| {
                 s.demo = true;
