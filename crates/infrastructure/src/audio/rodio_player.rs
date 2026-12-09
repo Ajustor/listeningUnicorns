@@ -40,8 +40,8 @@ impl AudioPort for RodioPlayer {
         let source =
             Decoder::new(BufReader::new(file)).map_err(|e| DomainError::Audio(e.to_string()))?;
 
-        let sink = Sink::try_new(&self.stream_handle)
-            .map_err(|e| DomainError::Audio(e.to_string()))?;
+        let sink =
+            Sink::try_new(&self.stream_handle).map_err(|e| DomainError::Audio(e.to_string()))?;
 
         let vol = *self.volume.lock().unwrap();
         sink.set_volume(vol);

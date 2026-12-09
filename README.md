@@ -1,0 +1,90 @@
+# Music Player
+
+Lecteur de musique local, épuré, pour desktop et mobile. Cœur en Rust (clean
+architecture), interface en [Rune](https://github.com/anomalyco/rune) (UI native
+rendue par GPU).
+
+| Desktop | Mobile |
+|---|---|
+| ![Albums](docs/screenshots/desktop-albums.png) | ![Mobile](docs/screenshots/mobile.png) |
+
+![Lecteur](docs/screenshots/desktop-playing.png)
+
+## Fonctionnalités
+
+- Bibliothèque : **Titres**, **Albums**, **Artistes**, recherche instantanée
+  (insensible aux accents et à la casse).
+- Pochettes extraites des tags (ou `cover.jpg` / `folder.jpg`), chargées en
+  arrière-plan ; la couleur d'accent de l'interface suit la pochette en cours.
+- Lecteur : lecture/pause, précédent/suivant, barre de progression déplaçable,
+  volume, aléatoire, répétition (tout / un titre), file « À suivre ».
+- Interface adaptative :
+  - **écran large** : barre latérale et barre de lecture en bas ;
+  - **téléphone** : onglets en bas, mini-lecteur flottant, lecteur plein écran
+    (glisser vers le bas pour fermer), marges de sécurité (encoche, barre système).
+- Animations : ressorts sur les boutons, transitions de pages et de pochettes,
+  barres d'égaliseur sur le titre en cours, pochette qui « respire »
+  lecture/pause, progression fluide.
+- Raccourcis : `Espace` lecture/pause, `←`/`→` ±10 s, `N`/`P` suivant/précédent,
+  `S` aléatoire, `R` répétition, `Échap` fermer / retour, touches média.
+
+## Architecture
+
+```
+crates/
+  domain/          entités (Track, Queue, PlayerState), erreurs, trait de dépôt
+  application/     cas d'usage (lecteur, bibliothèque) + ports (audio, scanner)
+  infrastructure/  rodio (audio), lofty + walkdir (scan, pochettes), dépôts
+  app/             interface Rune (état, vues, thème, icônes)
+```
+
+L'interface n'appelle que les cas d'usage ; le scan et l'extraction des pochettes
+tournent sur des threads et reviennent par des canaux, l'UI ne bloque jamais.
+
+## Lancer
+
+Prérequis : la chaîne Rust fixée par `rust-toolchain.toml` (installée
+automatiquement par `rustup`) et, sous Linux, `libasound2-dev pkg-config`
+(+ `libxkbcommon0 libwayland-client0` à l'exécution).
+
+```sh
+cargo run --release
+```
+
+Le dossier `~/Musique` (ou `~/Music`) est analysé au démarrage ; change-le dans
+**Réglages**. Le choix est mémorisé.
+
+### Captures sans écran
+
+Les builds debug de Rune savent rendre une scène en PNG :
+
+```sh
+MUSIC_DEMO_DIR=/chemin/vers/musique cargo run -- --snap out.png --scene albums --size 390x844
+# scènes : tracks, albums, album, artists, playing, queue, settings, empty
+```
+
+### Tests
+
+```sh
+cargo test --workspace
+```
+
+Les tests de l'interface pilotent la vraie mise en page sans fenêtre (taps,
+navigation, mise en page téléphone / desktop).
+
+## Android
+
+```sh
+rustup target add aarch64-linux-android
+scripts/android-build.sh --abi arm64-v8a --install   # ANDROID_HOME, NDK, kotlinc, keytool
+```
+
+L'app lit `/storage/emulated/0/Music`. Elle ne demande pas encore la permission
+« Musique et audio » au lancement : `--install` l'accorde via `adb`, sinon
+active-la dans les paramètres de l'app.
+
+> ⚠️ Le build Android n'a pas encore été testé sur un appareil. La sortie audio
+> passe par rodio/cpal (Oboe) ; si elle ne démarre pas, l'app reste utilisable
+> sans son.
+
+iOS est supporté par Rune mais pas encore empaqueté ici.

@@ -11,109 +11,64 @@ env:
 
 jobs:
   check:
-    name: Check & Clippy
+    name: Clippy & tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      # rust-toolchain.toml selects the toolchain Rune requires.
+      - run: rustup show
 
-      - name: Install ALSA headers
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - name: System dependencies
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config libxkbcommon0 libwayland-client0
 
-      - name: Cache Cargo
-        uses: actions/cache@v4
+      - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: cargo check
-        run: cargo check --workspace
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
 
       - name: cargo clippy
-        run: cargo clippy --workspace -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-  build-linux:
-    name: Build Linux
-    runs-on: ubuntu-latest
+      - name: cargo test
+        run: cargo test --workspace
+
+  build:
+    name: Build ${{ matrix.os }}
     needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bin: music-player
+          - os: windows-latest
+            bin: music-player.exe
+          - os: macos-latest
+            bin: music-player
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup show
 
-      - name: Install dependencies
+      - name: System dependencies
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
 
-      - name: Cache Cargo
-        uses: actions/cache@v4
+      - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-release-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
 
       - name: Build release
-        run: cargo build --release
+        run: cargo build --release -p music-player
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: music-player-linux-x86_64
-          path: target/release/music-player
-
-  build-windows:
-    name: Build Windows
-    runs-on: windows-latest
-    needs: check
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Build release
-        run: cargo build --release
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: music-player-windows-x86_64
-          path: target/release/music-player.exe
-
-  build-macos:
-    name: Build macOS
-    runs-on: macos-latest
-    needs: check
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Build release
-        run: cargo build --release
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: music-player-macos-x86_64
-          path: target/release/music-player
+          name: music-player-${{ runner.os }}
+          path: target/release/${{ matrix.bin }}

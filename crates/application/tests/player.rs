@@ -1,0 +1,169 @@
+//! Player use case against a fake audio backend and an in-memory library.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use application::ports::audio_port::AudioPort;
+use application::usecases::player_usecase::PlayerUseCase;
+use domain::entities::player_state::{PlaybackStatus, RepeatMode};
+use domain::entities::track::{Track, TrackId};
+use domain::errors::DomainError;
+use domain::repositories::track_repository::TrackRepository;
+
+#[derive(Default)]
+struct FakeAudio {
+    finished: Mutex<bool>,
+    played: Mutex<Vec<PathBuf>>,
+}
+
+impl AudioPort for FakeAudio {
+    fn play(&self, path: &Path, _: Duration) -> Result<(), DomainError> {
+        self.played.lock().unwrap().push(path.to_path_buf());
+        *self.finished.lock().unwrap() = false;
+        Ok(())
+    }
+    fn pause(&self) -> Result<(), DomainError> {
+        Ok(())
+    }
+    fn resume(&self) -> Result<(), DomainError> {
+        Ok(())
+    }
+    fn stop(&self) -> Result<(), DomainError> {
+        Ok(())
+    }
+    fn seek(&self, _: Duration) -> Result<(), DomainError> {
+        Ok(())
+    }
+    fn set_volume(&self, _: f32) -> Result<(), DomainError> {
+        Ok(())
+    }
+    fn position(&self) -> Duration {
+        Duration::from_secs(1)
+    }
+    fn is_playing(&self) -> bool {
+        true
+    }
+    fn is_paused(&self) -> bool {
+        false
+    }
+    fn is_finished(&self) -> bool {
+        *self.finished.lock().unwrap()
+    }
+}
+
+#[derive(Default)]
+struct Repo(HashMap<TrackId, Track>);
+
+impl TrackRepository for Repo {
+    fn find_by_id(&self, id: &TrackId) -> Result<Option<Track>, DomainError> {
+        Ok(self.0.get(id).cloned())
+    }
+    fn find_all(&self) -> Result<Vec<Track>, DomainError> {
+        Ok(self.0.values().cloned().collect())
+    }
+    fn search(&self, _: &str) -> Result<Vec<Track>, DomainError> {
+        Ok(vec![])
+    }
+    fn save(&mut self, t: Track) -> Result<(), DomainError> {
+        self.0.insert(t.id.clone(), t);
+        Ok(())
+    }
+    fn save_many(&mut self, ts: Vec<Track>) -> Result<(), DomainError> {
+        for t in ts {
+            self.save(t)?;
+        }
+        Ok(())
+    }
+    fn delete(&mut self, id: &TrackId) -> Result<(), DomainError> {
+        self.0.remove(id);
+        Ok(())
+    }
+    fn clear(&mut self) -> Result<(), DomainError> {
+        self.0.clear();
+        Ok(())
+    }
+    fn count(&self) -> Result<usize, DomainError> {
+        Ok(self.0.len())
+    }
+}
+
+fn setup(n: usize) -> (PlayerUseCase, Arc<FakeAudio>, Vec<TrackId>) {
+    let mut repo = Repo::default();
+    let ids = (0..n)
+        .map(|i| {
+            let t = Track::new(
+                format!("t{i}"),
+                "a",
+                "b",
+                PathBuf::from(format!("/m/{i}.mp3")),
+            );
+            let id = t.id.clone();
+            repo.save(t).unwrap();
+            id
+        })
+        .collect();
+    let audio = Arc::new(FakeAudio::default());
+    let repo: Arc<RwLock<dyn TrackRepository>> = Arc::new(RwLock::new(repo));
+    (PlayerUseCase::new(audio.clone(), repo), audio, ids)
+}
+
+#[test]
+fn play_queue_then_next_and_previous() {
+    let (mut p, _, ids) = setup(3);
+    p.play_queue(ids.clone(), 1).unwrap();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    p.skip_to_next().unwrap();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[2]));
+    p.previous().unwrap();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+}
+
+#[test]
+fn end_of_queue_stops_but_keeps_last_track() {
+    let (mut p, audio, ids) = setup(2);
+    p.play_queue(ids.clone(), 1).unwrap();
+    *audio.finished.lock().unwrap() = true;
+    p.tick();
+    assert_eq!(p.get_state().status, PlaybackStatus::Stopped);
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    // Play again restarts it.
+    p.toggle_play_pause().unwrap();
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+}
+
+#[test]
+fn repeat_all_wraps_and_repeat_one_replays() {
+    let (mut p, audio, ids) = setup(2);
+    p.cycle_repeat();
+    assert_eq!(p.get_state().repeat, RepeatMode::All);
+    p.play_queue(ids.clone(), 1).unwrap();
+    *audio.finished.lock().unwrap() = true;
+    p.tick();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[0]));
+
+    p.cycle_repeat();
+    assert_eq!(p.get_state().repeat, RepeatMode::One);
+    *audio.finished.lock().unwrap() = true;
+    p.tick();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[0]));
+}
+
+#[test]
+fn shuffle_keeps_current_track_and_visits_all() {
+    let (mut p, _, ids) = setup(10);
+    p.play_queue(ids.clone(), 4).unwrap();
+    p.toggle_shuffle();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[4]));
+    let mut seen = vec![ids[4].clone()];
+    for _ in 0..9 {
+        p.skip_to_next().unwrap();
+        seen.push(p.get_state().current_track_id.clone().unwrap());
+    }
+    seen.sort_by_key(|t| t.0);
+    let mut all = ids.clone();
+    all.sort_by_key(|t| t.0);
+    assert_eq!(seen, all);
+}

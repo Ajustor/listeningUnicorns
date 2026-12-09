@@ -1,10 +1,10 @@
-use std::path::Path;
-use std::sync::{Arc, RwLock};
+use crate::ports::library_port::{Artwork, LibraryScannerPort};
 use domain::entities::track::Track;
+use domain::entities::track::TrackId;
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
-use crate::ports::library_port::{Artwork, LibraryScannerPort};
-use domain::entities::track::TrackId;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 pub struct LibraryUseCase {
     scanner: Arc<dyn LibraryScannerPort>,
@@ -16,7 +16,10 @@ impl LibraryUseCase {
         scanner: Arc<dyn LibraryScannerPort>,
         repository: Arc<RwLock<dyn TrackRepository>>,
     ) -> Self {
-        Self { scanner, repository }
+        Self {
+            scanner,
+            repository,
+        }
     }
 
     /// Scan `path` and make it the content of the library (previous

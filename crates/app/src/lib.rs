@@ -1,0 +1,111 @@
+//! Music player: Rune interface over the clean-architecture core
+//! (`domain`, `application`, `infrastructure`).
+
+mod icons;
+mod null_audio;
+pub mod state;
+pub mod ui;
+
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+
+use application::ports::audio_port::AudioPort;
+use application::usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase};
+use domain::repositories::track_repository::TrackRepository;
+use infrastructure::{
+    audio::rodio_player::RodioPlayer, local::file_scanner::LocalFileScanner,
+    persistence::in_memory_repository::InMemoryTrackRepository,
+};
+use rune::{App, AppSpec};
+
+fn default_music_dir() -> PathBuf {
+    if cfg!(target_os = "android") {
+        return PathBuf::from("/storage/emulated/0/Music");
+    }
+    dirs::audio_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Builds the services (audio, library) the UI talks to.
+pub fn install_services() {
+    let repository: Arc<RwLock<dyn TrackRepository>> =
+        Arc::new(RwLock::new(InMemoryTrackRepository::new()));
+    let scanner = Arc::new(LocalFileScanner::new());
+    // An audio backend that cannot start (no device, or a platform where the
+    // backend panics) must not take the UI down: fall back to silence.
+    let audio: Arc<dyn AudioPort> =
+        match std::panic::catch_unwind(RodioPlayer::new).unwrap_or_else(|_| {
+            Err(domain::errors::DomainError::Audio(
+                "initialisation audio impossible".into(),
+            ))
+        }) {
+            Ok((player, stream)) => {
+                // The output stream must outlive the app; it is never dropped.
+                std::mem::forget(stream);
+                Arc::new(player)
+            }
+            Err(e) => {
+                eprintln!("Audio indisponible : {e}");
+                Arc::new(null_audio::NullAudio)
+            }
+        };
+    state::install(state::Services {
+        player: Mutex::new(PlayerUseCase::new(audio, repository.clone())),
+        library: Arc::new(LibraryUseCase::new(scanner, repository)),
+        default_dir: default_music_dir(),
+    });
+}
+
+pub fn spec() -> AppSpec<state::App> {
+    AppSpec {
+        min_size: Some((340.0, 560.0)),
+        setup: Some(state::setup),
+        poll: Some(state::poll),
+        on_key: Some(ui::on_key),
+        scenes: &[
+            ("tracks", |s| state::demo_scene(s)),
+            ("albums", |s| {
+                state::demo_scene(s);
+                s.view = state::View::Albums;
+            }),
+            ("album", |s| {
+                state::demo_scene(s);
+                s.view = state::View::Album(0);
+                s.history = vec![state::View::Albums];
+            }),
+            ("artists", |s| {
+                state::demo_scene(s);
+                s.view = state::View::Artists;
+            }),
+            ("playing", |s| {
+                state::demo_scene(s);
+                s.now_playing = true;
+            }),
+            ("queue", |s| {
+                state::demo_scene(s);
+                s.now_playing = true;
+                s.show_queue = true;
+            }),
+            ("settings", |s| {
+                state::demo_scene(s);
+                s.view = state::View::Settings;
+            }),
+            ("empty", |s| {
+                s.demo = true;
+                s.loaded = true;
+            }),
+        ],
+        ..AppSpec::new("Musique", (1120.0, 760.0), state::App::new, ui::view)
+    }
+}
+
+pub fn start() {
+    install_services();
+    App::new(spec()).media_keys().run();
+}
+
+rune::android_main!(start);

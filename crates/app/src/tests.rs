@@ -1,0 +1,110 @@
+//! Headless UI tests: real layout and input, no window or sound card needed.
+
+use std::path::PathBuf;
+use std::sync::Once;
+
+use domain::entities::track::Track;
+use rune::{Env, Runtime};
+
+use crate::state::{App, View, fmt_time, normalize};
+
+static INIT: Once = Once::new();
+
+fn app() -> App {
+    INIT.call_once(crate::install_services);
+    let mut s = App::new();
+    s.demo = true;
+    let mut tracks = Vec::new();
+    for (artist, album, titles) in [
+        ("Nova Lune", "Marées", ["Sel", "Phare", "Écume"]),
+        ("Kaïo", "Soleil", ["Chaleur", "Sable", "Oasis"]),
+    ] {
+        for (i, t) in titles.iter().enumerate() {
+            let mut tr = Track::new(
+                *t,
+                artist,
+                album,
+                PathBuf::from(format!("/m/{album}/{t}.mp3")),
+            );
+            tr.track_number = Some(i as u32 + 1);
+            tracks.push(tr);
+        }
+    }
+    s.set_library(tracks);
+    s.loaded = true;
+    s
+}
+
+fn runtime(size: (f32, f32)) -> Runtime<App> {
+    let mut rt = Runtime::new(app(), crate::ui::view, size, Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt
+}
+
+fn tap(rt: &mut Runtime<App>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is on screen"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+#[test]
+fn library_is_grouped_into_albums_and_artists() {
+    let s = app();
+    assert_eq!(s.tracks.len(), 6);
+    assert_eq!(s.albums.len(), 2);
+    assert_eq!(s.artists.len(), 2);
+    // Albums keep disc order.
+    let marees = s.albums.iter().find(|a| a.title == "Marées").unwrap();
+    let titles: Vec<_> = marees
+        .tracks
+        .iter()
+        .map(|&i| s.tracks[i].title.as_str())
+        .collect();
+    assert_eq!(titles, ["Sel", "Phare", "Écume"]);
+}
+
+#[test]
+fn search_ignores_case_and_accents() {
+    let mut s = app();
+    s.search = rune::TextEdit::new("ECUME");
+    let hits = s.filtered();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(s.tracks[hits[0]].title, "Écume");
+    s.search = rune::TextEdit::new("kaio");
+    assert_eq!(s.filtered().len(), 3);
+}
+
+#[test]
+fn phone_tabs_navigate_and_album_opens() {
+    let mut rt = runtime((390.0, 844.0));
+    assert!(rt.find("tabs").is_some(), "phone layout shows the tab bar");
+    assert!(rt.find("sidebar").is_none());
+    tap(&mut rt, "tab/1");
+    assert_eq!(rt.state.view, View::Albums);
+    let key = format!("album-{}", rt.state.albums[0].key);
+    tap(&mut rt, &key);
+    assert_eq!(rt.state.view, View::Album(0));
+    tap(&mut rt, "back");
+    assert_eq!(rt.state.view, View::Albums);
+}
+
+#[test]
+fn desktop_uses_sidebar_and_player_bar() {
+    let mut rt = runtime((1200.0, 800.0));
+    assert!(rt.find("sidebar").is_some());
+    assert!(rt.find("bar").is_some());
+    assert!(rt.find("tabs").is_none());
+    tap(&mut rt, "side/2");
+    assert_eq!(rt.state.view, View::Artists);
+}
+
+#[test]
+fn helpers() {
+    assert_eq!(fmt_time(0.0), "0:00");
+    assert_eq!(fmt_time(83.9), "1:23");
+    assert_eq!(fmt_time(3725.0), "1:02:05");
+    assert_eq!(normalize("Maëlle À"), "maelle a");
+}

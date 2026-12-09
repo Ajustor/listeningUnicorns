@@ -1,0 +1,20 @@
+[package]
+name = "music-player"
+version = "0.2.0"
+edition = "2024"
+description = "Lecteur de musique local, interface Rune"
+
+[lib]
+name = "music_player"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "music-player"
+path = "src/main.rs"
+
+[dependencies]
+domain = { path = "../domain" }
+application = { path = "../application" }
+infrastructure = { path = "../infrastructure" }
+rune = { workspace = true }
+dirs = "5"

@@ -15,15 +15,18 @@ pub struct SqliteTrackRepository {
 impl SqliteTrackRepository {
     pub fn open(db_path: &std::path::Path) -> Result<Self, DomainError> {
         let conn = Connection::open(db_path).map_err(|e| DomainError::Storage(e.to_string()))?;
-        let repo = Self { conn: Mutex::new(conn) };
+        let repo = Self {
+            conn: Mutex::new(conn),
+        };
         repo.init_schema()?;
         Ok(repo)
     }
 
     pub fn open_in_memory() -> Result<Self, DomainError> {
-        let conn =
-            Connection::open_in_memory().map_err(|e| DomainError::Storage(e.to_string()))?;
-        let repo = Self { conn: Mutex::new(conn) };
+        let conn = Connection::open_in_memory().map_err(|e| DomainError::Storage(e.to_string()))?;
+        let repo = Self {
+            conn: Mutex::new(conn),
+        };
         repo.init_schema()?;
         Ok(repo)
     }
@@ -168,7 +171,8 @@ impl TrackRepository for SqliteTrackRepository {
             )
             .map_err(|e| DomainError::Storage(e.to_string()))?;
         }
-        tx.commit().map_err(|e| DomainError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| DomainError::Storage(e.to_string()))?;
         Ok(())
     }
 

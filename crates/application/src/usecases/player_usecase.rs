@@ -1,11 +1,11 @@
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
-use domain::entities::player_state::{PlayerState, PlaybackStatus, RepeatMode};
+use crate::ports::audio_port::AudioPort;
+use domain::entities::player_state::{PlaybackStatus, PlayerState, RepeatMode};
 use domain::entities::queue::Queue;
 use domain::entities::track::TrackId;
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
-use crate::ports::audio_port::AudioPort;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 pub struct PlayerUseCase {
     audio: Arc<dyn AudioPort>,
@@ -15,10 +15,7 @@ pub struct PlayerUseCase {
 }
 
 impl PlayerUseCase {
-    pub fn new(
-        audio: Arc<dyn AudioPort>,
-        repository: Arc<RwLock<dyn TrackRepository>>,
-    ) -> Self {
+    pub fn new(audio: Arc<dyn AudioPort>, repository: Arc<RwLock<dyn TrackRepository>>) -> Self {
         let state = PlayerState::default();
         Self {
             audio,

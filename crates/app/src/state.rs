@@ -1,0 +1,873 @@
+//! Application state and the glue to the application layer (use cases).
+//!
+//! Slow work (library scan, artwork extraction) runs on background threads and
+//! reports back through channels drained in [`poll`]; the UI never blocks.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use application::usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase};
+use domain::entities::player_state::{PlaybackStatus, RepeatMode};
+use domain::entities::track::{Track, TrackId};
+use rune::{Color, Image, ImageCache, TextEdit, Tx, Waker};
+
+use crate::ui::theme;
+
+// ── Services (shared with background threads) ────────────────────────────────
+
+pub struct Services {
+    pub player: Mutex<PlayerUseCase>,
+    pub library: Arc<LibraryUseCase>,
+    pub default_dir: PathBuf,
+}
+
+static SERVICES: OnceLock<Services> = OnceLock::new();
+
+pub fn install(services: Services) {
+    let _ = SERVICES.set(services);
+}
+
+pub fn services() -> &'static Services {
+    SERVICES
+        .get()
+        .expect("services installed before the UI starts")
+}
+
+// ── Library model ────────────────────────────────────────────────────────────
+
+pub struct Album {
+    pub key: String,
+    pub title: String,
+    pub artist: String,
+    pub year: Option<u32>,
+    /// Indices into `App::tracks`, in disc order.
+    pub tracks: Vec<usize>,
+}
+
+pub struct Artist {
+    pub name: String,
+    /// Indices into `App::albums`.
+    pub albums: Vec<usize>,
+    pub track_count: usize,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum View {
+    Tracks,
+    Albums,
+    Artists,
+    Settings,
+    Album(usize),
+    Artist(usize),
+}
+
+impl View {
+    pub fn is_root(&self) -> bool {
+        matches!(
+            self,
+            View::Tracks | View::Albums | View::Artists | View::Settings
+        )
+    }
+}
+
+/// What the UI shows of the player, refreshed on every poll.
+#[derive(Clone, PartialEq)]
+pub struct PlayerSnap {
+    pub status: PlaybackStatus,
+    pub current: Option<TrackId>,
+    pub position: f64,
+    pub duration: f64,
+    pub volume: f32,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    pub queue: Vec<TrackId>,
+    pub queue_index: Option<usize>,
+}
+
+impl PlayerSnap {
+    fn read() -> Self {
+        let p = services().player.lock().unwrap();
+        let s = p.get_state();
+        Self {
+            status: s.status,
+            current: s.current_track_id.clone(),
+            position: s.position.as_secs_f64(),
+            duration: s.duration.as_secs_f64(),
+            volume: s.volume,
+            shuffle: s.shuffle,
+            repeat: s.repeat,
+            queue: p.queue().tracks().to_vec(),
+            queue_index: p.queue().current_index(),
+        }
+    }
+
+    pub fn playing(&self) -> bool {
+        self.status == PlaybackStatus::Playing
+    }
+}
+
+pub enum Cover {
+    Loading,
+    Missing,
+    Decoding(Image),
+    Ready { image: Image, accent: Color },
+}
+
+pub struct Toast {
+    pub id: u64,
+    pub text: String,
+    pub until: f64,
+}
+
+enum Msg {
+    Scanned(Result<(PathBuf, Vec<Track>), String>),
+    Artwork(usize, Option<Vec<u8>>),
+}
+
+// ── State ────────────────────────────────────────────────────────────────────
+
+pub struct App {
+    pub tracks: Vec<Track>,
+    /// Lower-cased "title artist album" per track, for search.
+    haystack: Vec<String>,
+    pub by_id: HashMap<TrackId, usize>,
+    /// Track index → album index.
+    pub album_of: Vec<usize>,
+    pub albums: Vec<Album>,
+    pub artists: Vec<Artist>,
+    /// Track indices sorted by title.
+    pub by_title: Vec<usize>,
+
+    pub search: TextEdit,
+    filter_cache: RefCell<Option<(String, Rc<Vec<usize>>)>>,
+
+    pub view: View,
+    pub history: Vec<View>,
+    pub now_playing: bool,
+    pub show_queue: bool,
+
+    pub player: PlayerSnap,
+    /// Seek position while the user drags the progress bar.
+    pub scrub: Option<f64>,
+    pub eq_phase: u32,
+
+    pub covers: HashMap<usize, Cover>,
+    requested: Vec<bool>,
+    pub accent: Color,
+
+    pub music_dir: TextEdit,
+    pub scanning: bool,
+    pub loaded: bool,
+    pub toasts: Vec<Toast>,
+    next_toast: u64,
+    /// Headless preview scenes: the player state is faked, not read.
+    pub demo: bool,
+
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    art_tx: Option<Sender<(usize, TrackId)>>,
+    waker: Option<Waker>,
+    images: Option<ImageCache>,
+    now: f64,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl App {
+    pub fn new() -> Self {
+        let (tx, rx) = channel();
+        let dir = load_dir().unwrap_or_else(|| services().default_dir.clone());
+        Self {
+            tracks: Vec::new(),
+            haystack: Vec::new(),
+            by_id: HashMap::new(),
+            album_of: Vec::new(),
+            albums: Vec::new(),
+            artists: Vec::new(),
+            by_title: Vec::new(),
+            search: TextEdit::new(""),
+            filter_cache: RefCell::new(None),
+            view: View::Tracks,
+            history: Vec::new(),
+            now_playing: false,
+            show_queue: false,
+            player: PlayerSnap::read(),
+            scrub: None,
+            eq_phase: 0,
+            covers: HashMap::new(),
+            requested: Vec::new(),
+            accent: theme::default_accent(),
+            music_dir: TextEdit::new(dir.to_string_lossy().into_owned()),
+            scanning: false,
+            loaded: false,
+            toasts: Vec::new(),
+            next_toast: 0,
+            demo: false,
+            tx,
+            rx,
+            art_tx: None,
+            waker: None,
+            images: None,
+            now: 0.0,
+        }
+    }
+
+    // ── Derived data ──────────────────────────────────────────────────────────
+
+    pub fn query(&self) -> String {
+        normalize(self.search.text.trim())
+    }
+
+    /// Track indices matching the search, sorted by title (cached per query).
+    pub fn filtered(&self) -> Rc<Vec<usize>> {
+        let q = self.query();
+        if let Some((key, list)) = self.filter_cache.borrow().as_ref()
+            && *key == q
+        {
+            return list.clone();
+        }
+        let list: Rc<Vec<usize>> = Rc::new(if q.is_empty() {
+            self.by_title.clone()
+        } else {
+            self.by_title
+                .iter()
+                .copied()
+                .filter(|&i| self.haystack[i].contains(&q))
+                .collect()
+        });
+        *self.filter_cache.borrow_mut() = Some((q, list.clone()));
+        list
+    }
+
+    pub fn filtered_albums(&self) -> Vec<usize> {
+        let q = self.query();
+        (0..self.albums.len())
+            .filter(|&i| {
+                q.is_empty()
+                    || normalize(&format!(
+                        "{} {}",
+                        self.albums[i].title, self.albums[i].artist
+                    ))
+                    .contains(&q)
+            })
+            .collect()
+    }
+
+    pub fn filtered_artists(&self) -> Vec<usize> {
+        let q = self.query();
+        (0..self.artists.len())
+            .filter(|&i| q.is_empty() || normalize(&self.artists[i].name).contains(&q))
+            .collect()
+    }
+
+    pub fn current(&self) -> Option<usize> {
+        self.player
+            .current
+            .as_ref()
+            .and_then(|id| self.by_id.get(id).copied())
+    }
+
+    pub fn up_next(&self) -> Vec<usize> {
+        let Some(i) = self.player.queue_index else {
+            return Vec::new();
+        };
+        self.player
+            .queue
+            .iter()
+            .skip(i + 1)
+            .take(30)
+            .filter_map(|id| self.by_id.get(id).copied())
+            .collect()
+    }
+
+    pub fn shown_position(&self) -> f64 {
+        self.scrub.unwrap_or(self.player.position)
+    }
+
+    pub fn duration(&self) -> f64 {
+        if self.player.duration > 0.0 {
+            return self.player.duration;
+        }
+        self.current()
+            .and_then(|i| self.tracks[i].duration)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
+    /// Artwork of the album a track belongs to, requesting it if needed.
+    pub fn cover_for_track(&self, track: usize) -> Option<&Image> {
+        self.cover(*self.album_of.get(track)?)
+    }
+
+    pub fn cover(&self, album: usize) -> Option<&Image> {
+        match self.covers.get(&album) {
+            Some(Cover::Ready { image, .. }) => Some(image),
+            _ => None,
+        }
+    }
+
+    /// Queue an artwork request for an album (from `view` this is deferred to
+    /// the next poll through `wants_cover`).
+    pub fn wants_cover(&self, album: usize) {
+        if self.requested.get(album).copied().unwrap_or(true) {
+            return;
+        }
+        PENDING_COVERS.with(|p| p.borrow_mut().push(album));
+    }
+
+    // ── Actions ───────────────────────────────────────────────────────────────
+
+    pub fn go(&mut self, view: View) {
+        if view.is_root() {
+            self.history.clear();
+            if view != self.view {
+                self.search.clear();
+            }
+        } else {
+            self.history.push(self.view.clone());
+        }
+        self.view = view;
+    }
+
+    pub fn back(&mut self) {
+        self.view = self.history.pop().unwrap_or(View::Albums);
+    }
+
+    pub fn play_list(&mut self, list: &[usize], index: usize) {
+        if list.is_empty() {
+            return;
+        }
+        let ids: Vec<TrackId> = list.iter().map(|&i| self.tracks[i].id.clone()).collect();
+        let res = services().player.lock().unwrap().play_queue(ids, index);
+        self.after(res);
+    }
+
+    pub fn shuffle_list(&mut self, list: &[usize]) {
+        if list.is_empty() {
+            return;
+        }
+        if !self.player.shuffle {
+            services().player.lock().unwrap().toggle_shuffle();
+        }
+        let start = (self.now.to_bits() as usize).wrapping_mul(2654435761) % list.len();
+        self.play_list(list, start);
+    }
+
+    pub fn toggle(&mut self) {
+        if self.player.current.is_none() {
+            let list = self.filtered();
+            self.play_list(&list, 0);
+            return;
+        }
+        let res = services().player.lock().unwrap().toggle_play_pause();
+        self.after(res);
+    }
+
+    pub fn next(&mut self) {
+        let res = services().player.lock().unwrap().skip_to_next();
+        self.after(res);
+    }
+
+    pub fn previous(&mut self) {
+        let res = services().player.lock().unwrap().previous();
+        self.after(res);
+    }
+
+    pub fn seek(&mut self, seconds: f64) {
+        let d = self.duration();
+        let s = if d > 0.0 {
+            seconds.clamp(0.0, d)
+        } else {
+            seconds.max(0.0)
+        };
+        let res = services()
+            .player
+            .lock()
+            .unwrap()
+            .seek(Duration::from_secs_f64(s));
+        self.after(res);
+    }
+
+    pub fn set_volume(&mut self, v: f32) {
+        let res = services().player.lock().unwrap().set_volume(v);
+        self.after(res);
+    }
+
+    pub fn toggle_shuffle(&mut self) {
+        services().player.lock().unwrap().toggle_shuffle();
+        self.refresh();
+    }
+
+    pub fn cycle_repeat(&mut self) {
+        services().player.lock().unwrap().cycle_repeat();
+        self.refresh();
+    }
+
+    fn after(&mut self, res: Result<(), domain::errors::DomainError>) {
+        if let Err(e) = res {
+            self.toast(format!("Lecture impossible : {e}"));
+        }
+        self.refresh();
+    }
+
+    fn refresh(&mut self) {
+        self.player = PlayerSnap::read();
+        self.update_accent();
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>) {
+        self.next_toast += 1;
+        self.toasts.push(Toast {
+            id: self.next_toast,
+            text: text.into(),
+            until: self.now + 3.2,
+        });
+        self.toasts.retain(|t| t.until > self.now);
+        if self.toasts.len() > 3 {
+            self.toasts.remove(0);
+        }
+    }
+
+    pub fn scan(&mut self) {
+        if self.scanning {
+            return;
+        }
+        let dir = PathBuf::from(self.music_dir.text.trim());
+        self.scanning = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        let library = services().library.clone();
+        std::thread::spawn(move || {
+            let res = library
+                .scan_and_index(&dir)
+                .and_then(|_| library.get_all_tracks())
+                .map(|t| (dir, t))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Scanned(res));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn set_dir_and_scan(&mut self, dir: PathBuf) {
+        self.music_dir = TextEdit::new(dir.to_string_lossy().into_owned());
+        self.scan();
+    }
+
+    // ── Internals ─────────────────────────────────────────────────────────────
+
+    pub(crate) fn set_library(&mut self, tracks: Vec<Track>) {
+        let current = self.player.current.clone();
+        self.tracks = tracks;
+        self.haystack = self
+            .tracks
+            .iter()
+            .map(|t| normalize(&format!("{} {} {}", t.title, t.artist, t.album)))
+            .collect();
+        self.by_id = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id.clone(), i))
+            .collect();
+
+        let mut by_title: Vec<usize> = (0..self.tracks.len()).collect();
+        by_title.sort_by_cached_key(|&i| normalize(&self.tracks[i].title));
+        self.by_title = by_title;
+
+        // Albums, keyed by (album, artist), sorted by title.
+        let mut index: HashMap<(String, String), usize> = HashMap::new();
+        let mut albums: Vec<Album> = Vec::new();
+        for (i, t) in self.tracks.iter().enumerate() {
+            let k = (t.album.clone(), t.artist.clone());
+            let a = *index.entry(k).or_insert_with(|| {
+                albums.push(Album {
+                    key: format!("{}\u{1f}{}", t.album, t.artist),
+                    title: t.album.clone(),
+                    artist: t.artist.clone(),
+                    year: t.year,
+                    tracks: Vec::new(),
+                });
+                albums.len() - 1
+            });
+            albums[a].tracks.push(i);
+        }
+        for a in &mut albums {
+            let tracks = &self.tracks;
+            a.tracks.sort_by_key(|&i| {
+                (
+                    tracks[i].track_number.unwrap_or(u32::MAX),
+                    normalize(&tracks[i].title),
+                )
+            });
+        }
+        albums.sort_by_cached_key(|a| normalize(&a.title));
+        self.album_of = vec![0; self.tracks.len()];
+        for (ai, a) in albums.iter().enumerate() {
+            for &t in &a.tracks {
+                self.album_of[t] = ai;
+            }
+        }
+        self.albums = albums;
+
+        let mut artists: Vec<Artist> = Vec::new();
+        let mut aidx: HashMap<String, usize> = HashMap::new();
+        for (ai, a) in self.albums.iter().enumerate() {
+            let i = *aidx.entry(a.artist.clone()).or_insert_with(|| {
+                artists.push(Artist {
+                    name: a.artist.clone(),
+                    albums: Vec::new(),
+                    track_count: 0,
+                });
+                artists.len() - 1
+            });
+            artists[i].albums.push(ai);
+            artists[i].track_count += a.tracks.len();
+        }
+        artists.sort_by_cached_key(|a| normalize(&a.name));
+        self.artists = artists;
+
+        *self.filter_cache.borrow_mut() = None;
+        self.covers.clear();
+        self.requested = vec![false; self.albums.len()];
+        if !matches!(
+            self.view,
+            View::Tracks | View::Albums | View::Artists | View::Settings
+        ) {
+            self.view = View::Albums;
+            self.history.clear();
+        }
+        if current.is_some() {
+            self.update_accent();
+        }
+    }
+
+    fn request_cover(&mut self, album: usize) {
+        if self.requested.get(album).copied().unwrap_or(true) {
+            return;
+        }
+        self.requested[album] = true;
+        self.covers.insert(album, Cover::Loading);
+        if self.art_tx.is_none() {
+            self.art_tx = Some(spawn_artwork_worker(self.tx.clone(), self.waker.clone()));
+        }
+        let first = self.albums[album].tracks[0];
+        let _ = self
+            .art_tx
+            .as_ref()
+            .unwrap()
+            .send((album, self.tracks[first].id.clone()));
+    }
+
+    fn update_accent(&mut self) {
+        let accent = self
+            .current()
+            .and_then(|t| match self.covers.get(&self.album_of[t]) {
+                Some(Cover::Ready { accent, .. }) => Some(*accent),
+                _ => None,
+            });
+        if let Some(t) = self.current() {
+            self.request_cover(self.album_of[t]);
+        }
+        self.accent = accent.unwrap_or_else(theme::default_accent);
+    }
+}
+
+thread_local! {
+    static PENDING_COVERS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+fn spawn_artwork_worker(tx: Sender<Msg>, waker: Option<Waker>) -> Sender<(usize, TrackId)> {
+    let (req_tx, req_rx) = channel::<(usize, TrackId)>();
+    let library = services().library.clone();
+    std::thread::spawn(move || {
+        while let Ok((album, id)) = req_rx.recv() {
+            let art = library.artwork(&id).ok().flatten().map(|a| a.data);
+            if tx.send(Msg::Artwork(album, art)).is_err() {
+                break;
+            }
+            if let Some(w) = &waker {
+                w();
+            }
+        }
+    });
+    req_tx
+}
+
+// ── Runtime hooks ────────────────────────────────────────────────────────────
+
+pub fn setup(s: &mut App, waker: Waker) {
+    if s.images.is_none() {
+        s.images = Some(ImageCache::new(waker.clone()));
+    }
+    s.waker = Some(waker);
+    if !s.demo {
+        s.scan();
+    }
+}
+
+/// Called by the runtime on wake-ups: drains background results, follows
+/// playback and asks for the next wake-up while something is moving.
+pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    s.now = now;
+    let mut changed = false;
+
+    while let Ok(msg) = s.rx.try_recv() {
+        changed = true;
+        match msg {
+            Msg::Scanned(Ok((dir, tracks))) => {
+                s.scanning = false;
+                let first = !s.loaded;
+                s.loaded = true;
+                let n = tracks.len();
+                s.set_library(tracks);
+                save_dir(&dir);
+                if !first || n > 0 {
+                    s.toast(format!(
+                        "{n} titre{} dans la bibliothèque",
+                        if n > 1 { "s" } else { "" }
+                    ));
+                }
+            }
+            Msg::Scanned(Err(e)) => {
+                s.scanning = false;
+                if s.loaded {
+                    s.toast(e);
+                }
+                s.loaded = true;
+            }
+            Msg::Artwork(album, Some(bytes)) => {
+                if let Some(images) = &s.images {
+                    let image = images.load_scaled(bytes, 320.0, 2.0);
+                    s.covers.insert(album, Cover::Decoding(image));
+                }
+            }
+            Msg::Artwork(album, None) => {
+                s.covers.insert(album, Cover::Missing);
+            }
+        }
+    }
+
+    // Covers asked for while building the view.
+    let pending: Vec<usize> = PENDING_COVERS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    for album in pending {
+        s.request_cover(album);
+    }
+
+    // Finished decodes: keep the image and its accent colour.
+    let mut decoded = Vec::new();
+    for (&album, cover) in &s.covers {
+        if let Cover::Decoding(img) = cover
+            && (img.is_ready() || img.error().is_some())
+        {
+            decoded.push((album, img.clone()));
+        }
+    }
+    for (album, image) in decoded {
+        changed = true;
+        let cover = if image.error().is_some() {
+            Cover::Missing
+        } else {
+            let accent = image
+                .to_rgba()
+                .map(|(_, _, px)| accent_from_rgba(&px))
+                .unwrap_or_else(theme::default_accent);
+            Cover::Ready { image, accent }
+        };
+        s.covers.insert(album, cover);
+        if s.current().map(|t| s.album_of[t]) == Some(album) {
+            s.update_accent();
+        }
+    }
+
+    if s.demo {
+        return changed;
+    }
+
+    // Playback.
+    let was = s.player.clone();
+    {
+        let mut p = services().player.lock().unwrap();
+        p.tick();
+    }
+    let snap = PlayerSnap::read();
+    if snap != was {
+        let track_changed = snap.current != was.current;
+        s.player = snap;
+        if track_changed {
+            s.update_accent();
+        }
+        changed = true;
+    }
+    if s.player.playing() {
+        s.eq_phase = s.eq_phase.wrapping_add(1);
+        changed = true;
+        tx.wake_after(Duration::from_millis(250));
+    }
+
+    // Toasts expire.
+    let before = s.toasts.len();
+    s.toasts.retain(|t| t.until > now);
+    if s.toasts.len() != before {
+        changed = true;
+    }
+    if let Some(next) = s.toasts.iter().map(|t| t.until).reduce(f64::min) {
+        tx.wake_after(Duration::from_secs_f64((next - now).max(0.05)));
+    }
+    if s.scanning {
+        tx.wake_after(Duration::from_millis(300));
+    }
+    changed
+}
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+pub fn normalize(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' | 'À' | 'Á' | 'Â' | 'Ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+            'î' | 'ï' | 'í' | 'ì' | 'Î' | 'Ï' => 'i',
+            'ô' | 'ö' | 'ó' | 'ò' | 'õ' | 'Ô' | 'Ö' => 'o',
+            'ù' | 'û' | 'ü' | 'ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+            'ç' | 'Ç' => 'c',
+            'ñ' | 'Ñ' => 'n',
+            c => c,
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+pub fn fmt_time(sec: f64) -> String {
+    let s = if sec.is_finite() && sec > 0.0 {
+        sec as u64
+    } else {
+        0
+    };
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// A vivid accent from an artwork: weighted mean favouring saturated pixels,
+/// then pushed to a lightness and chroma that read well on the dark theme.
+fn accent_from_rgba(px: &[u8]) -> Color {
+    let step = (px.len() / 4 / 2048).max(1);
+    let (mut r, mut g, mut b, mut w) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for p in px.as_chunks::<4>().0.iter().step_by(step) {
+        let (pr, pg, pb) = (p[0] as f32, p[1] as f32, p[2] as f32);
+        let max = pr.max(pg).max(pb);
+        let min = pr.min(pg).min(pb);
+        let sat = if max > 0.0 { (max - min) / max } else { 0.0 };
+        let light = max / 255.0;
+        let weight = 0.05
+            + sat
+                * sat
+                * if (0.2..0.95).contains(&light) {
+                    1.0
+                } else {
+                    0.2
+                };
+        r += pr * weight;
+        g += pg * weight;
+        b += pb * weight;
+        w += weight;
+    }
+    if w == 0.0 {
+        return theme::default_accent();
+    }
+    let c = theme::rgb((r / w) as u8, (g / w) as u8, (b / w) as u8);
+    let [_, a, bb, _] = c.to_oklab();
+    let hue = bb.atan2(a).to_degrees();
+    let chroma = (a * a + bb * bb).sqrt();
+    if chroma < 0.02 {
+        return theme::default_accent();
+    }
+    rune::oklch_mapped(0.76, chroma.clamp(0.11, 0.17), hue)
+}
+
+fn config_file() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("music-player").join("music_dir"))
+}
+
+fn load_dir() -> Option<PathBuf> {
+    let p = std::fs::read_to_string(config_file()?).ok()?;
+    let p = PathBuf::from(p.trim());
+    p.is_dir().then_some(p)
+}
+
+fn save_dir(dir: &std::path::Path) {
+    if let Some(f) = config_file() {
+        if let Some(parent) = f.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(f, dir.to_string_lossy().as_bytes());
+    }
+}
+
+// ── Preview scenes (headless `--snap --scene …`) ─────────────────────────────
+
+/// Loads the library from `$MUSIC_DEMO_DIR` synchronously, with artwork, and
+/// fakes a playing track: used to render screenshots without a sound card.
+pub fn demo_scene(s: &mut App) {
+    s.demo = true;
+    let dir = std::env::var("MUSIC_DEMO_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| services().default_dir.clone());
+    let lib = services().library.clone();
+    let _ = lib.scan_and_index(&dir);
+    s.set_library(lib.get_all_tracks().unwrap_or_default());
+    s.loaded = true;
+    let images = ImageCache::new(Arc::new(|| {}));
+    for a in 0..s.albums.len() {
+        let first = s.albums[a].tracks[0];
+        s.requested[a] = true;
+        match lib.artwork(&s.tracks[first].id).ok().flatten() {
+            Some(art) => {
+                let image = images.load_scaled(art.data, 320.0, 2.0);
+                let _ = image.wait();
+                let accent = image
+                    .to_rgba()
+                    .map(|(_, _, px)| accent_from_rgba(&px))
+                    .unwrap_or_else(theme::default_accent);
+                s.covers.insert(a, Cover::Ready { image, accent });
+            }
+            None => {
+                s.covers.insert(a, Cover::Missing);
+            }
+        }
+    }
+    s.images = Some(images);
+    if let Some(album) = s.albums.iter().position(|a| a.tracks.len() >= 4) {
+        let list = s.albums[album].tracks.clone();
+        let t = list[1];
+        s.player = PlayerSnap {
+            status: PlaybackStatus::Playing,
+            current: Some(s.tracks[t].id.clone()),
+            position: 4.0,
+            duration: s.tracks[t]
+                .duration
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(10.0),
+            volume: 0.7,
+            shuffle: false,
+            repeat: RepeatMode::All,
+            queue: list.iter().map(|&i| s.tracks[i].id.clone()).collect(),
+            queue_index: Some(1),
+        };
+        s.eq_phase = 3;
+        s.update_accent();
+    }
+}

@@ -3,9 +3,26 @@ members = [
     "crates/domain",
     "crates/application",
     "crates/infrastructure",
-    "src-tauri",
+    "crates/app",
 ]
 resolver = "2"
+
+[workspace.dependencies]
+# Rune UI framework, pinned to a `dev` revision. Every Rune line (dependency and
+# patches below) must share the same URL and rev.
+rune = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+
+# Cargo does not inherit patches from a git dependency: Rune requires these.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "69fda78800d2752d58fdc2ecaa4ba3ba17d8d811" }
 
 [profile.release]
 opt-level = 3

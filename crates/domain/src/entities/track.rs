@@ -14,7 +14,10 @@ impl TrackId {
     /// Stable identifier derived from the file path: rescanning the same
     /// library yields the same ids, so tracks are never duplicated.
     pub fn from_path(path: &std::path::Path) -> Self {
-        Self(Uuid::new_v5(&Uuid::NAMESPACE_URL, path.to_string_lossy().as_bytes()))
+        Self(Uuid::new_v5(
+            &Uuid::NAMESPACE_URL,
+            path.to_string_lossy().as_bytes(),
+        ))
     }
 }
 

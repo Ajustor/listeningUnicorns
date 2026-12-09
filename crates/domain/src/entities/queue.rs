@@ -74,7 +74,10 @@ impl Queue {
         if self.tracks.is_empty() {
             return None;
         }
-        let next = self.current_index.map(|i| (i + 1) % self.tracks.len()).unwrap_or(0);
+        let next = self
+            .current_index
+            .map(|i| (i + 1) % self.tracks.len())
+            .unwrap_or(0);
         self.current_index = Some(next);
         self.tracks.get(next).cloned()
     }

@@ -1,5 +1,5 @@
-use std::time::Duration;
 use super::track::TrackId;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PlaybackStatus {

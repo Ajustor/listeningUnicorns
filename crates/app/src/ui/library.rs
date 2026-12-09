@@ -1,0 +1,691 @@
+//! Library screens: tracks, albums, artists and their detail pages.
+
+use std::borrow::Cow;
+use std::rc::Rc;
+
+use rune::{
+    Color, Cx, El, GrowthSpec, ScrollSpec, Transition, col, el, icon, row, text, text_input,
+};
+
+use super::theme::{Palette, SNAPPY, font};
+use super::widgets::{artwork, empty, equalizer, pill};
+use crate::icons;
+use crate::state::{App, View, fmt_time};
+
+/// The scrolling content column for the current view.
+pub fn content(s: &App, cx: &mut Cx<App>, p: &Palette, wide: bool) -> El {
+    let width = cx
+        .layout_size("content")
+        .map(|[w, _]| w)
+        .unwrap_or(if wide { 700.0 } else { 360.0 });
+    let pad = if wide { 32.0 } else { 16.0 };
+
+    let page = match &s.view {
+        View::Tracks => tracks_page(s, p, pad),
+        View::Albums => albums_page(s, p, pad, width),
+        View::Artists => artists_page(s, p, pad),
+        View::Settings => super::settings::page(s, p, pad),
+        View::Album(a) => album_page(s, *a, p, pad, wide),
+        View::Artist(a) => artist_page(s, *a, p, pad, width),
+    };
+
+    // Soft halo of the current artwork's colour behind the header.
+    let halo = el()
+        .key("halo")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h(320.0)
+        .linear_gradient(
+            std::f32::consts::PI,
+            [(0.0, p.accent.alpha(0.16)), (1.0, Color::TRANSPARENT)],
+        )
+        .a11y_hidden();
+
+    col()
+        .key("content")
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .child(halo)
+        .child(
+            col()
+                .key("content-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(page),
+        )
+}
+
+fn header(
+    s: &App,
+    title: &str,
+    subtitle: Option<String>,
+    p: &Palette,
+    pad: f32,
+    searchable: bool,
+) -> El {
+    let mut h = col()
+        .key("page-header")
+        .w_full()
+        .px(pad)
+        .pt(pad + 4.0)
+        .pb(12.0)
+        .gap(14.0);
+    let mut title_col = col()
+        .gap(2.0)
+        .child(text(title.to_string()).font(font::HERO).color(p.text));
+    if let Some(sub) = subtitle {
+        title_col = title_col.child(text(sub).font(font::SMALL).color(p.dim));
+    }
+    h = h.child(title_col);
+    if searchable {
+        h = h.child(search_field(s, p));
+    }
+    h
+}
+
+fn search_field(s: &App, p: &Palette) -> El {
+    let field = text_input(&s.search, font::BODY)
+        .key("search")
+        .label("Rechercher")
+        .placeholder("Titres, artistes, albums…", p.faint)
+        .color(p.text)
+        .single_line()
+        .grow(1.0)
+        .on_edit(|s: &mut App| &mut s.search);
+    let mut r = row()
+        .key("search-box")
+        .w_full()
+        .max_w(560.0)
+        .h(42.0)
+        .px(14.0)
+        .gap(10.0)
+        .center_y()
+        .radius(12.0)
+        .fill(Color::WHITE.alpha(0.06))
+        .child(icon(&icons::SEARCH, 16.0).color(p.dim))
+        .child(field);
+    if !s.search.text.is_empty() {
+        r = r.child(
+            el().key("search-clear")
+                .role("button")
+                .label("Effacer")
+                .size(24.0, 24.0)
+                .radius(12.0)
+                .center()
+                .hover_fill(Color::WHITE.alpha(0.1))
+                .transition(Transition::scale(0.6).combined(Transition::opacity()))
+                .on_press(|s: &mut App| s.search.clear())
+                .child(icon(&icons::CLOSE, 12.0).color(p.dim)),
+        );
+    }
+    r
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n > 1 { many } else { one })
+}
+
+// ── Tracks ───────────────────────────────────────────────────────────────────
+
+fn tracks_page(s: &App, p: &Palette, pad: f32) -> El {
+    let list = s.filtered();
+    let sub = if s.tracks.is_empty() {
+        None
+    } else {
+        Some(plural(s.tracks.len(), "titre", "titres"))
+    };
+    let mut page = col()
+        .key("tracks-page")
+        .w_full()
+        .pb(24.0)
+        .child(header(s, "Titres", sub, p, pad, true));
+    if s.tracks.is_empty() {
+        return page.child(library_empty(s, p));
+    }
+    if list.is_empty() {
+        return page.child(empty(
+            "no-match",
+            &icons::SEARCH,
+            "Aucun résultat",
+            "Essaie un autre titre, artiste ou album.",
+            p,
+        ));
+    }
+    let actions = row()
+        .key("tracks-actions")
+        .px(pad)
+        .pb(8.0)
+        .gap(10.0)
+        .child(pill(
+            "play-all",
+            Some(&icons::PLAY),
+            "Tout lire",
+            true,
+            p,
+            {
+                let list = list.clone();
+                move |s: &mut App| s.play_list(&list, 0)
+            },
+        ))
+        .child(pill(
+            "shuffle-all",
+            Some(&icons::SHUFFLE),
+            "Aléatoire",
+            false,
+            p,
+            {
+                let list = list.clone();
+                move |s: &mut App| s.shuffle_list(&list)
+            },
+        ));
+    page = page.child(actions);
+    page.child(track_rows("rows", list, pad, true, p))
+}
+
+/// Virtualized list of tracks; tapping one plays the whole list from there.
+fn track_rows(key: &str, list: Rc<Vec<usize>>, pad: f32, with_art: bool, p: &Palette) -> El {
+    let keys = list.clone();
+    let prefix = key.to_string();
+    let p = *p;
+    col()
+        .key(key.to_string())
+        .w_full()
+        .px(pad - 8.0)
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            list.len(),
+            60.0,
+            move |s: &App, i| Cow::Owned(format!("{prefix}/{}", s.tracks[keys[i]].id)),
+            move |s: &App, i| track_row(s, &list, i, with_art, &p),
+        )
+}
+
+pub fn track_row(s: &App, list: &Rc<Vec<usize>>, pos: usize, with_art: bool, p: &Palette) -> El {
+    let ti = list[pos];
+    let t = &s.tracks[ti];
+    let current = s.current() == Some(ti);
+    let title_color = if current { p.accent } else { p.text };
+    let list = list.clone();
+
+    let lead: El = if with_art {
+        let mut a = el().size(44.0, 44.0).child(artwork(
+            s,
+            format!("art-{ti}"),
+            s.album_of.get(ti).copied(),
+            Some(44.0),
+            8.0,
+            p,
+        ));
+        if current {
+            a = a.child(
+                el().absolute(0.0, 0.0)
+                    .size(44.0, 44.0)
+                    .radius(8.0)
+                    .center()
+                    .fill(Color::BLACK.alpha(0.45))
+                    .transition(Transition::opacity())
+                    .child(equalizer(
+                        &format!("eq-{ti}"),
+                        s.eq_phase,
+                        s.player.playing(),
+                        p.accent,
+                    )),
+            );
+        }
+        a
+    } else {
+        let n = t
+            .track_number
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| (pos + 1).to_string());
+        let inner = if current {
+            equalizer(
+                &format!("eq-{ti}"),
+                s.eq_phase,
+                s.player.playing(),
+                p.accent,
+            )
+        } else {
+            text(n).font(font::SMALL).color(p.faint)
+        };
+        el().size(28.0, 44.0).center().child(inner)
+    };
+
+    let meta = if with_art {
+        format!("{} · {}", t.artist, t.album)
+    } else {
+        t.artist.clone()
+    };
+    row()
+        .key(format!("row-{ti}"))
+        .role("button")
+        .label(format!("{} — {}", t.title, t.artist))
+        .w_full()
+        .h(60.0)
+        .px(8.0)
+        .gap(12.0)
+        .center_y()
+        .radius(12.0)
+        .fill(if current {
+            p.accent.alpha(0.08)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(Color::WHITE.alpha(0.05))
+        .press_scale(0.985)
+        .motion(SNAPPY)
+        .on_press(move |s: &mut App| s.play_list(&list, pos))
+        .child(lead)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text(t.title.clone())
+                        .font(font::BODY)
+                        .color(title_color)
+                        .truncate(),
+                )
+                .child(text(meta).font(font::SMALL).color(p.dim).truncate()),
+        )
+        .child(
+            text(
+                t.duration
+                    .map(|d| fmt_time(d.as_secs_f64()))
+                    .unwrap_or_default(),
+            )
+            .font(font::SMALL)
+            .color(p.faint),
+        )
+}
+
+fn library_empty(s: &App, p: &Palette) -> El {
+    if s.scanning || !s.loaded {
+        return empty(
+            "scanning",
+            &icons::REFRESH,
+            "Analyse de ta musique…",
+            "Les titres apparaissent dès que le dossier est lu.",
+            p,
+        );
+    }
+    col()
+        .key("lib-empty")
+        .w_full()
+        .items_center()
+        .gap(14.0)
+        .child(empty(
+            "no-tracks",
+            &icons::MUSIC,
+            "Aucune musique trouvée",
+            "Choisis le dossier où se trouvent tes fichiers audio (mp3, flac, ogg, m4a…).",
+            p,
+        ))
+        .child(pill(
+            "open-settings",
+            Some(&icons::FOLDER),
+            "Choisir un dossier",
+            true,
+            p,
+            |s: &mut App| s.go(View::Settings),
+        ))
+}
+
+// ── Albums ───────────────────────────────────────────────────────────────────
+
+fn albums_page(s: &App, p: &Palette, pad: f32, width: f32) -> El {
+    let albums = s.filtered_albums();
+    let sub = (!s.albums.is_empty()).then(|| plural(s.albums.len(), "album", "albums"));
+    let page = col()
+        .key("albums-page")
+        .w_full()
+        .pb(24.0)
+        .child(header(s, "Albums", sub, p, pad, true));
+    if s.tracks.is_empty() {
+        return page.child(library_empty(s, p));
+    }
+    if albums.is_empty() {
+        return page.child(empty(
+            "no-match",
+            &icons::SEARCH,
+            "Aucun album",
+            "Rien ne correspond à ta recherche.",
+            p,
+        ));
+    }
+    page.child(album_grid(s, "album-grid", &albums, p, pad, width))
+}
+
+fn album_grid(s: &App, key: &str, albums: &[usize], p: &Palette, pad: f32, width: f32) -> El {
+    let min = if width < 500.0 { 140.0 } else { 170.0 };
+    let mut grid = el()
+        .key(key.to_string())
+        .w_full()
+        .px(pad)
+        .gap(18.0)
+        .auto_fill_columns(min);
+    for (n, &a) in albums.iter().enumerate() {
+        grid = grid.child(album_card(s, a, n, p));
+    }
+    grid
+}
+
+fn album_card(s: &App, a: usize, n: usize, p: &Palette) -> El {
+    let al = &s.albums[a];
+    let sub = match al.year {
+        Some(y) => format!("{} · {y}", al.artist),
+        None => al.artist.clone(),
+    };
+    col()
+        .key(format!("album-{}", al.key))
+        .role("button")
+        .label(format!("{} — {}", al.title, al.artist))
+        .gap(8.0)
+        .min_w(0.0)
+        .hover_scale(1.03)
+        .press_scale(0.96)
+        .motion(SNAPPY)
+        .transition(Transition::opacity().combined(Transition::offset(0.0, 16.0)))
+        .transition_motion(
+            rune::Spring::new(0.4 + (n.min(12) as f32) * 0.03, 0.1),
+            SNAPPY,
+        )
+        .on_press(move |s: &mut App| s.go(View::Album(a)))
+        .child(
+            artwork(s, format!("acover-{a}"), Some(a), None, 14.0, p).shadow(
+                8.0,
+                24.0,
+                Color::BLACK.alpha(0.35),
+            ),
+        )
+        .child(
+            col()
+                .gap(2.0)
+                .min_w(0.0)
+                .child(
+                    text(al.title.clone())
+                        .font(font::BODY)
+                        .color(p.text)
+                        .truncate(),
+                )
+                .child(text(sub).font(font::SMALL).color(p.dim).truncate()),
+        )
+}
+
+fn album_page(s: &App, a: usize, p: &Palette, pad: f32, wide: bool) -> El {
+    let al = &s.albums[a];
+    let list: Rc<Vec<usize>> = Rc::new(al.tracks.clone());
+    let total: f64 = al
+        .tracks
+        .iter()
+        .filter_map(|&t| s.tracks[t].duration)
+        .map(|d| d.as_secs_f64())
+        .sum();
+    let mut info = format!(
+        "{} · {}",
+        plural(al.tracks.len(), "titre", "titres"),
+        fmt_time(total)
+    );
+    if let Some(y) = al.year {
+        info = format!("{y} · {info}");
+    }
+    let cover_size = if wide { 220.0 } else { 200.0 };
+    let titles = col()
+        .gap(6.0)
+        .min_w(0.0)
+        .shrink()
+        .child(text("ALBUM").font(font::NAV).color(p.accent))
+        .child(text(al.title.clone()).font(font::H1).color(p.text).wrap())
+        .child(
+            text(al.artist.clone())
+                .font(font::BODY)
+                .color(p.dim)
+                .role("link")
+                .on_press({
+                    let name = al.artist.clone();
+                    move |s: &mut App| {
+                        if let Some(i) = s.artists.iter().position(|x| x.name == name) {
+                            s.go(View::Artist(i));
+                        }
+                    }
+                }),
+        )
+        .child(text(info).font(font::SMALL).color(p.faint))
+        .child(
+            row()
+                .pt(10.0)
+                .gap(10.0)
+                .child(pill(
+                    "album-play",
+                    Some(&icons::PLAY),
+                    "Lecture",
+                    true,
+                    p,
+                    {
+                        let list = list.clone();
+                        move |s: &mut App| s.play_list(&list, 0)
+                    },
+                ))
+                .child(pill(
+                    "album-shuffle",
+                    Some(&icons::SHUFFLE),
+                    "Aléatoire",
+                    false,
+                    p,
+                    {
+                        let list = list.clone();
+                        move |s: &mut App| s.shuffle_list(&list)
+                    },
+                )),
+        );
+    let cover = artwork(
+        s,
+        format!("album-hero-{a}"),
+        Some(a),
+        Some(cover_size),
+        18.0,
+        p,
+    )
+    .shadow(14.0, 40.0, Color::BLACK.alpha(0.5));
+    let hero = if wide {
+        row()
+            .w_full()
+            .gap(28.0)
+            .items_end()
+            .child(cover)
+            .child(titles)
+    } else {
+        col()
+            .w_full()
+            .gap(18.0)
+            .items_center()
+            .child(cover)
+            .child(titles.items_center())
+    };
+    col()
+        .key(format!("album-page-{a}"))
+        .w_full()
+        .pb(24.0)
+        .transition(Transition::opacity().combined(Transition::offset(24.0, 0.0)))
+        .child(back_bar(p, pad))
+        .child(col().w_full().px(pad).pb(20.0).child(hero))
+        .child(track_rows("album-rows", list, pad, false, p))
+}
+
+fn back_bar(p: &Palette, pad: f32) -> El {
+    row().key("back-bar").w_full().px(pad - 8.0).pt(12.0).child(
+        row()
+            .key("back")
+            .role("button")
+            .label("Retour")
+            .h(36.0)
+            .px(10.0)
+            .gap(4.0)
+            .center_y()
+            .radius(18.0)
+            .hover_fill(Color::WHITE.alpha(0.08))
+            .press_scale(0.94)
+            .motion(SNAPPY)
+            .on_press(|s: &mut App| s.back())
+            .child(icon(&icons::CHEVRON_LEFT, 18.0).color(p.dim))
+            .child(text("Retour").font(font::SMALL).color(p.dim)),
+    )
+}
+
+// ── Artists ──────────────────────────────────────────────────────────────────
+
+fn artists_page(s: &App, p: &Palette, pad: f32) -> El {
+    let artists = s.filtered_artists();
+    let sub = (!s.artists.is_empty()).then(|| plural(s.artists.len(), "artiste", "artistes"));
+    let mut page = col()
+        .key("artists-page")
+        .w_full()
+        .pb(24.0)
+        .child(header(s, "Artistes", sub, p, pad, true));
+    if s.tracks.is_empty() {
+        return page.child(library_empty(s, p));
+    }
+    if artists.is_empty() {
+        return page.child(empty(
+            "no-match",
+            &icons::SEARCH,
+            "Aucun artiste",
+            "Rien ne correspond à ta recherche.",
+            p,
+        ));
+    }
+    let mut list = col().key("artist-list").w_full().px(pad - 8.0).gap(2.0);
+    for i in artists {
+        let ar = &s.artists[i];
+        let info = format!(
+            "{} · {}",
+            plural(ar.albums.len(), "album", "albums"),
+            plural(ar.track_count, "titre", "titres")
+        );
+        list = list.child(
+            row()
+                .key(format!("artist-{}", ar.name))
+                .role("button")
+                .label(ar.name.clone())
+                .w_full()
+                .h(68.0)
+                .px(8.0)
+                .gap(14.0)
+                .center_y()
+                .radius(14.0)
+                .hover_fill(Color::WHITE.alpha(0.05))
+                .press_scale(0.985)
+                .motion(SNAPPY)
+                .on_press(move |s: &mut App| s.go(View::Artist(i)))
+                .child(artwork(
+                    s,
+                    format!("artist-art-{i}"),
+                    ar.albums.first().copied(),
+                    Some(52.0),
+                    26.0,
+                    p,
+                ))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            text(ar.name.clone())
+                                .font(font::BODY)
+                                .color(p.text)
+                                .truncate(),
+                        )
+                        .child(text(info).font(font::SMALL).color(p.dim)),
+                ),
+        );
+    }
+    page = page.child(list);
+    page
+}
+
+fn artist_page(s: &App, i: usize, p: &Palette, pad: f32, width: f32) -> El {
+    let ar = &s.artists[i];
+    let all: Rc<Vec<usize>> = Rc::new(
+        ar.albums
+            .iter()
+            .flat_map(|&a| s.albums[a].tracks.iter().copied())
+            .collect(),
+    );
+    let hero = row()
+        .w_full()
+        .px(pad)
+        .pb(18.0)
+        .gap(18.0)
+        .center_y()
+        .child(
+            artwork(
+                s,
+                format!("artist-hero-{i}"),
+                ar.albums.first().copied(),
+                Some(96.0),
+                48.0,
+                p,
+            )
+            .shadow(10.0, 30.0, Color::BLACK.alpha(0.45)),
+        )
+        .child(
+            col()
+                .gap(4.0)
+                .shrink()
+                .min_w(0.0)
+                .child(text("ARTISTE").font(font::NAV).color(p.accent))
+                .child(text(ar.name.clone()).font(font::H1).color(p.text).wrap())
+                .child(
+                    text(format!(
+                        "{} · {}",
+                        plural(ar.albums.len(), "album", "albums"),
+                        plural(ar.track_count, "titre", "titres")
+                    ))
+                    .font(font::SMALL)
+                    .color(p.dim),
+                ),
+        );
+    let actions = row()
+        .px(pad)
+        .pb(18.0)
+        .gap(10.0)
+        .child(pill(
+            "artist-play",
+            Some(&icons::PLAY),
+            "Lecture",
+            true,
+            p,
+            {
+                let all = all.clone();
+                move |s: &mut App| s.play_list(&all, 0)
+            },
+        ))
+        .child(pill(
+            "artist-shuffle",
+            Some(&icons::SHUFFLE),
+            "Aléatoire",
+            false,
+            p,
+            {
+                let all = all.clone();
+                move |s: &mut App| s.shuffle_list(&all)
+            },
+        ));
+    col()
+        .key(format!("artist-page-{i}"))
+        .w_full()
+        .pb(24.0)
+        .transition(Transition::opacity().combined(Transition::offset(24.0, 0.0)))
+        .child(back_bar(p, pad))
+        .child(hero)
+        .child(actions)
+        .child(text("Albums").font(font::H2).color(p.text).px(pad).pb(12.0))
+        .child(album_grid(s, "artist-albums", &ar.albums, p, pad, width))
+}

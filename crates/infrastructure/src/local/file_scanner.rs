@@ -18,7 +18,12 @@ impl LocalFileScanner {
             .unwrap_or("Unknown")
             .to_string();
 
-        let mut track = Track::new(stem.clone(), "Unknown Artist", "Unknown Album", path.to_path_buf());
+        let mut track = Track::new(
+            stem.clone(),
+            "Unknown Artist",
+            "Unknown Album",
+            path.to_path_buf(),
+        );
 
         // Best-effort metadata reading with lofty
         if let Some(tagged) = Self::try_read_lofty(path) {
@@ -29,9 +34,13 @@ impl LocalFileScanner {
     }
 
     fn try_read_lofty(path: &Path) -> Option<Track> {
-        use lofty::{Probe, TaggedFileExt, AudioFile, ItemKey};
+        use lofty::{AudioFile, ItemKey, Probe, TaggedFileExt};
 
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Unknown").to_string();
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Unknown")
+            .to_string();
         let mut track = Track::new(stem, "Unknown Artist", "Unknown Album", path.to_path_buf());
 
         let tagged = Probe::open(path).ok()?.read().ok()?;
@@ -44,19 +53,30 @@ impl LocalFileScanner {
         let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
 
         if let Some(v) = tag.get_string(&ItemKey::TrackTitle) {
-            if !v.is_empty() { track.title = v.to_string(); }
+            if !v.is_empty() {
+                track.title = v.to_string();
+            }
         }
-        if let Some(v) = tag.get_string(&ItemKey::TrackArtist)
-            .or_else(|| tag.get_string(&ItemKey::AlbumArtist)) {
-            if !v.is_empty() { track.artist = v.to_string(); }
+        if let Some(v) = tag
+            .get_string(&ItemKey::TrackArtist)
+            .or_else(|| tag.get_string(&ItemKey::AlbumArtist))
+        {
+            if !v.is_empty() {
+                track.artist = v.to_string();
+            }
         }
         if let Some(v) = tag.get_string(&ItemKey::AlbumTitle) {
-            if !v.is_empty() { track.album = v.to_string(); }
+            if !v.is_empty() {
+                track.album = v.to_string();
+            }
         }
 
         if let Some(v) = tag.get_string(&ItemKey::TrackNumber) {
             // Handle "3/12" style numbers.
-            track.track_number = v.split('/').next().and_then(|n| n.trim().parse::<u32>().ok());
+            track.track_number = v
+                .split('/')
+                .next()
+                .and_then(|n| n.trim().parse::<u32>().ok());
         }
 
         if let Some(v) = tag.get_string(&ItemKey::Year) {
@@ -82,7 +102,10 @@ impl LocalFileScanner {
             .find(|p| p.pic_type() == PictureType::CoverFront)
             .or_else(|| pictures.first())?;
         let mime_type = pic.mime_type().as_str().to_string();
-        Some(Artwork { mime_type, data: pic.data().to_vec() })
+        Some(Artwork {
+            mime_type,
+            data: pic.data().to_vec(),
+        })
     }
 
     fn sidecar_artwork(path: &Path) -> Option<Artwork> {
@@ -91,9 +114,17 @@ impl LocalFileScanner {
         let entries = std::fs::read_dir(dir).ok()?;
         for entry in entries.flatten() {
             let p = entry.path();
-            let stem = p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_lowercase());
-            let ext = p.extension().and_then(|s| s.to_str()).map(|s| s.to_lowercase());
-            let (Some(stem), Some(ext)) = (stem, ext) else { continue };
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_lowercase());
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_lowercase());
+            let (Some(stem), Some(ext)) = (stem, ext) else {
+                continue;
+            };
             if !NAMES.contains(&stem.as_str()) {
                 continue;
             }
@@ -104,7 +135,10 @@ impl LocalFileScanner {
                 _ => continue,
             };
             if let Ok(data) = std::fs::read(&p) {
-                return Some(Artwork { mime_type: mime_type.to_string(), data });
+                return Some(Artwork {
+                    mime_type: mime_type.to_string(),
+                    data,
+                });
             }
         }
         None
