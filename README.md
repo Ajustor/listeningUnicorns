@@ -111,8 +111,11 @@ ANDROID_KEYSTORE=… ANDROID_KEYSTORE_PASSWORD=… \
   scripts/android-build.sh --release --abi arm64-v8a --install   # ANDROID_HOME, NDK, kotlinc, keytool
 ```
 
-L'app lit `/storage/emulated/0/Music`. Elle ne demande pas encore la permission
-« Musique et audio » au lancement : `--install` l'accorde via `adb`, sinon
-active-la dans les paramètres de l'app (Applis › Musique › Autorisations).
+Au premier lancement, l'app demande l'autorisation « Musique et audio »
+(`MusicActivity`, `android/java/`). Si elle est refusée, la bibliothèque affiche
+un bouton « Autoriser », qui ouvre les réglages Android de l'app quand le système
+ne propose plus la fenêtre. Le dossier par défaut est `/storage/emulated/0/Music`.
+Pour en changer : Réglages › Parcourir…, un explorateur intégré qui liste la
+mémoire du téléphone et les cartes SD, et le nombre de titres de chaque dossier.
 
 iOS est supporté par Rune mais pas encore empaqueté ici.

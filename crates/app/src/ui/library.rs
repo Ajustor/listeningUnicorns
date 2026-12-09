@@ -305,6 +305,9 @@ pub fn track_row(s: &App, list: &Rc<Vec<usize>>, pos: usize, with_art: bool, p: 
 }
 
 fn library_empty(s: &App, p: &Palette) -> El {
+    if s.access != crate::platform::Access::Granted {
+        return super::folders::access_card(s, p);
+    }
     if s.scanning || !s.loaded {
         return empty(
             "scanning",
@@ -332,7 +335,7 @@ fn library_empty(s: &App, p: &Palette) -> El {
             "Choisir un dossier",
             true,
             p,
-            |s: &mut App| s.go(View::Settings),
+            |s: &mut App| s.open_browser(),
         ))
 }
 

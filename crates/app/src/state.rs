@@ -16,6 +16,8 @@ use domain::entities::player_state::{PlaybackStatus, RepeatMode};
 use domain::entities::track::{Track, TrackId};
 use rune::{Color, Image, ImageCache, TextEdit, Tx, Waker};
 
+use crate::folders::Browser;
+use crate::platform::{self, Access};
 use crate::ui::theme;
 use crate::update::{self, UpdateState};
 
@@ -163,6 +165,10 @@ pub struct App {
     pub accent: Color,
 
     pub music_dir: TextEdit,
+    /// Folder browser sheet, when open.
+    pub browser: Option<Browser>,
+    /// Can the music files be read (Android permission)?
+    pub access: Access,
     pub scanning: bool,
     pub loaded: bool,
     pub toasts: Vec<Toast>,
@@ -212,6 +218,8 @@ impl App {
             requested: Vec::new(),
             accent: theme::default_accent(),
             music_dir: TextEdit::new(dir.to_string_lossy().into_owned()),
+            browser: None,
+            access: platform::storage_access(),
             scanning: false,
             loaded: false,
             toasts: Vec::new(),
@@ -527,6 +535,27 @@ impl App {
         }
     }
 
+    // ── Music folder ──────────────────────────────────────────────────────────
+
+    pub fn open_browser(&mut self) {
+        let start = PathBuf::from(self.music_dir.text.trim());
+        self.browser = Some(Browser::open(&start));
+    }
+
+    /// Uses the folder shown in the browser as the music folder.
+    pub fn pick_browsed(&mut self) {
+        if let Some(b) = self.browser.take() {
+            self.set_dir_and_scan(b.path);
+        }
+    }
+
+    /// Asks Android for the storage permission (or opens the app settings).
+    pub fn ask_access(&mut self) {
+        if !platform::request_storage() {
+            self.toast("Autorise « Musique et audio » dans les réglages Android de l'app");
+        }
+    }
+
     pub fn set_dir_and_scan(&mut self, dir: PathBuf) {
         self.music_dir = TextEdit::new(dir.to_string_lossy().into_owned());
         self.scan();
@@ -678,9 +707,15 @@ pub fn setup(s: &mut App, waker: Waker) {
     if s.images.is_none() {
         s.images = Some(ImageCache::new(waker.clone()));
     }
+    platform::set_waker(waker.clone());
     s.waker = Some(waker);
     if !s.demo {
-        s.scan();
+        s.access = platform::storage_access();
+        // Without the permission the scan would find nothing: it starts
+        // when Android grants it (see `poll`).
+        if s.access == Access::Granted {
+            s.scan();
+        }
         if std::env::var_os("MUSIC_PLAYER_NO_UPDATE").is_none() {
             s.check_updates(false);
         }
@@ -692,6 +727,18 @@ pub fn setup(s: &mut App, waker: Waker) {
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     s.now = now;
     let mut changed = false;
+
+    let access = platform::storage_access();
+    if access != s.access && !s.demo {
+        changed = true;
+        s.access = access;
+        if access == Access::Granted {
+            s.scan();
+            if let Some(b) = &mut s.browser {
+                b.refresh();
+            }
+        }
+    }
 
     while let Ok(msg) = s.rx.try_recv() {
         changed = true;
@@ -909,6 +956,7 @@ pub fn demo_scene(s: &mut App) {
     let _ = lib.scan_and_index(&dir);
     s.set_library(lib.get_all_tracks().unwrap_or_default());
     s.loaded = true;
+    s.music_dir = TextEdit::new(dir.to_string_lossy().into_owned());
     let images = ImageCache::new(Arc::new(|| {}));
     for a in 0..s.albums.len() {
         let first = s.albums[a].tracks[0];

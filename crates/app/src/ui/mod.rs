@@ -2,6 +2,7 @@
 //! window: desktop (sidebar + bottom bar) or phone (tabs + mini player)
 //! depending on the window width.
 
+pub mod folders;
 pub mod library;
 pub mod nav;
 pub mod player;
@@ -55,6 +56,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if s.now_playing {
         root = root.child(player::now_playing(s, cx, &p, w, h, safe));
     }
+    if let Some(b) = &s.browser {
+        root = root.child(folders::sheet(s, b, &p, w, h, safe));
+    }
     if let Some(banner) = update::banner(s, &p, w, top, wide) {
         root = root.child(banner);
     }
@@ -88,6 +92,13 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
 
 /// Window-wide keyboard shortcuts (ignored while typing in a field).
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.browser.is_some() {
+        if ev.key == Key::Escape {
+            folders::close_or_up(s);
+            return true;
+        }
+        return false;
+    }
     if tx.text_focused() {
         return false;
     }

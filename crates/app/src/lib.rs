@@ -1,8 +1,10 @@
 //! Music player: Rune interface over the clean-architecture core
 //! (`domain`, `application`, `infrastructure`).
 
+pub mod folders;
 mod icons;
 mod null_audio;
+pub mod platform;
 pub mod state;
 pub mod ui;
 pub mod update;
@@ -103,6 +105,22 @@ pub fn spec() -> AppSpec<state::App> {
                     page_url: String::new(),
                     asset_url: None,
                 });
+            }),
+            ("folders", |s| {
+                state::demo_scene(s);
+                s.view = state::View::Settings;
+                // Shows the artist folders of the demo library.
+                s.open_browser();
+                if let Some(b) = &mut s.browser
+                    && let Some(parent) = b.path.parent()
+                {
+                    b.enter(parent.to_path_buf());
+                }
+            }),
+            ("access", |s| {
+                s.demo = true;
+                s.loaded = true;
+                s.access = platform::Access::Denied;
             }),
             ("empty", |s| {
                 s.demo = true;

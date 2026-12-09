@@ -57,7 +57,8 @@ python3 "$RUNE_DIR/../../scripts/check_android_so.py" --so "$SO" --clang "$MIN_C
 
 OUT="$ROOT/target/android/$ABI"
 rm -rf "$OUT"; mkdir -p "$OUT/dex" "$OUT/apk/lib/$ABI"
-kotlinc -cp "$ANDROID_JAR" -jvm-target 11 -d "$OUT/classes.jar" "$RUNE_DIR"/android/src/main/java/dev/rune/*.kt
+kotlinc -cp "$ANDROID_JAR" -jvm-target 11 -d "$OUT/classes.jar" "$RUNE_DIR"/android/src/main/java/dev/rune/*.kt \
+  "$ROOT"/android/java/com/ajustor/musicplayer/*.kt
 KOTLIN_HOME="$(cd "$(dirname "$(command -v kotlinc)")/.." && pwd)"
 STDLIB="$(ls "$KOTLIN_HOME"/lib/kotlin-stdlib.jar "$KOTLIN_HOME"/libexec/lib/kotlin-stdlib.jar 2>/dev/null | head -n 1 || true)"
 "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" "$OUT/classes.jar" ${STDLIB:+"$STDLIB"}
@@ -91,5 +92,5 @@ echo "APK : $APK"
 if [ "$INSTALL" -eq 1 ]; then
   adb install -r "$APK"
   adb shell pm grant com.ajustor.musicplayer android.permission.READ_MEDIA_AUDIO 2>/dev/null || true
-  adb shell am start -n com.ajustor.musicplayer/dev.rune.RuneActivity
+  adb shell am start -n com.ajustor.musicplayer/.MusicActivity
 fi

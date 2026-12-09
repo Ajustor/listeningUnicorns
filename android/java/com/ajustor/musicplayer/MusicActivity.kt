@@ -1,0 +1,85 @@
+package com.ajustor.musicplayer
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import dev.rune.RuneActivity
+
+/**
+ * Rune's activity plus the storage permission: asks for "Music and audio"
+ * on first launch and lets the Rust side ask again (or open the app's
+ * settings once Android stops showing the dialog).
+ */
+class MusicActivity : RuneActivity() {
+    private val permission: String
+        get() = if (Build.VERSION.SDK_INT >= 33) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState) // loads libmusic_player.so
+        nativeAttach()
+        report()
+        if (!hasStorage() && !asked()) requestStorage()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        report() // the permission may have changed in the system settings
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        report()
+    }
+
+    /** Called from Rust, on any thread. */
+    fun requestStorage() {
+        runOnUiThread {
+            when {
+                hasStorage() -> report()
+                // Refused twice: Android no longer shows the dialog.
+                asked() && !shouldShowRequestPermissionRationale(permission) -> openSettings()
+                else -> {
+                    getPreferences(MODE_PRIVATE).edit().putBoolean(ASKED, true).apply()
+                    requestPermissions(arrayOf(permission), REQUEST)
+                }
+            }
+        }
+    }
+
+    /** Called from Rust, on any thread. */
+    fun openSettings() {
+        runOnUiThread {
+            startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(Uri.fromParts("package", packageName, null)),
+            )
+        }
+    }
+
+    private fun hasStorage() = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun asked() = getPreferences(MODE_PRIVATE).getBoolean(ASKED, false)
+
+    private fun report() = nativeStorage(hasStorage())
+
+    private external fun nativeAttach()
+
+    private external fun nativeStorage(granted: Boolean)
+
+    private companion object {
+        const val REQUEST = 0x4d50
+        const val ASKED = "storage_asked"
+    }
+}

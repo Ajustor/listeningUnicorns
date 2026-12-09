@@ -5,6 +5,7 @@ use rune::{Color, El, FileDialogOptions, col, el, icon, row, text, text_input};
 use super::theme::{Palette, font};
 use super::widgets::{pill, pill_base};
 use crate::icons;
+use crate::platform::Access;
 use crate::state::App;
 
 pub fn page(s: &App, p: &Palette, pad: f32) -> El {
@@ -31,19 +32,22 @@ pub fn page(s: &App, p: &Palette, pad: f32) -> El {
         .child(field);
 
     let mut buttons = row().key("dir-actions").gap(10.0).flex_wrap();
-    if cfg!(not(target_os = "android")) {
-        buttons = buttons.child(
-            pill_base("browse", Some(&icons::FOLDER), "Parcourir…", false, p).on_press(
-                |_s: &mut App, tx: &mut rune::Tx| {
-                    tx.open_folder(FileDialogOptions::default(), |s: &mut App, res, _| {
-                        if let Ok(Some(path)) = res {
-                            s.set_dir_and_scan(path);
-                        }
-                    });
-                },
-            ),
-        );
-    }
+    buttons = buttons.child(
+        pill_base("browse", Some(&icons::FOLDER), "Parcourir…", false, p).on_press(
+            |s: &mut App, tx: &mut rune::Tx| {
+                if cfg!(any(target_os = "android", target_os = "ios")) {
+                    s.open_browser();
+                    return;
+                }
+                // System dialog on desktop; the in-app browser if there is none.
+                tx.open_folder(FileDialogOptions::default(), |s: &mut App, res, _| match res {
+                    Ok(Some(path)) => s.set_dir_and_scan(path),
+                    Ok(None) => {}
+                    Err(_) => s.open_browser(),
+                });
+            },
+        ),
+    );
     let scan_label = if s.scanning { "Analyse…" } else { "Analyser" };
     buttons = buttons.child(pill(
         "rescan",
@@ -105,6 +109,11 @@ pub fn page(s: &App, p: &Palette, pad: f32) -> El {
         .pb(32.0)
         .gap(16.0)
         .child(text("Réglages").font(font::HERO).color(p.text))
+        .child(if s.access == Access::Granted {
+            el()
+        } else {
+            card("card-access", "Autorisation", super::folders::access_card(s, p))
+        })
         .child(card(
             "card-dir",
             "Bibliothèque",

@@ -2016,6 +2016,7 @@ dependencies = [
  "dirs",
  "domain",
  "infrastructure",
+ "jni 0.21.1",
  "ndk-context",
  "rune",
  "self-replace",

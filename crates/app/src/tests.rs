@@ -108,3 +108,30 @@ fn helpers() {
     assert_eq!(fmt_time(3725.0), "1:02:05");
     assert_eq!(normalize("Maëlle À"), "maelle a");
 }
+
+#[test]
+fn folder_browser_picks_a_folder() {
+    let root = std::env::temp_dir().join(format!("mp-browse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("Musique/Album")).unwrap();
+    std::fs::write(root.join("Musique/Album/a.mp3"), b"").unwrap();
+
+    let mut rt = runtime((390.0, 844.0));
+    rt.state.music_dir = rune::TextEdit::new(root.to_string_lossy().into_owned());
+    // On a phone "Parcourir…" opens it; on desktop it is the system dialog.
+    rt.state.open_browser();
+    rt.invalidate();
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let b = rt.state.browser.as_ref().expect("the browser opens");
+    assert_eq!(b.path, root);
+    assert_eq!(b.dirs[0].songs, 1);
+
+    tap(&mut rt, "fb/d-Musique");
+    assert_eq!(rt.state.browser.as_ref().unwrap().path, root.join("Musique"));
+    tap(&mut rt, "fb/pick");
+    assert!(rt.state.browser.is_none());
+    assert_eq!(rt.state.music_dir.text, root.join("Musique").to_string_lossy());
+    std::fs::remove_dir_all(&root).unwrap();
+}
