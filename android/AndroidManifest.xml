@@ -12,6 +12,8 @@
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <!-- Vérification et téléchargement des mises à jour. -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <application
         android:label="Musique"

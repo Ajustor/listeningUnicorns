@@ -118,4 +118,19 @@ pub fn start() {
     App::new(spec()).media_keys().run();
 }
 
-rune::android_main!(start);
+// Equivalent of `rune::android_main!(start)`, which also hands the JavaVM to
+// `ndk-context`: cpal (audio) reads it to query Android's AudioTrack.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn JNI_OnLoad(
+    vm: *mut std::ffi::c_void,
+    _reserved: *mut std::ffi::c_void,
+) -> i32 {
+    if !vm.is_null() {
+        // SAFETY: ART passes a valid JavaVM* to JNI_OnLoad; it lives as long
+        // as the process. cpal only needs the VM, not an Android Context.
+        unsafe { ndk_context::initialize_android_context(vm, std::ptr::null_mut()) };
+    }
+    // SAFETY: same JavaVM* as above, forwarded unchanged.
+    unsafe { rune::__android::jni_on_load(vm, start) }
+}

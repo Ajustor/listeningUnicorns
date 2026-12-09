@@ -49,6 +49,12 @@ SO="$ROOT/target/$TARGET/$PROFILE/libmusic_player.so"
 RUNE_DIR="$(cargo metadata --manifest-path "$ROOT/Cargo.toml" --format-version 1 \
   | python3 -c 'import json,sys,os; m=json.load(sys.stdin); print(next(os.path.dirname(p["manifest_path"]) for p in m["packages"] if p["name"]=="rune"))')"
 
+# Fail now rather than ship an APK whose library Android cannot load
+# (missing C++ runtime, symbol absent at minSdk 26, no JNI_OnLoad…).
+MIN_CC="$(ls -1 "$NDK_BIN/$TARGET"26-clang 2>/dev/null || echo "$CC_PATH")"
+python3 "$RUNE_DIR/../../scripts/check_android_so.py" --so "$SO" --clang "$MIN_CC" \
+  --nm "$NDK_BIN/llvm-nm" --readelf "$NDK_BIN/llvm-readelf" --require-symbol JNI_OnLoad
+
 OUT="$ROOT/target/android/$ABI"
 rm -rf "$OUT"; mkdir -p "$OUT/dex" "$OUT/apk/lib/$ABI"
 kotlinc -cp "$ANDROID_JAR" -jvm-target 11 -d "$OUT/classes.jar" "$RUNE_DIR"/android/src/main/java/dev/rune/*.kt
@@ -66,8 +72,6 @@ sed -e "s/android:versionCode=\"[0-9]*\"/android:versionCode=\"$VERSION_CODE\"/"
 "$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$OUT/AndroidManifest.xml" -o "$OUT/unaligned.apk"
 cp "$OUT/dex/classes.dex" "$OUT/apk/classes.dex"
 cp "$SO" "$OUT/apk/lib/$ABI/libmusic_player.so"
-# oboe (audio) links the shared C++ runtime.
-cp "$NDK/toolchains/llvm/prebuilt/$PREBUILT/sysroot/usr/lib/$TARGET/libc++_shared.so" "$OUT/apk/lib/$ABI/" 2>/dev/null || true
 (cd "$OUT/apk" && zip -q -r "$OUT/unaligned.apk" classes.dex lib)
 "$BUILD_TOOLS/zipalign" -f -p 4 "$OUT/unaligned.apk" "$OUT/aligned.apk"
 KEYSTORE="${ANDROID_KEYSTORE:-$HOME/.android/music-player.keystore}"
