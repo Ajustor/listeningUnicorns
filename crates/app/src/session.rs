@@ -10,7 +10,8 @@ use std::sync::{Mutex, Once};
 use std::time::Duration;
 
 use application::usecases::player_usecase::PlayerUseCase;
-use domain::entities::player_state::PlaybackStatus;
+use domain::entities::player_state::{PlaybackStatus, PlayerState};
+use domain::entities::track::Track;
 use domain::entities::track::TrackId;
 use rune::Waker;
 
@@ -64,18 +65,7 @@ impl Playback for PlayerUseCase {
         let _ = PlayerUseCase::stop(self);
     }
     fn now_playing(&self) -> Option<NowPlaying> {
-        let t = self.current_track()?;
-        let s = self.get_state();
-        let duration = t.duration.unwrap_or(s.duration);
-        Some(NowPlaying {
-            title: t.title,
-            artist: t.artist,
-            album: t.album,
-            duration_ms: duration.as_millis() as u64,
-            position_ms: s.position.as_millis() as u64,
-            playing: s.status == PlaybackStatus::Playing,
-            cover: None,
-        })
+        now_playing_of(self.current_track(), self.get_state())
     }
     fn key(&self) -> (PlaybackStatus, Option<String>) {
         let s = self.get_state();
@@ -84,6 +74,26 @@ impl Playback for PlayerUseCase {
             s.current_track_id.as_ref().map(|id| id.to_string()),
         )
     }
+}
+
+/// What is shown for the player's state. When the current track is gone from
+/// the library (file deleted, rescan) but still plays, the notification stays
+/// up with empty texts.
+fn now_playing_of(track: Option<Track>, s: &PlayerState) -> Option<NowPlaying> {
+    s.current_track_id.as_ref()?;
+    let (title, artist, album, duration) = match track {
+        Some(t) => (t.title, t.artist, t.album, t.duration.unwrap_or(s.duration)),
+        None => (String::new(), String::new(), String::new(), s.duration),
+    };
+    Some(NowPlaying {
+        title,
+        artist,
+        album,
+        duration_ms: duration.as_millis() as u64,
+        position_ms: s.position.as_millis() as u64,
+        playing: s.status == PlaybackStatus::Playing,
+        cover: None,
+    })
 }
 
 /// What the media notification and the lock screen show.
@@ -507,6 +517,26 @@ mod tests {
         let fx = s.sync(&p);
         assert_eq!(fx.len(), 1);
         assert!(!show_of(&fx).playing);
+    }
+
+    #[test]
+    fn track_missing_from_library_keeps_the_notification() {
+        let state = PlayerState {
+            status: PlaybackStatus::Playing,
+            current_track_id: Some(TrackId::new()),
+            duration: Duration::from_secs(90),
+            ..PlayerState::default()
+        };
+        let now = now_playing_of(None, &state).expect("still shown");
+        assert!(now.playing && now.title.is_empty());
+        assert_eq!(now.duration_ms, 90_000);
+        let mut s = Session::default();
+        let mut p = playing("");
+        p.title = Some(String::new());
+        s.sync(&p);
+        assert!(!s.sync(&p).contains(&Effect::Hide));
+        let idle = PlayerState::default();
+        assert_eq!(now_playing_of(None, &idle), None);
     }
 
     #[test]
