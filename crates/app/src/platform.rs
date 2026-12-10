@@ -63,6 +63,28 @@ pub fn request_storage() -> bool {
     }
 }
 
+/// The managed folder downloaded tracks land in: never the user's music
+/// folder. Android: the app's own external music directory.
+pub fn offline_root() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        android::call_string("offlineDir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(
+                    "/storage/emulated/0/Android/data/com.ajustor.listeningunicorns/files/Music",
+                )
+            })
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        dirs::data_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("listening-unicorns")
+            .join("Hors ligne")
+    }
+}
+
 /// Audio focus changes reported by Android, oldest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -264,24 +286,42 @@ mod android {
         call_with(method, "(F)V", &[jni::objects::JValue::Float(value)])
     }
 
+    /// Calls a `()Ljava/lang/String;` method of the running MusicActivity.
+    pub fn call_string(method: &str) -> Option<String> {
+        with_activity(|env, activity| {
+            let value = env
+                .call_method(activity, method, "()Ljava/lang/String;", &[])
+                .and_then(|v| v.l());
+            let result = match value {
+                Ok(obj) if !obj.is_null() => env.get_string(&obj.into()).ok().map(String::from),
+                _ => None,
+            };
+            if result.is_none() {
+                let _ = env.exception_clear();
+            }
+            result
+        })
+        .flatten()
+    }
+
     fn call_with(method: &str, sig: &str, args: &[jni::objects::JValue]) -> bool {
-        let Some(activity) = ACTIVITY.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-            return false;
-        };
+        with_activity(|env, activity| {
+            let ok = env.call_method(activity, method, sig, args).is_ok();
+            if !ok {
+                let _ = env.exception_clear();
+            }
+            ok
+        })
+        .unwrap_or(false)
+    }
+
+    /// Runs `f` on a thread attached to the JVM, with the running activity.
+    fn with_activity<R>(f: impl FnOnce(&mut JNIEnv, &JObject) -> R) -> Option<R> {
+        let activity = ACTIVITY.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
         let ctx = ndk_context::android_context();
         // SAFETY: JNI_OnLoad stored the process's JavaVM*, valid for its lifetime.
-        let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
-            return false;
-        };
-        let Ok(mut env) = vm.attach_current_thread() else {
-            return false;
-        };
-        let ok = env
-            .call_method(activity.as_obj(), method, sig, args)
-            .is_ok();
-        if !ok {
-            let _ = env.exception_clear();
-        }
-        ok
+        let vm = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }).ok()?;
+        let mut env = vm.attach_current_thread().ok()?;
+        Some(f(&mut env, activity.as_obj()))
     }
 }

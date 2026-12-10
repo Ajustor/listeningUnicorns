@@ -13,6 +13,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -58,6 +59,9 @@ class MusicActivity : RuneActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         report()
     }
+
+    /** Called from Rust: the app's own music folder, where downloads land. */
+    fun offlineDir(): String = getExternalFilesDir(Environment.DIRECTORY_MUSIC)!!.absolutePath
 
     /** Called from Rust, on any thread. */
     fun requestStorage() {

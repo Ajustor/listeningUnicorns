@@ -27,6 +27,8 @@ pub struct Services {
     pub player: Mutex<PlayerUseCase>,
     pub library: Arc<LibraryUseCase>,
     pub default_dir: PathBuf,
+    /// Managed folder the downloaded tracks land in.
+    pub offline_dir: PathBuf,
 }
 
 static SERVICES: OnceLock<Services> = OnceLock::new();
@@ -622,9 +624,10 @@ impl App {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         let library = services().library.clone();
+        let offline = services().offline_dir.clone();
         std::thread::spawn(move || {
             let res = library
-                .scan_and_index(&dir)
+                .scan_and_index_roots(&dir, &[offline])
                 .and_then(|_| library.get_all_tracks())
                 .map(|t| (dir, t))
                 .map_err(|e| e.to_string());
@@ -876,6 +879,7 @@ impl App {
         self.albums = albums;
         self.folders = folder_tree::build(
             &self.lib_root,
+            Some(&services().offline_dir),
             self.tracks
                 .iter()
                 .enumerate()

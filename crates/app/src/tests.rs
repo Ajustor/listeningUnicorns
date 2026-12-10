@@ -236,3 +236,13 @@ fn albums_tab_lists_folders_and_opens_sub_albums() {
     tap(&mut rt, "back");
     assert_eq!(rt.state.view, View::Albums);
 }
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn offline_root_is_under_data_dir() {
+    assert!(
+        crate::platform::offline_root().ends_with("listening-unicorns/Hors ligne"),
+        "{:?}",
+        crate::platform::offline_root()
+    );
+}
