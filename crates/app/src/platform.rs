@@ -320,7 +320,10 @@ mod android {
         _env: JNIEnv,
         _class: jni::objects::JClass,
     ) {
-        crate::state::services().downloads.cancel_all();
+        // Never panic across JNI: without services there is nothing to cancel.
+        if let Some(services) = crate::state::try_services() {
+            services.downloads.cancel_all();
+        }
     }
 
     /// Calls `updateDownloads(IILjava/lang/String;)V` of the running MusicActivity.

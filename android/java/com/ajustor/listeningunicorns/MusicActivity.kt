@@ -17,6 +17,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.system.Os
 import dev.rune.RuneActivity
 
 /**
@@ -34,6 +35,14 @@ class MusicActivity : RuneActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Android sets no HOME: without these, Rust's config folder resolves
+        // to nothing and the settings are never saved.
+        try {
+            Os.setenv("XDG_CONFIG_HOME", filesDir.absolutePath, true)
+            Os.setenv("XDG_DATA_HOME", filesDir.absolutePath, false)
+            Os.setenv("HOME", filesDir.absolutePath, false)
+        } catch (_: Exception) {
+        }
         super.onCreate(savedInstanceState) // loads liblistening_unicorns.so
         nativeAttach()
         report()
@@ -106,35 +115,17 @@ class MusicActivity : RuneActivity() {
         }
     }
 
-    /** Called from Rust, on any thread: `done` of `total` tracks are finished. */
+    /**
+     * Called from Rust, on any thread (the download worker, also with the
+     * app in the background): `done` of `total` tracks are finished.
+     */
     fun updateDownloads(done: Int, total: Int, title: String) {
-        runOnUiThread {
-            try {
-                startForegroundService(
-                    Intent(this, DownloadService::class.java)
-                        .setAction(DownloadService.ACTION_UPDATE)
-                        .putExtra(DownloadService.EXTRA_DONE, done)
-                        .putExtra(DownloadService.EXTRA_TOTAL, total)
-                        .putExtra(DownloadService.EXTRA_TITLE, title),
-                )
-            } catch (_: RuntimeException) {
-                // Background start refused: the downloads go on without a notification.
-            }
-        }
+        runOnUiThread { DownloadService.show(this, done, total, title) }
     }
 
     /** Called from Rust, on any thread: the queue is empty. */
     fun stopDownloads() {
-        // Through the service, so that it stops itself after startForeground.
-        runOnUiThread {
-            try {
-                startForegroundService(
-                    Intent(this, DownloadService::class.java).setAction(DownloadService.ACTION_STOP),
-                )
-            } catch (_: RuntimeException) {
-                // Background start refused: no service is running to stop.
-            }
-        }
+        runOnUiThread { DownloadService.hide() }
     }
 
     // ── Audio focus ──────────────────────────────────────────────────────────

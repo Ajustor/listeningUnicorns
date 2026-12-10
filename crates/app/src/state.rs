@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use application::offline_path;
@@ -51,20 +51,165 @@ pub fn services() -> &'static Services {
         .expect("services installed before the UI starts")
 }
 
+/// The services, if they are installed (JNI callbacks must never panic).
+pub fn try_services() -> Option<&'static Services> {
+    SERVICES.get()
+}
+
 // ── Download events (from the queue's worker thread to the UI) ───────────────
 
-/// Where the queue's callback delivers its events: the running app's channel.
-static DOWNLOAD_SINK: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
+/// Where the queue's callback delivers its events: the running app's
+/// channel and bookkeeping. Filled by `setup`.
+static DOWNLOAD_SINK: Mutex<Option<(Sender<Msg>, SharedBook)>> = Mutex::new(None);
 /// Wakes the UI loop; filled by `setup`.
 static DOWNLOAD_WAKER: OnceLock<Waker> = OnceLock::new();
 
-/// The `DownloadUseCase` callback: hands the event to the UI and wakes it.
+/// The `DownloadUseCase` callback, on the thread that reports the event: does
+/// the bookkeeping, then hands the event to the UI and wakes it.
 pub fn download_event(event: DownloadEvent) {
-    if let Some(tx) = DOWNLOAD_SINK.lock().unwrap().as_ref() {
-        let _ = tx.send(Msg::Download(event));
+    let sink = DOWNLOAD_SINK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some((tx, book)) = sink {
+        let _ = tx.send(book_event(&book, event));
     }
     if let Some(wake) = DOWNLOAD_WAKER.get() {
         wake();
+    }
+}
+
+/// Download bookkeeping done where the queue reports (its worker thread),
+/// not in the UI's poll: Android does not run the poll while the app is in
+/// the background, and the downloads go on there.
+pub(crate) struct Book {
+    pub(crate) index: DownloadIndex,
+    /// Jobs queued and not settled, oldest first: (id, title).
+    pub(crate) pending: Vec<(JobId, String)>,
+    /// Jobs queued / settled since the queue was last idle (the foreground
+    /// notification's "n/total").
+    pub(crate) total: u32,
+    pub(crate) done: u32,
+    /// Sources deleted while their downloads were on the way: what still
+    /// lands for them is deleted.
+    removed: HashSet<SourceId>,
+}
+
+pub(crate) type SharedBook = Arc<Mutex<Book>>;
+
+impl Book {
+    fn new(index: DownloadIndex) -> Self {
+        Self {
+            index,
+            pending: Vec::new(),
+            total: 0,
+            done: 0,
+            removed: HashSet::new(),
+        }
+    }
+}
+
+fn lock_book(book: &Mutex<Book>) -> MutexGuard<'_, Book> {
+    book.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What became of a finished download.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Landed {
+    /// In the library and the download index.
+    Indexed,
+    /// Its source was deleted meanwhile: the file is gone.
+    Dropped,
+    /// On disk, but it could not be read.
+    Failed(String),
+}
+
+/// Applies a queue event to the bookkeeping (index, notification) and
+/// returns what the UI is told. Platform calls are made without the lock.
+fn book_event(book: &Mutex<Book>, event: DownloadEvent) -> Msg {
+    match event {
+        DownloadEvent::Queued { id, ref title } => {
+            let (first, done, total) = {
+                let mut b = lock_book(book);
+                let first = b.total == 0;
+                b.total += 1;
+                b.pending.push((id, title.clone()));
+                (first, b.done, b.total)
+            };
+            if first {
+                platform::downloads_started();
+            }
+            platform::downloads_progress(done, total, title);
+            Msg::Download(event)
+        }
+        DownloadEvent::Finished { id, path, r#ref } => {
+            settle_book(book, id);
+            let landed = land(book, &path, r#ref);
+            Msg::Landed { id, landed }
+        }
+        DownloadEvent::Failed { id, .. } | DownloadEvent::Cancelled { id } => {
+            settle_book(book, id);
+            Msg::Download(event)
+        }
+        DownloadEvent::Idle => {
+            // Idle can come after a new job was queued: stop only when none is left.
+            let stop = {
+                let mut b = lock_book(book);
+                let stop = b.pending.is_empty();
+                if stop {
+                    b.total = 0;
+                    b.done = 0;
+                }
+                stop
+            };
+            if stop {
+                platform::downloads_stopped();
+            }
+            Msg::Download(event)
+        }
+        DownloadEvent::Progress { .. } => Msg::Download(event),
+    }
+}
+
+/// A job is over: reports the batch's progress (the next job's title, or
+/// this one's when none is left).
+fn settle_book(book: &Mutex<Book>, id: JobId) {
+    let (done, total, title) = {
+        let mut b = lock_book(book);
+        let Some(i) = b.pending.iter().position(|(j, _)| *j == id) else {
+            return;
+        };
+        let (_, title) = b.pending.remove(i);
+        b.done += 1;
+        let current = b.pending.first().map_or(title, |(_, t)| t.clone());
+        (b.done, b.total, current)
+    };
+    platform::downloads_progress(done, total, &title);
+}
+
+/// Reads a downloaded file into the library and the download index, unless
+/// its source was deleted meanwhile (then the file is deleted).
+fn land(book: &Mutex<Book>, path: &Path, r#ref: RemoteRef) -> Landed {
+    let library = services().library.clone();
+    let removed = |b: &Book| b.removed.contains(&r#ref.source);
+    if removed(&lock_book(book)) {
+        let _ = library.remove_file(path);
+        return Landed::Dropped;
+    }
+    let indexed = library.index_file(path);
+    let mut b = lock_book(book);
+    if removed(&b) {
+        drop(b);
+        let _ = library.remove_file(path);
+        return Landed::Dropped;
+    }
+    match indexed {
+        Ok(_) => {
+            b.index.insert(path.to_path_buf(), r#ref);
+            let _ = b.index.save();
+            Landed::Indexed
+        }
+        Err(e) => Landed::Failed(e.to_string()),
     }
 }
 
@@ -297,11 +442,22 @@ impl SourceForm {
             .starts_with("http://")
     }
 
-    fn url_is_valid(&self) -> bool {
+    /// Why the URL cannot be used, if it cannot.
+    fn url_error(&self) -> Option<&'static str> {
         let url = self.clean_url().to_ascii_lowercase();
-        ["http://", "https://"]
+        let Some(rest) = ["http://", "https://"]
             .iter()
-            .any(|p| url.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
+            .find_map(|p| url.strip_prefix(p))
+            .filter(|rest| !rest.is_empty())
+        else {
+            return Some("Adresse invalide");
+        };
+        // user:password@host would put a secret in the stored, shown URL.
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.contains('@') {
+            return Some("Adresse invalide : retire l'identifiant de l'adresse");
+        }
+        None
     }
 }
 
@@ -382,7 +538,13 @@ pub struct Toast {
 }
 
 pub(crate) enum Msg {
-    Scanned(Result<(PathBuf, Vec<Track>), String>),
+    /// A scan ended: the library as it now is (`None`: unchanged) and what
+    /// went wrong, if anything (the downloads are indexed even then).
+    Scanned {
+        dir: PathBuf,
+        tracks: Option<Vec<Track>>,
+        error: Option<String>,
+    },
     Artwork(usize, Option<Vec<u8>>),
     Update(UpdateState),
     Download(DownloadEvent),
@@ -396,12 +558,11 @@ pub(crate) enum Msg {
     Fetched(SourceId, Result<Vec<RemoteTrack>, String>),
     /// The offline folder was resolved off the UI thread: go on with the downloads.
     OfflineReady(PathBuf, SourceId, Vec<RemoteTrack>),
-    /// A downloaded file was read into the library (or could not be).
-    Downloaded {
-        title: String,
-        path: PathBuf,
-        r#ref: RemoteRef,
-        result: Result<(), String>,
+    /// A download finished and was booked by the queue's worker (in place of
+    /// `Download(Finished)`).
+    Landed {
+        id: JobId,
+        landed: Landed,
     },
 }
 
@@ -467,11 +628,10 @@ pub struct App {
     /// Downloads in progress or waiting, oldest first.
     pub downloads: Vec<DownloadRow>,
     pub show_downloads: bool,
-    /// Jobs queued / settled since the queue was last idle (the foreground
-    /// notification's "n/total").
-    batch_total: u32,
-    batch_done: u32,
-    pub index: DownloadIndex,
+    /// Download index and notification counters, shared with the queue's worker.
+    book: SharedBook,
+    /// No configuration folder: the settings live in memory (told once).
+    warn_config: bool,
     pub sources: SourceStore,
     pub source_form: Option<SourceForm>,
     /// Counts form openings (see `SourceForm::generation`).
@@ -520,15 +680,26 @@ impl Default for App {
 
 impl App {
     pub fn new() -> Self {
-        let dir = setting_file("sources.json")
-            .and_then(|f| f.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| PathBuf::from("."));
-        Self::new_with_config_dir(dir)
+        let dir = setting_file("sources.json").and_then(|f| f.parent().map(Path::to_path_buf));
+        Self::new_with_config(dir)
     }
 
     /// `new` with an explicit configuration folder (sources, secrets, download
     /// index): tests use a temporary one.
     pub fn new_with_config_dir(config: PathBuf) -> Self {
+        Self::new_with_config(Some(config))
+    }
+
+    /// Without a configuration folder the sources and the download index
+    /// stay in memory, and the user is told once.
+    pub(crate) fn new_with_config(config: Option<PathBuf>) -> Self {
+        let (index, sources) = match &config {
+            Some(dir) => (
+                DownloadIndex::load(dir.join("downloads.json")),
+                SourceStore::load(dir.clone()),
+            ),
+            None => (DownloadIndex::in_memory(), SourceStore::in_memory()),
+        };
         let (tx, rx) = channel();
         let dir = load_dir().unwrap_or_else(|| services().default_dir.clone());
         Self {
@@ -570,10 +741,9 @@ impl App {
             demo: false,
             downloads: Vec::new(),
             show_downloads: false,
-            batch_total: 0,
-            batch_done: 0,
-            index: DownloadIndex::load(config.join("downloads.json")),
-            sources: SourceStore::load(config),
+            book: Arc::new(Mutex::new(Book::new(index))),
+            warn_config: config.is_none(),
+            sources,
             source_form: None,
             form_generation: 0,
             pending_source_delete: None,
@@ -901,7 +1071,12 @@ impl App {
 
     /// Applies what the background threads reported (see [`poll`]).
     pub(crate) fn drain(&mut self) -> bool {
-        drain_messages(self)
+        // Here rather than in `setup`: the clock is running by now.
+        let warned = std::mem::take(&mut self.warn_config);
+        if warned {
+            self.toast("Réglages non enregistrés : dossier de l'app introuvable");
+        }
+        drain_messages(self) || warned
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
@@ -936,6 +1111,8 @@ impl App {
     /// folder, so it waits until the queue is idle.
     fn request_scan(&mut self, explicit: bool) {
         if self.scanning {
+            // Asked for again (permission granted meanwhile…): once more after it.
+            self.scan_deferred = true;
             return;
         }
         if self.downloads_busy() {
@@ -962,15 +1139,17 @@ impl App {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         let library = services().library.clone();
+        let offline = self.offline_dir.clone();
         std::thread::spawn(move || {
             // Resolved here, off the UI thread (JNI and disk on Android).
-            let offline = crate::platform::offline_root();
-            let res = library
+            let offline = offline.unwrap_or_else(crate::platform::offline_root);
+            // The downloads are indexed even when the music folder cannot be read.
+            let error = library
                 .scan_and_index_roots(&dir, &[offline])
-                .and_then(|_| library.get_all_tracks())
-                .map(|t| (dir, t))
-                .map_err(|e| e.to_string());
-            let _ = tx.send(Msg::Scanned(res));
+                .err()
+                .map(|e| e.to_string());
+            let tracks = library.get_all_tracks().ok();
+            let _ = tx.send(Msg::Scanned { dir, tracks, error });
             if let Some(w) = waker {
                 w();
             }
@@ -979,18 +1158,13 @@ impl App {
 
     // ── Downloads ─────────────────────────────────────────────────────────────
 
-    /// Applies a queue event. Returns whether the screen needs a redraw
-    /// (progress is only worth one when the percentage moves).
+    /// Applies a queue event to the screen (the bookkeeping was done by the
+    /// queue's worker, see `book_event`). Returns whether the screen needs a
+    /// redraw (progress is only worth one when the percentage moves).
     pub(crate) fn on_download(&mut self, event: DownloadEvent) -> bool {
         match event {
             DownloadEvent::Queued { id, title } => {
                 if !self.downloads.iter().any(|r| r.id == id) {
-                    let first = self.batch_total == 0;
-                    self.batch_total += 1;
-                    if first {
-                        platform::downloads_started();
-                    }
-                    platform::downloads_progress(self.batch_done, self.batch_total, &title);
                     self.downloads.push(DownloadRow {
                         id,
                         title,
@@ -1011,45 +1185,27 @@ impl App {
                 row.total = total;
                 before != (row.state, row.percent())
             }
-            DownloadEvent::Finished { id, path, r#ref } => {
-                let title = self.settle(id).unwrap_or_default();
-                self.batch.push(title.clone());
-                // Reading the tags is disk work: off the UI thread.
-                let library = services().library.clone();
-                let tx = self.tx.clone();
-                let waker = self.waker.clone();
-                std::thread::spawn(move || {
-                    let result = library
-                        .index_file(&path)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string());
-                    let _ = tx.send(Msg::Downloaded {
-                        title,
-                        path,
-                        r#ref,
-                        result,
-                    });
-                    if let Some(w) = waker {
-                        w();
-                    }
-                });
+            // The worker sends `Msg::Landed` instead; taken as booked.
+            DownloadEvent::Finished { id, .. } => {
+                self.on_landed(id, Landed::Indexed);
                 true
             }
             DownloadEvent::Failed { id, title, error } => {
                 self.inflight.remove(&id);
-                self.settle(id);
+                self.take_row(id);
                 self.toast(format!("Échec : {title} ({error})"));
                 true
             }
             DownloadEvent::Cancelled { id } => {
                 self.inflight.remove(&id);
-                self.settle(id);
+                self.take_row(id);
                 true
             }
             DownloadEvent::Idle => {
-                self.batch_total = 0;
-                self.batch_done = 0;
-                platform::downloads_stopped();
+                // A job queued meanwhile: the batch goes on.
+                if !self.downloads.is_empty() {
+                    return false;
+                }
                 match self.batch.len() {
                     0 => {}
                     1 => self.toast(format!("Téléchargé : {}", self.batch[0])),
@@ -1062,40 +1218,22 @@ impl App {
         }
     }
 
-    /// Removes a finished, failed or cancelled row and reports the batch's
-    /// progress (the next job's title, or this one's when none is left).
-    fn settle(&mut self, id: JobId) -> Option<String> {
-        let title = self.take_row(id)?;
-        self.batch_done += 1;
-        let current = self
-            .downloads
-            .first()
-            .map_or(title.as_str(), |r| r.title.as_str());
-        platform::downloads_progress(self.batch_done, self.batch_total, current);
-        Some(title)
-    }
-
     fn take_row(&mut self, id: JobId) -> Option<String> {
         let i = self.downloads.iter().position(|r| r.id == id)?;
         Some(self.downloads.remove(i).title)
     }
 
-    /// The downloaded file was read: remember where it came from and show it.
-    fn on_downloaded(
-        &mut self,
-        title: String,
-        path: PathBuf,
-        r#ref: RemoteRef,
-        result: Result<(), String>,
-    ) {
-        // The file is on disk (and in the index below): it no longer needs a reservation.
-        self.inflight.retain(|_, (dest, _)| *dest != path);
-        if let Err(e) = result {
-            self.toast(format!("Échec : {title} ({e})"));
-            return;
+    /// A download was booked by the worker: show it.
+    fn on_landed(&mut self, id: JobId, landed: Landed) {
+        // The file is on disk and in the index: it no longer needs a reservation.
+        self.inflight.remove(&id);
+        let title = self.take_row(id).unwrap_or_default();
+        match landed {
+            Landed::Dropped => return,
+            Landed::Failed(e) => self.toast(format!("Échec : {title} ({e})")),
+            Landed::Indexed => {}
         }
-        self.index.insert(path, r#ref);
-        self.save_index();
+        self.batch.push(title);
         if self.scanning {
             // The running scan may have missed the file: scan again after it.
             self.scan_deferred = true;
@@ -1112,22 +1250,33 @@ impl App {
 
     fn save_index(&self) {
         if !self.demo {
-            let _ = self.index.save();
+            let _ = self.book().index.save();
         }
+    }
+
+    /// The download bookkeeping (index, notification counters).
+    pub(crate) fn book(&self) -> MutexGuard<'_, Book> {
+        lock_book(&self.book)
     }
 
     pub fn index_contains(&self, path: &Path) -> bool {
-        self.index.contains_path(path)
+        self.book().index.contains_path(path)
     }
 
     /// Deletes a downloaded file, its library entry and its index entry. A
-    /// file that is already gone is not an error.
+    /// file that is already gone is not an error. Only files of the offline
+    /// folder are deleted: a stray index entry only leaves the index.
     pub fn delete_download(&mut self, path: &Path) {
-        if let Err(e) = services().library.remove_file(path) {
+        let inside = self
+            .known_offline_dir()
+            .is_some_and(|root| is_inside(path, &root));
+        if !inside {
+            self.toast("Suppression refusée : fichier hors du dossier hors ligne");
+        } else if let Err(e) = services().library.remove_file(path) {
             self.toast(format!("Suppression impossible : {e}"));
             return;
         }
-        self.index.remove(path);
+        self.book().index.remove(path);
         self.save_index();
         self.reload_library();
     }
@@ -1164,8 +1313,8 @@ impl App {
         let name = form.name.text.trim().to_string();
         let user = form.user.text.trim().to_string();
         let password = form.password.text.clone();
-        form.result = if !form.url_is_valid() {
-            invalid("Adresse invalide")
+        form.result = if let Some(e) = form.url_error() {
+            invalid(e)
         } else if name.is_empty() {
             invalid("Nom requis")
         } else if user.is_empty() {
@@ -1209,8 +1358,8 @@ impl App {
         if form.testing {
             return;
         }
-        if !form.url_is_valid() {
-            form.result = Some(Err("Adresse invalide".into()));
+        if let Some(e) = form.url_error() {
+            form.result = Some(Err(e.into()));
             return;
         }
         if form.password.text.is_empty() && form.password_required() {
@@ -1250,7 +1399,7 @@ impl App {
     /// "Supprimer" on a source: asks what to do with its downloaded files, or
     /// deletes it right away when there are none.
     pub fn ask_delete_source(&mut self, id: &SourceId) {
-        let n = self.index.paths_of_source(id).len();
+        let n = self.book().index.paths_of_source(id).len();
         if n == 0 {
             self.remove_source(id);
         } else {
@@ -1268,14 +1417,14 @@ impl App {
         let Some((id, _)) = self.pending_source_delete.take() else {
             return;
         };
-        let paths = self.index.paths_of_source(&id);
+        let paths = self.book().index.paths_of_source(&id);
         if delete_files {
             for path in &paths {
                 self.delete_download(path);
             }
         } else {
             for path in &paths {
-                self.index.remove(path);
+                self.book().index.remove(path);
             }
             self.save_index();
         }
@@ -1285,7 +1434,20 @@ impl App {
     fn remove_source(&mut self, id: &SourceId) {
         if let Err(e) = self.sources.remove(id) {
             self.toast(format!("Suppression impossible : {e}"));
+            return;
         }
+        // Its downloads stop; what still lands is deleted (see `land`).
+        self.book().removed.insert(id.clone());
+        let jobs: Vec<JobId> = self
+            .inflight
+            .iter()
+            .filter(|(_, (_, r))| &r.source == id)
+            .map(|(&job, _)| job)
+            .collect();
+        for job in jobs {
+            self.queue.cancel(job);
+        }
+        self.held.retain(|h| &h.track.r#ref.source != id);
         if matches!(&self.view, View::Remote(s) | View::RemoteArtist(s, _) | View::RemoteAlbum(s, _) if s == id)
         {
             self.go(View::Albums);
@@ -1324,6 +1486,8 @@ impl App {
             self.remote_gen += 1;
             self.remote.loading = false;
             self.remote.clear();
+            // Decoded covers are large: they are fetched again on the next visit.
+            self.remote_covers.clear();
         }
     }
 
@@ -1407,7 +1571,7 @@ impl App {
 
     /// Is this title already on the device?
     pub fn downloaded(&self, r: &RemoteRef) -> bool {
-        self.index.contains_ref(r).is_some()
+        self.book().index.contains_ref(r).is_some()
     }
 
     /// The offline folder, when it is known without any work (see `download_tracks`).
@@ -1443,8 +1607,16 @@ impl App {
             return;
         };
         // What is queued or held counts as taken: two titles whose names
-        // collapse to the same file must not share a destination.
-        let mut taken: HashSet<PathBuf> = self.queued_destinations().into_iter().collect();
+        // collapse to the same file must not share a destination. Names are
+        // compared ignoring case (Android storage, macOS and Windows do).
+        let book = self.book.clone();
+        let book = lock_book(&book);
+        let mut taken: HashSet<String> = self
+            .queued_destinations()
+            .iter()
+            .map(|p| path_case_key(p))
+            .chain(book.index.paths().map(path_case_key))
+            .collect();
         let mut known: HashSet<RemoteRef> = self
             .inflight
             .values()
@@ -1453,20 +1625,21 @@ impl App {
             .collect();
         let mut planned = Vec::new();
         for track in tracks {
-            if self.index.contains_ref(&track.r#ref).is_some() || !known.insert(track.r#ref.clone())
+            if book.index.contains_ref(&track.r#ref).is_some() || !known.insert(track.r#ref.clone())
             {
                 continue;
             }
             let dest = offline_path::track_path(root, &track, &|p| {
-                p.exists() || self.index.contains_path(p) || taken.contains(p)
+                p.exists() || taken.contains(&path_case_key(p))
             });
-            taken.insert(dest.clone());
+            taken.insert(path_case_key(&dest));
             planned.push(Held {
                 source: client.clone(),
                 track,
                 dest,
             });
         }
+        drop(book);
         if planned.is_empty() {
             self.toast("Déjà téléchargé");
         } else if self.scanning {
@@ -1553,10 +1726,12 @@ impl App {
 
     /// Asks before deleting the downloaded files of these titles.
     pub fn ask_delete_remote(&mut self, refs: &[RemoteRef]) {
+        let book = self.book();
         let paths: Vec<PathBuf> = refs
             .iter()
-            .filter_map(|r| self.index.contains_ref(r).map(Path::to_path_buf))
+            .filter_map(|r| book.index.contains_ref(r).map(Path::to_path_buf))
             .collect();
+        drop(book);
         if !paths.is_empty() {
             self.pending_remote_delete = Some(paths);
         }
@@ -1590,7 +1765,7 @@ impl App {
         }
     }
 
-    fn request_remote_cover(&mut self, source: SourceId, cover: String) {
+    pub(crate) fn request_remote_cover(&mut self, source: SourceId, cover: String) {
         let key = cover_key(&source, &cover);
         if self.remote_covers.contains_key(&key) {
             return;
@@ -1618,9 +1793,22 @@ impl App {
     #[cfg(test)]
     pub(crate) fn use_private_queue(&mut self) {
         let tx = self.tx.clone();
+        let book = self.book.clone();
         self.queue = Arc::new(DownloadUseCase::new(Arc::new(move |e| {
-            let _ = tx.send(Msg::Download(e));
+            let _ = tx.send(book_event(&book, e));
         })));
+    }
+
+    /// What the queue's callback does with an event (worker side), without
+    /// the UI draining it.
+    #[cfg(test)]
+    pub(crate) fn worker_event(&self, event: DownloadEvent) {
+        let _ = self.tx.send(book_event(&self.book, event));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remote_cover_count(&self) -> usize {
+        self.remote_covers.len()
     }
 
     #[cfg(test)]
@@ -1665,7 +1853,7 @@ impl App {
         let dir = std::env::temp_dir().join(format!("lu-demo-browse-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         self.sources = SourceStore::load(dir.clone());
-        self.index = DownloadIndex::load(dir.join("downloads.json"));
+        self.book().index = DownloadIndex::load(dir.join("downloads.json"));
         let id = SourceId::new();
         let _ = self.sources.add(
             Source {
@@ -1706,7 +1894,8 @@ impl App {
             })
             .collect();
         for item in ["t1", "t2", "t5"] {
-            self.index
+            self.book()
+                .index
                 .insert(PathBuf::from(format!("/demo/{item}.mp3")), rref(item));
         }
         self.history = vec![
@@ -2112,29 +2301,30 @@ fn drain_messages(s: &mut App) -> bool {
     while let Ok(msg) = s.rx.try_recv() {
         let mut redraw = true;
         match msg {
-            Msg::Scanned(Ok((dir, tracks))) => {
+            Msg::Scanned { dir, tracks, error } => {
                 s.scanning = false;
                 let first = !s.loaded;
                 s.loaded = true;
-                let n = tracks.len();
-                s.lib_root = dir.clone();
-                s.set_library(tracks);
-                save_dir(&dir);
-                if !first || n > 0 {
-                    s.toast(format!(
-                        "{n} titre{} dans la bibliothèque",
-                        if n > 1 { "s" } else { "" }
-                    ));
+                if let Some(tracks) = tracks {
+                    let n = tracks.len();
+                    s.lib_root = dir.clone();
+                    s.set_library(tracks);
+                    if error.is_none() {
+                        save_dir(&dir);
+                        if !first || n > 0 {
+                            s.toast(format!(
+                                "{n} titre{} dans la bibliothèque",
+                                if n > 1 { "s" } else { "" }
+                            ));
+                        }
+                    }
                 }
-                s.flush_held();
-                s.run_deferred_scan();
-            }
-            Msg::Scanned(Err(e)) => {
-                s.scanning = false;
-                if s.loaded {
+                // Before the permission is answered the music folder is expected to fail.
+                if let Some(e) = error
+                    && (!first || s.access == Access::Granted)
+                {
                     s.toast(e);
                 }
-                s.loaded = true;
                 s.flush_held();
                 s.run_deferred_scan();
             }
@@ -2171,12 +2361,7 @@ fn drain_messages(s: &mut App) -> bool {
                     f.result = Some(result);
                 }
             }
-            Msg::Downloaded {
-                title,
-                path,
-                r#ref,
-                result,
-            } => s.on_downloaded(title, path, r#ref, result),
+            Msg::Landed { id, landed } => s.on_landed(id, landed),
             Msg::Remote(generation, result) => {
                 // The user moved on: this answer belongs to another page.
                 if generation != s.remote_gen {
@@ -2185,6 +2370,8 @@ fn drain_messages(s: &mut App) -> bool {
                     s.on_remote(result);
                 }
             }
+            // Left the server pages meanwhile: the cover is not kept.
+            Msg::RemoteCover(..) if !s.view.is_remote() => redraw = false,
             Msg::RemoteCover(key, bytes) => match (bytes, &s.images) {
                 (Some(bytes), Some(images)) => {
                     let image = images.load_scaled(bytes, 320.0, 2.0);
@@ -2220,7 +2407,7 @@ pub fn setup(s: &mut App, waker: Waker) {
     }
     platform::set_waker(waker.clone());
     let _ = DOWNLOAD_WAKER.set(waker.clone());
-    *DOWNLOAD_SINK.lock().unwrap() = Some(s.tx.clone());
+    *DOWNLOAD_SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some((s.tx.clone(), s.book.clone()));
     s.waker = Some(waker);
     if cfg!(target_os = "android") && !s.demo {
         // The system media volume does the attenuation (see `set_volume`).
@@ -2228,12 +2415,11 @@ pub fn setup(s: &mut App, waker: Waker) {
     }
     if !s.demo {
         s.access = platform::storage_access();
-        // Without the permission the scan would find nothing: it starts
-        // when Android grants it (see `poll`).
-        if s.access == Access::Granted {
-            s.scan_quiet();
-        }
-        if s.index.prune_missing() > 0 {
+        // The downloads are scanned even without the permission; the music
+        // folder is scanned again when Android grants it (see `poll`).
+        s.scan_quiet();
+        let pruned = s.book().index.prune_missing();
+        if pruned > 0 {
             s.save_index();
         }
         if std::env::var_os("LISTENING_UNICORNS_NO_UPDATE").is_none() {
@@ -2385,6 +2571,22 @@ pub fn fmt_time(sec: f64) -> String {
     } else {
         format!("{}:{:02}", s / 60, s % 60)
     }
+}
+
+/// Case-insensitive key of a path, for collision checks.
+fn path_case_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+/// Is `path` an absolute path under `root`, without `..`? (No disk access.)
+fn is_inside(path: &Path, root: &Path) -> bool {
+    path.is_absolute()
+        && root.is_absolute()
+        && path != root
+        && path.starts_with(root)
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
 fn config_file() -> Option<PathBuf> {
