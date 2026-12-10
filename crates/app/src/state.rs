@@ -4,18 +4,21 @@
 //! reports back through channels drained in [`poll`]; the UI never blocks.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use application::offline_path;
 use application::ports::music_source_port::MusicSourcePort;
 use application::usecases::download_usecase::{DownloadEvent, DownloadUseCase, JobId};
 use application::usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase};
 use domain::entities::player_state::{PlaybackStatus, RepeatMode};
-use domain::entities::source::{RemoteRef, Source, SourceId, SourceKind};
+use domain::entities::source::{
+    RemoteAlbum, RemoteArtist, RemoteRef, RemoteTrack, SearchResults, Source, SourceId, SourceKind,
+};
 use domain::entities::track::{Track, TrackId};
 use infrastructure::persistence::download_index::DownloadIndex;
 use infrastructure::persistence::source_store::SourceStore;
@@ -154,6 +157,12 @@ pub enum View {
     Artist(usize),
     /// A folder of the library, shown as an album of sub-albums.
     Folder(usize),
+    /// A server's artists and search. Not a root: Back follows `history`.
+    Remote(SourceId),
+    /// The albums of one artist of a server.
+    RemoteArtist(SourceId, RemoteRef),
+    /// The titles of one album of a server.
+    RemoteAlbum(SourceId, RemoteRef),
 }
 
 impl View {
@@ -161,6 +170,14 @@ impl View {
         matches!(
             self,
             View::Tracks | View::Albums | View::Artists | View::Settings
+        )
+    }
+
+    /// A page of a server (what `App::remote` describes).
+    pub fn is_remote(&self) -> bool {
+        matches!(
+            self,
+            View::Remote(_) | View::RemoteArtist(..) | View::RemoteAlbum(..)
         )
     }
 }
@@ -302,19 +319,83 @@ impl std::fmt::Debug for SourceForm {
     }
 }
 
+/// What the server pages show: filled from a background thread, so
+/// `loading` / `error` stand in for the lists until the answer is in.
+pub struct RemoteState {
+    pub loading: bool,
+    pub error: Option<String>,
+    pub artists: Vec<RemoteArtist>,
+    pub albums: Vec<RemoteAlbum>,
+    pub tracks: Vec<RemoteTrack>,
+    /// The search box of the server page.
+    pub query: TextEdit,
+}
+
+impl RemoteState {
+    fn new() -> Self {
+        Self {
+            loading: false,
+            error: None,
+            artists: Vec::new(),
+            albums: Vec::new(),
+            tracks: Vec::new(),
+            query: TextEdit::new(""),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.error = None;
+        self.artists.clear();
+        self.albums.clear();
+        self.tracks.clear();
+    }
+}
+
+/// An answer of the server for the page being shown.
+pub(crate) enum RemoteData {
+    Artists(Vec<RemoteArtist>),
+    Albums(Vec<RemoteAlbum>),
+    Tracks(Vec<RemoteTrack>),
+    Search(SearchResults),
+}
+
+/// A cover to fetch: its key, the client to ask and the server's cover id.
+type CoverRequest = (String, Arc<dyn MusicSourcePort>, String);
+
+/// A download planned but not started yet (held while a scan runs).
+struct Held {
+    source: Arc<dyn MusicSourcePort>,
+    track: RemoteTrack,
+    dest: PathBuf,
+}
+
+/// What "Tout télécharger" has to list on the server first.
+enum Fetch {
+    Album(RemoteRef),
+    Artist(RemoteRef),
+}
+
 pub struct Toast {
     pub id: u64,
     pub text: String,
     pub until: f64,
 }
 
-enum Msg {
+pub(crate) enum Msg {
     Scanned(Result<(PathBuf, Vec<Track>), String>),
     Artwork(usize, Option<Vec<u8>>),
     Update(UpdateState),
     Download(DownloadEvent),
     /// Outcome of "Tester" in the source form.
     SourceTested(u64, Result<(), String>),
+    /// The server's answer for the page of this generation (see `remote_gen`).
+    Remote(u64, Result<RemoteData, String>),
+    /// A cover fetched from a server (`None`: none or unreachable).
+    RemoteCover(String, Option<Vec<u8>>),
+    /// The titles "Tout télécharger" asked the server for.
+    Fetched(SourceId, Result<Vec<RemoteTrack>, String>),
+    /// The offline folder was resolved off the UI thread: go on with the downloads.
+    OfflineReady(PathBuf, SourceId, Vec<RemoteTrack>),
     /// A downloaded file was read into the library (or could not be).
     Downloaded {
         title: String,
@@ -397,14 +478,31 @@ pub struct App {
     form_generation: u64,
     /// A source being deleted that has downloaded files: (source, file count).
     pub pending_source_delete: Option<(SourceId, usize)>,
-    /// The source whose catalogue the user asked to browse.
-    pub browse_source: Option<SourceId>,
+    /// What the server pages show.
+    pub remote: RemoteState,
+    /// Counts the server pages asked for: an older answer is dropped.
+    remote_gen: u64,
+    /// Covers of the server pages, by `source/cover id`.
+    remote_covers: HashMap<String, Cover>,
+    remote_art_tx: Option<Sender<CoverRequest>>,
+    /// Downloaded files the user is asked to confirm deleting.
+    pending_remote_delete: Option<Vec<PathBuf>>,
+    /// Where the downloads go (`platform::offline_root` when unset).
+    offline_dir: Option<PathBuf>,
+    /// A stand-in for the server clients (previews and tests).
+    client_override: Option<Arc<dyn MusicSourcePort>>,
+    /// The queue the downloads go to.
+    queue: Arc<DownloadUseCase>,
+    /// Jobs handed to the queue and not settled: destination and origin.
+    inflight: HashMap<JobId, (PathBuf, RemoteRef)>,
+    /// Jobs kept back while a scan runs.
+    held: Vec<Held>,
     /// Titles finished since the queue was last idle (one toast per batch).
     batch: Vec<String>,
     /// A rescan was asked for while downloads were running.
     scan_deferred: bool,
 
-    tx: Sender<Msg>,
+    pub(crate) tx: Sender<Msg>,
     rx: Receiver<Msg>,
     art_tx: Option<Sender<(usize, TrackId)>>,
     waker: Option<Waker>,
@@ -479,7 +577,16 @@ impl App {
             source_form: None,
             form_generation: 0,
             pending_source_delete: None,
-            browse_source: None,
+            remote: RemoteState::new(),
+            remote_gen: 0,
+            remote_covers: HashMap::new(),
+            remote_art_tx: None,
+            pending_remote_delete: None,
+            offline_dir: None,
+            client_override: None,
+            queue: services().downloads.clone(),
+            inflight: HashMap::new(),
+            held: Vec::new(),
             batch: Vec::new(),
             scan_deferred: false,
             update: UpdateState::Idle,
@@ -632,11 +739,17 @@ impl App {
         } else {
             self.history.push(self.view.clone());
         }
+        if matches!(view, View::Remote(_)) {
+            // A fresh visit to a server starts without the previous search.
+            self.remote.query.clear();
+        }
         self.view = view;
+        self.on_view_changed();
     }
 
     pub fn back(&mut self) {
         self.view = self.history.pop().unwrap_or(View::Albums);
+        self.on_view_changed();
     }
 
     pub fn play_list(&mut self, list: &[usize], index: usize) {
@@ -816,7 +929,7 @@ impl App {
 
     /// Downloads are running or about to: their `.part` files are live.
     fn downloads_busy(&self) -> bool {
-        !self.downloads.is_empty() || services().downloads.pending() > 0
+        !self.downloads.is_empty() || !self.held.is_empty() || self.queue.pending() > 0
     }
 
     /// A scan removes the interrupted downloads (`*.part`) of the offline
@@ -923,11 +1036,13 @@ impl App {
                 true
             }
             DownloadEvent::Failed { id, title, error } => {
+                self.inflight.remove(&id);
                 self.settle(id);
                 self.toast(format!("Échec : {title} ({error})"));
                 true
             }
             DownloadEvent::Cancelled { id } => {
+                self.inflight.remove(&id);
                 self.settle(id);
                 true
             }
@@ -973,6 +1088,8 @@ impl App {
         r#ref: RemoteRef,
         result: Result<(), String>,
     ) {
+        // The file is on disk (and in the index below): it no longer needs a reservation.
+        self.inflight.retain(|_, (dest, _)| *dest != path);
         if let Err(e) = result {
             self.toast(format!("Échec : {title} ({e})"));
             return;
@@ -1019,6 +1136,9 @@ impl App {
 
     /// A client for the stored source, built from its password each call.
     pub fn client(&self, id: &SourceId) -> Option<Arc<dyn MusicSourcePort>> {
+        if let Some(fake) = &self.client_override {
+            return Some(fake.clone());
+        }
         let source = self.sources.sources().iter().find(|s| &s.id == id)?;
         let secret = self.sources.secret(id)?;
         Some(Arc::new(SubsonicClient::new(source, secret)))
@@ -1166,9 +1286,346 @@ impl App {
         if let Err(e) = self.sources.remove(id) {
             self.toast(format!("Suppression impossible : {e}"));
         }
-        if self.browse_source.as_ref() == Some(id) {
-            self.browse_source = None;
+        if matches!(&self.view, View::Remote(s) | View::RemoteArtist(s, _) | View::RemoteAlbum(s, _) if s == id)
+        {
+            self.go(View::Albums);
         }
+    }
+
+    // ── Browsing and downloading from a server ────────────────────────────────
+
+    /// Opens the artists page of a stored server.
+    pub fn open_remote(&mut self, id: SourceId) {
+        self.go(View::Remote(id));
+    }
+
+    /// The "Serveurs" button of the albums pages: the only server, or the
+    /// settings where they are listed.
+    pub fn open_servers(&mut self) {
+        match self.sources.sources() {
+            [] => {}
+            [only] => {
+                let id = only.id.clone();
+                self.open_remote(id);
+            }
+            _ => {
+                self.go(View::Settings);
+                self.toast("Choisis un serveur dans les sources");
+            }
+        }
+    }
+
+    /// The view changed: a server page loads its content, any other page
+    /// drops the answers still on their way.
+    fn on_view_changed(&mut self) {
+        if self.view.is_remote() {
+            self.load_remote();
+        } else {
+            self.remote_gen += 1;
+            self.remote.loading = false;
+            self.remote.clear();
+        }
+    }
+
+    /// Asks the server for what the current page shows, off the UI thread.
+    pub fn load_remote(&mut self) {
+        enum Req {
+            Artists,
+            Search(String),
+            Albums(RemoteRef),
+            Tracks(RemoteRef),
+        }
+        self.remote_gen += 1;
+        let generation = self.remote_gen;
+        self.remote.clear();
+        let (source, req) = match &self.view {
+            View::Remote(id) => {
+                let q = self.remote.query.text.trim().to_string();
+                let req = if q.is_empty() {
+                    Req::Artists
+                } else {
+                    Req::Search(q)
+                };
+                (id.clone(), req)
+            }
+            View::RemoteArtist(id, r) => (id.clone(), Req::Albums(r.clone())),
+            View::RemoteAlbum(id, r) => (id.clone(), Req::Tracks(r.clone())),
+            _ => {
+                self.remote.loading = false;
+                return;
+            }
+        };
+        let Some(client) = self.client(&source) else {
+            self.remote.loading = false;
+            self.remote.error = Some("Serveur introuvable".into());
+            return;
+        };
+        self.remote.loading = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let result = match req {
+                Req::Artists => client.artists().map(RemoteData::Artists),
+                Req::Search(q) => client.search(&q).map(RemoteData::Search),
+                Req::Albums(r) => client.artist_albums(&r).map(RemoteData::Albums),
+                Req::Tracks(r) => client.album_tracks(&r).map(RemoteData::Tracks),
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Remote(generation, result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    fn on_remote(&mut self, result: Result<RemoteData, String>) {
+        self.remote.loading = false;
+        match result {
+            Ok(RemoteData::Artists(a)) => self.remote.artists = a,
+            Ok(RemoteData::Albums(a)) => self.remote.albums = a,
+            Ok(RemoteData::Tracks(t)) => self.remote.tracks = t,
+            Ok(RemoteData::Search(r)) => {
+                self.remote.artists = r.artists;
+                self.remote.albums = r.albums;
+                self.remote.tracks = r.tracks;
+            }
+            Err(e) => self.remote.error = Some(format!("Chargement impossible : {e}")),
+        }
+    }
+
+    /// Searches the server with the page's search box (Entrée).
+    pub fn search_remote(&mut self) {
+        if matches!(self.view, View::Remote(_)) {
+            self.load_remote();
+        }
+    }
+
+    pub fn clear_remote_search(&mut self) {
+        self.remote.query.clear();
+        self.search_remote();
+    }
+
+    /// Is this title already on the device?
+    pub fn downloaded(&self, r: &RemoteRef) -> bool {
+        self.index.contains_ref(r).is_some()
+    }
+
+    /// The offline folder, when it is known without any work (see `download_tracks`).
+    fn known_offline_dir(&self) -> Option<PathBuf> {
+        self.offline_dir
+            .clone()
+            .or_else(|| platform::offline_root_if_resolved().map(Path::to_path_buf))
+    }
+
+    /// Queues the titles that are not on the device yet. Their destinations
+    /// are chosen here; the queue starts them once no scan is running.
+    pub fn download_tracks(&mut self, source: SourceId, tracks: Vec<RemoteTrack>) {
+        match self.known_offline_dir() {
+            Some(root) => self.queue_tracks(&root, source, tracks),
+            None => {
+                // The folder is resolved on a thread (JNI and disk on Android).
+                let tx = self.tx.clone();
+                let waker = self.waker.clone();
+                std::thread::spawn(move || {
+                    let root = platform::offline_root();
+                    let _ = tx.send(Msg::OfflineReady(root, source, tracks));
+                    if let Some(w) = waker {
+                        w();
+                    }
+                });
+            }
+        }
+    }
+
+    fn queue_tracks(&mut self, root: &Path, source: SourceId, tracks: Vec<RemoteTrack>) {
+        let Some(client) = self.client(&source) else {
+            self.toast("Serveur introuvable");
+            return;
+        };
+        // What is queued or held counts as taken: two titles whose names
+        // collapse to the same file must not share a destination.
+        let mut taken: HashSet<PathBuf> = self.queued_destinations().into_iter().collect();
+        let mut known: HashSet<RemoteRef> = self
+            .inflight
+            .values()
+            .map(|(_, r)| r.clone())
+            .chain(self.held.iter().map(|h| h.track.r#ref.clone()))
+            .collect();
+        let mut planned = Vec::new();
+        for track in tracks {
+            if self.index.contains_ref(&track.r#ref).is_some() || !known.insert(track.r#ref.clone())
+            {
+                continue;
+            }
+            let dest = offline_path::track_path(root, &track, &|p| {
+                p.exists() || self.index.contains_path(p) || taken.contains(p)
+            });
+            taken.insert(dest.clone());
+            planned.push(Held {
+                source: client.clone(),
+                track,
+                dest,
+            });
+        }
+        if planned.is_empty() {
+            self.toast("Déjà téléchargé");
+        } else if self.scanning {
+            // A scan deletes the `.part` files of the offline folder: wait for it.
+            self.held.extend(planned);
+            self.toast("Téléchargement dès la fin de l'analyse");
+        } else {
+            for job in planned {
+                self.start_download(job);
+            }
+        }
+    }
+
+    fn start_download(&mut self, job: Held) {
+        let r#ref = job.track.r#ref.clone();
+        let id = self.queue.enqueue(job.source, job.track, job.dest.clone());
+        self.inflight.insert(id, (job.dest, r#ref));
+    }
+
+    /// Starts the downloads held back by a scan, now finished.
+    fn flush_held(&mut self) {
+        if self.scanning {
+            return;
+        }
+        for job in std::mem::take(&mut self.held) {
+            self.start_download(job);
+        }
+    }
+
+    /// Destinations of the downloads queued, running or held.
+    pub(crate) fn queued_destinations(&self) -> Vec<PathBuf> {
+        self.inflight
+            .values()
+            .map(|(dest, _)| dest.clone())
+            .chain(self.held.iter().map(|h| h.dest.clone()))
+            .collect()
+    }
+
+    /// "Tout télécharger" on an album: its titles are listed first when the
+    /// page does not hold them.
+    pub fn download_album(&mut self, source: SourceId, album: RemoteRef) {
+        let on_page = matches!(&self.view, View::RemoteAlbum(_, r) if *r == album);
+        if on_page && !self.remote.loading && !self.remote.tracks.is_empty() {
+            let tracks = self.remote.tracks.clone();
+            self.download_tracks(source, tracks);
+        } else {
+            self.fetch_tracks(source, Fetch::Album(album));
+        }
+    }
+
+    /// "Tout télécharger" on an artist: every title of every album.
+    pub fn download_artist(&mut self, source: SourceId, artist: RemoteRef) {
+        self.fetch_tracks(source, Fetch::Artist(artist));
+    }
+
+    fn fetch_tracks(&mut self, source: SourceId, what: Fetch) {
+        let Some(client) = self.client(&source) else {
+            self.toast("Serveur introuvable");
+            return;
+        };
+        self.toast("Préparation du téléchargement…");
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let list = || -> Result<Vec<RemoteTrack>, domain::errors::SourceError> {
+                match &what {
+                    Fetch::Album(a) => client.album_tracks(a),
+                    Fetch::Artist(a) => {
+                        let mut all = Vec::new();
+                        for album in client.artist_albums(a)? {
+                            all.extend(client.album_tracks(&album.r#ref)?);
+                        }
+                        Ok(all)
+                    }
+                }
+            };
+            let result = list().map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Fetched(source, result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Asks before deleting the downloaded files of these titles.
+    pub fn ask_delete_remote(&mut self, refs: &[RemoteRef]) {
+        let paths: Vec<PathBuf> = refs
+            .iter()
+            .filter_map(|r| self.index.contains_ref(r).map(Path::to_path_buf))
+            .collect();
+        if !paths.is_empty() {
+            self.pending_remote_delete = Some(paths);
+        }
+    }
+
+    pub fn confirm_delete_remote(&mut self) {
+        for path in self.pending_remote_delete.take().unwrap_or_default() {
+            self.delete_download(&path);
+        }
+    }
+
+    pub fn cancel_delete_remote(&mut self) {
+        self.pending_remote_delete = None;
+    }
+
+    /// How many titles the open deletion question is about.
+    pub fn pending_delete_count(&self) -> Option<usize> {
+        self.pending_remote_delete.as_ref().map(Vec::len)
+    }
+
+    /// The cover of a server's album, once fetched (it is requested on first use).
+    pub fn remote_cover(&self, source: &SourceId, cover: &str) -> Option<&Image> {
+        let key = cover_key(source, cover);
+        match self.remote_covers.get(&key) {
+            Some(Cover::Ready(image)) => Some(image),
+            Some(_) => None,
+            None => {
+                PENDING_REMOTE_COVERS.with(|p| p.borrow_mut().push((source.clone(), cover.into())));
+                None
+            }
+        }
+    }
+
+    fn request_remote_cover(&mut self, source: SourceId, cover: String) {
+        let key = cover_key(&source, &cover);
+        if self.remote_covers.contains_key(&key) {
+            return;
+        }
+        let Some(client) = self.client(&source) else {
+            return;
+        };
+        self.remote_covers.insert(key.clone(), Cover::Loading);
+        if self.remote_art_tx.is_none() {
+            self.remote_art_tx = Some(spawn_remote_art_worker(self.tx.clone(), self.waker.clone()));
+        }
+        let _ = self
+            .remote_art_tx
+            .as_ref()
+            .unwrap()
+            .send((key, client, cover));
+    }
+
+    /// Replaces the server clients (previews and tests).
+    pub fn set_client_override(&mut self, client: Arc<dyn MusicSourcePort>) {
+        self.client_override = Some(client);
+    }
+
+    /// Gives the app a download queue of its own, reporting to this app only.
+    #[cfg(test)]
+    pub(crate) fn use_private_queue(&mut self) {
+        let tx = self.tx.clone();
+        self.queue = Arc::new(DownloadUseCase::new(Arc::new(move |e| {
+            let _ = tx.send(Msg::Download(e));
+        })));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_offline_dir(&mut self, dir: PathBuf) {
+        self.offline_dir = Some(dir);
     }
 
     /// Preview scene: two servers and the add form, a test result shown.
@@ -1202,6 +1659,65 @@ impl App {
         }
     }
 
+    /// Preview scene: an album of a server, some titles already downloaded.
+    pub fn demo_browse(&mut self) {
+        // Throwaway stores: the preview must not touch the real ones.
+        let dir = std::env::temp_dir().join(format!("lu-demo-browse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        self.sources = SourceStore::load(dir.clone());
+        self.index = DownloadIndex::load(dir.join("downloads.json"));
+        let id = SourceId::new();
+        let _ = self.sources.add(
+            Source {
+                id: id.clone(),
+                kind: SourceKind::Subsonic,
+                name: "Maison".into(),
+                base_url: "https://musique.exemple.fr".into(),
+                user: "alice".into(),
+            },
+            "demo",
+        );
+        self.client_override = Some(Arc::new(DemoSource));
+        let rref = |item: &str| RemoteRef {
+            source: id.clone(),
+            item: item.into(),
+        };
+        let titles = [
+            ("Sel", 214),
+            ("Phare", 187),
+            ("Écume", 241),
+            ("Ressac", 203),
+            ("Marée haute", 268),
+            ("Jusant", 175),
+        ];
+        self.remote.tracks = titles
+            .iter()
+            .enumerate()
+            .map(|(i, (title, secs))| RemoteTrack {
+                r#ref: rref(&format!("t{}", i + 1)),
+                title: (*title).into(),
+                artist: "Nova Lune".into(),
+                album: "Marées".into(),
+                track_number: Some(i as u32 + 1),
+                duration: Some(Duration::from_secs(*secs)),
+                size: None,
+                suffix: "mp3".into(),
+                cover: Some("al1".into()),
+            })
+            .collect();
+        for item in ["t1", "t2", "t5"] {
+            self.index
+                .insert(PathBuf::from(format!("/demo/{item}.mp3")), rref(item));
+        }
+        self.history = vec![
+            View::Albums,
+            View::Remote(id.clone()),
+            View::RemoteArtist(id.clone(), rref("ar1")),
+        ];
+        let album = rref("al1");
+        self.view = View::RemoteAlbum(id, album);
+    }
+
     /// Preview scene: a few downloads in flight, the panel open.
     pub fn demo_downloads(&mut self) {
         let rows = [
@@ -1229,11 +1745,11 @@ impl App {
     }
 
     pub fn cancel_download(&mut self, id: JobId) {
-        services().downloads.cancel(id);
+        self.queue.cancel(id);
     }
 
     pub fn cancel_all_downloads(&mut self) {
-        services().downloads.cancel_all();
+        self.queue.cancel_all();
     }
 
     /// Looks for a newer release in the background. `manual` reports the
@@ -1507,7 +2023,8 @@ impl App {
         if !matches!(
             self.view,
             View::Tracks | View::Albums | View::Artists | View::Settings
-        ) {
+        ) && !self.view.is_remote()
+        {
             self.view = View::Albums;
             self.history.clear();
         }
@@ -1543,6 +2060,29 @@ impl App {
 
 thread_local! {
     static PENDING_COVERS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static PENDING_REMOTE_COVERS: RefCell<Vec<(SourceId, String)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn cover_key(source: &SourceId, cover: &str) -> String {
+    format!("{source}/{cover}")
+}
+
+/// Fetches the covers of a server one after the other.
+fn spawn_remote_art_worker(tx: Sender<Msg>, waker: Option<Waker>) -> Sender<CoverRequest> {
+    let (req_tx, req_rx) = channel::<CoverRequest>();
+    std::thread::spawn(move || {
+        while let Ok((key, client, cover)) = req_rx.recv() {
+            let art = client.cover(&cover, 320).ok();
+            if tx.send(Msg::RemoteCover(key, art)).is_err() {
+                break;
+            }
+            if let Some(w) = &waker {
+                w();
+            }
+        }
+    });
+    req_tx
 }
 
 fn spawn_artwork_worker(tx: Sender<Msg>, waker: Option<Waker>) -> Sender<(usize, TrackId)> {
@@ -1586,6 +2126,7 @@ fn drain_messages(s: &mut App) -> bool {
                         if n > 1 { "s" } else { "" }
                     ));
                 }
+                s.flush_held();
                 s.run_deferred_scan();
             }
             Msg::Scanned(Err(e)) => {
@@ -1594,6 +2135,7 @@ fn drain_messages(s: &mut App) -> bool {
                     s.toast(e);
                 }
                 s.loaded = true;
+                s.flush_held();
                 s.run_deferred_scan();
             }
             Msg::Artwork(album, Some(bytes)) => {
@@ -1635,6 +2177,30 @@ fn drain_messages(s: &mut App) -> bool {
                 r#ref,
                 result,
             } => s.on_downloaded(title, path, r#ref, result),
+            Msg::Remote(generation, result) => {
+                // The user moved on: this answer belongs to another page.
+                if generation != s.remote_gen {
+                    redraw = false;
+                } else {
+                    s.on_remote(result);
+                }
+            }
+            Msg::RemoteCover(key, bytes) => match (bytes, &s.images) {
+                (Some(bytes), Some(images)) => {
+                    let image = images.load_scaled(bytes, 320.0, 2.0);
+                    s.remote_covers.insert(key, Cover::Decoding(image));
+                }
+                (None, _) => {
+                    s.remote_covers.insert(key, Cover::Missing);
+                }
+                (Some(_), None) => redraw = false,
+            },
+            Msg::Fetched(source, result) => match result {
+                Ok(tracks) if tracks.is_empty() => s.toast("Rien à télécharger"),
+                Ok(tracks) => s.download_tracks(source, tracks),
+                Err(e) => s.toast(format!("Téléchargement impossible : {e}")),
+            },
+            Msg::OfflineReady(root, source, tracks) => s.queue_tracks(&root, source, tracks),
         }
         changed |= redraw;
     }
@@ -1705,6 +2271,28 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let pending: Vec<usize> = PENDING_COVERS.with(|p| std::mem::take(&mut *p.borrow_mut()));
     for album in pending {
         s.request_cover(album);
+    }
+
+    let pending: Vec<_> = PENDING_REMOTE_COVERS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    for (source, cover) in pending {
+        s.request_remote_cover(source, cover);
+    }
+    let mut decoded_remote = Vec::new();
+    for (key, cover) in &s.remote_covers {
+        if let Cover::Decoding(img) = cover
+            && (img.is_ready() || img.error().is_some())
+        {
+            decoded_remote.push((key.clone(), img.clone()));
+        }
+    }
+    for (key, image) in decoded_remote {
+        changed = true;
+        let cover = if image.error().is_some() {
+            Cover::Missing
+        } else {
+            Cover::Ready(image)
+        };
+        s.remote_covers.insert(key, cover);
     }
 
     // Finished decodes: keep the image.
@@ -1873,6 +2461,41 @@ fn save_dir(dir: &std::path::Path) {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::write(f, dir.to_string_lossy().as_bytes());
+    }
+}
+
+/// The server of the preview scene: it only has a cover (the app icon).
+struct DemoSource;
+
+impl MusicSourcePort for DemoSource {
+    fn ping(&self) -> Result<(), domain::errors::SourceError> {
+        Ok(())
+    }
+    fn artists(&self) -> Result<Vec<RemoteArtist>, domain::errors::SourceError> {
+        Ok(Vec::new())
+    }
+    fn artist_albums(
+        &self,
+        _: &RemoteRef,
+    ) -> Result<Vec<RemoteAlbum>, domain::errors::SourceError> {
+        Ok(Vec::new())
+    }
+    fn album_tracks(&self, _: &RemoteRef) -> Result<Vec<RemoteTrack>, domain::errors::SourceError> {
+        Ok(Vec::new())
+    }
+    fn search(&self, _: &str) -> Result<SearchResults, domain::errors::SourceError> {
+        Err(domain::errors::SourceError::NotFound)
+    }
+    fn cover(&self, _: &str, _: u32) -> Result<Vec<u8>, domain::errors::SourceError> {
+        Ok(LOGO_PNG.to_vec())
+    }
+    fn download(
+        &self,
+        _: &RemoteRef,
+        _: &mut dyn std::io::Write,
+        _: &mut dyn FnMut(u64, Option<u64>) -> bool,
+    ) -> Result<(), domain::errors::SourceError> {
+        Err(domain::errors::SourceError::NotFound)
     }
 }
 

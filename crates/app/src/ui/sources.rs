@@ -101,7 +101,7 @@ fn source_row(src: &Source, p: &Palette) -> El {
             18.0,
             p.dim,
             "Parcourir",
-            move |s: &mut App| s.browse_source = Some(browse_id.clone()),
+            move |s: &mut App| s.open_remote(browse_id.clone()),
         ))
         .child(icon_button(
             format!("sources/delete/{id}"),

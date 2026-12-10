@@ -28,6 +28,9 @@ pub fn content(s: &App, cx: &mut Cx<App>, p: &Palette, wide: bool) -> El {
         View::Album(a) => album_page(s, *a, p, pad, wide),
         View::Artist(a) => artist_page(s, *a, p, pad, width),
         View::Folder(f) => folder_page(s, *f, p, pad, wide, width),
+        View::Remote(_) | View::RemoteArtist(..) | View::RemoteAlbum(..) => {
+            super::remote::page(s, p, pad, wide)
+        }
     };
 
     // Soft halo of the current artwork's colour behind the header.
@@ -67,6 +70,19 @@ fn header(
     pad: f32,
     searchable: bool,
 ) -> El {
+    header_with(s, title, subtitle, p, pad, searchable, None)
+}
+
+/// [`header`] with a button at the right of the title.
+fn header_with(
+    s: &App,
+    title: &str,
+    subtitle: Option<String>,
+    p: &Palette,
+    pad: f32,
+    searchable: bool,
+    action: Option<El>,
+) -> El {
     let mut h = col()
         .key("page-header")
         .w_full()
@@ -80,7 +96,15 @@ fn header(
     if let Some(sub) = subtitle {
         title_col = title_col.child(text(sub).font(font::SMALL).color(p.dim));
     }
-    h = h.child(title_col);
+    h = h.child(match action {
+        Some(action) => row()
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(title_col.grow(1.0).min_w(0.0))
+            .child(action),
+        None => row().w_full().child(title_col),
+    });
     if searchable {
         h = h.child(search_field(s, p));
     }
@@ -125,7 +149,7 @@ fn search_field(s: &App, p: &Palette) -> El {
     r
 }
 
-fn plural(n: usize, one: &str, many: &str) -> String {
+pub(super) fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n > 1 { many } else { one })
 }
 
@@ -474,6 +498,21 @@ fn library_empty(s: &App, p: &Palette) -> El {
 
 // ── Albums ───────────────────────────────────────────────────────────────────
 
+/// "Serveurs": opens the personal servers; absent while none is configured.
+fn servers_button(s: &App, p: &Palette) -> Option<El> {
+    if s.sources.sources().is_empty() {
+        return None;
+    }
+    Some(pill(
+        "albums/servers",
+        Some(&icons::DOWNLOAD),
+        "Serveurs",
+        false,
+        p,
+        |s: &mut App| s.open_servers(),
+    ))
+}
+
 fn albums_page(s: &App, p: &Palette, pad: f32, width: f32) -> El {
     if s.sort == Sort::Folders && !s.folders.is_empty() {
         return folder_albums_page(s, p, pad, width);
@@ -484,7 +523,15 @@ fn albums_page(s: &App, p: &Palette, pad: f32, width: f32) -> El {
         .key("albums-page")
         .w_full()
         .pb(24.0)
-        .child(header(s, "Albums", sub, p, pad, true));
+        .child(header_with(
+            s,
+            "Albums",
+            sub,
+            p,
+            pad,
+            true,
+            servers_button(s, p),
+        ));
     if s.tracks.is_empty() {
         return page.child(library_empty(s, p));
     }
@@ -568,7 +615,15 @@ fn folder_albums_page(s: &App, p: &Palette, pad: f32, width: f32) -> El {
         .key("albums-page")
         .w_full()
         .pb(24.0)
-        .child(header(s, "Albums", sub, p, pad, true));
+        .child(header_with(
+            s,
+            "Albums",
+            sub,
+            p,
+            pad,
+            true,
+            servers_button(s, p),
+        ));
     if s.tracks.is_empty() {
         return page.child(library_empty(s, p));
     }
@@ -907,7 +962,7 @@ fn album_page(s: &App, a: usize, p: &Palette, pad: f32, wide: bool) -> El {
         .child(track_rows("album-rows", list, pad, false, p))
 }
 
-fn back_bar(p: &Palette, pad: f32) -> El {
+pub(super) fn back_bar(p: &Palette, pad: f32) -> El {
     row().key("back-bar").w_full().px(pad - 8.0).pt(12.0).child(
         row()
             .key("back")

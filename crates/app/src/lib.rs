@@ -111,6 +111,10 @@ pub fn spec() -> AppSpec<state::App> {
                 s.view = state::View::Settings;
                 s.demo_sources();
             }),
+            ("browse", |s| {
+                state::demo_scene(s);
+                s.demo_browse();
+            }),
             ("update", |s| {
                 state::demo_scene(s);
                 s.update = update::UpdateState::Available(update::Release {

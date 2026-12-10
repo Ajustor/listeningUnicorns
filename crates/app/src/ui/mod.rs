@@ -7,6 +7,7 @@ pub mod folders;
 pub mod library;
 pub mod nav;
 pub mod player;
+pub mod remote;
 pub mod settings;
 pub mod sources;
 pub mod theme;
@@ -71,6 +72,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(d) = sources::delete_dialog(s, &p, w, h) {
         root = root.child(d);
     }
+    if let Some(d) = remote::delete_dialog(s, &p, w, h) {
+        root = root.child(d);
+    }
     if let Some(b) = &s.browser {
         root = root.child(folders::sheet(s, b, &p, w, h, safe));
     }
@@ -109,6 +113,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.show_downloads && ev.key == Key::Escape {
         s.show_downloads = false;
+        return true;
+    }
+    if s.pending_delete_count().is_some() && ev.key == Key::Escape {
+        s.cancel_delete_remote();
         return true;
     }
     if s.browser.is_some() {
