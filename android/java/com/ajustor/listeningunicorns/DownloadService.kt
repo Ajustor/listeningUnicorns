@@ -19,7 +19,15 @@ import android.os.IBinder
  * PendingIntent, so it works with the activity in the background.
  */
 class DownloadService : Service() {
+    /** A notification is up (this instance went through startForeground). */
+    private var active = false
+
     override fun onBind(intent: Intent?): IBinder? = null
+
+    /** Android 15 time limit for dataSync services: give up, never crash. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf()
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -29,6 +37,16 @@ class DownloadService : Service() {
                 } catch (_: UnsatisfiedLinkError) {
                     // The native library is not loaded: nothing is downloading.
                 }
+                // Started by the notification alone (no batch here): do not linger.
+                if (!active) stopSelf()
+            }
+            ACTION_STOP -> {
+                // Started with startForegroundService: startForeground must come
+                // first, even though we stop right after.
+                show(0, 0, "")
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                active = false
+                stopSelf()
             }
             ACTION_UPDATE -> show(
                 intent.getIntExtra(EXTRA_DONE, 0),
@@ -80,11 +98,13 @@ class DownloadService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        active = true
     }
 
     companion object {
         const val ACTION_UPDATE = "com.ajustor.listeningunicorns.DOWNLOADS_UPDATE"
         const val ACTION_CANCEL = "com.ajustor.listeningunicorns.DOWNLOADS_CANCEL"
+        const val ACTION_STOP = "com.ajustor.listeningunicorns.DOWNLOADS_STOP"
         const val EXTRA_DONE = "done"
         const val EXTRA_TOTAL = "total"
         const val EXTRA_TITLE = "title"

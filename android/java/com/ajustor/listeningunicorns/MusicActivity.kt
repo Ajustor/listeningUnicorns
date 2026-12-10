@@ -125,7 +125,16 @@ class MusicActivity : RuneActivity() {
 
     /** Called from Rust, on any thread: the queue is empty. */
     fun stopDownloads() {
-        runOnUiThread { stopService(Intent(this, DownloadService::class.java)) }
+        // Through the service, so that it stops itself after startForeground.
+        runOnUiThread {
+            try {
+                startForegroundService(
+                    Intent(this, DownloadService::class.java).setAction(DownloadService.ACTION_STOP),
+                )
+            } catch (_: RuntimeException) {
+                // Background start refused: no service is running to stop.
+            }
+        }
     }
 
     // ── Audio focus ──────────────────────────────────────────────────────────
