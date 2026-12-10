@@ -36,10 +36,11 @@ palette et la même licorne. Cœur en Rust (clean architecture), interface en
 ## Sources et hors ligne
 
 Ajoute un serveur personnel dans **Réglages › Sources**, parcours son catalogue
-depuis **Albums › Serveurs**, puis écoute-le en streaming ou télécharge les
-titres pour les écouter sans réseau. Le protocole Subsonic / OpenSubsonic est
-supporté, donc Navidrome, Gonic, Airsonic, Ampache et les autres serveurs
-compatibles.
+depuis **Albums › Serveurs**, puis télécharge les titres pour les écouter
+hors ligne : ils rejoignent ta bibliothèque et se lisent sans réseau. La
+lecture directe depuis le serveur (streaming) n'est pas prise en charge. Le
+protocole Subsonic / OpenSubsonic est supporté, donc Navidrome, Gonic,
+Airsonic, Ampache et les autres serveurs compatibles.
 
 | Réglages › Sources | Serveur |
 |---|---|
