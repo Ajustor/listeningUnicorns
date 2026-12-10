@@ -315,19 +315,41 @@ fn idle_emitted_when_queue_drains() {
 fn queued_precedes_other_events_of_same_job() {
     let dir = tempfile::tempdir().unwrap();
     let id = SourceId::new();
-    let (uc, events) = usecase();
-    let mut slow = FakeSource::new(2000);
-    slow.chunk = 10;
-    slow.delay = Duration::from_micros(200);
-    let slow: Arc<dyn MusicSourcePort> = Arc::new(slow);
-    let mut jobs = Vec::new();
-    for i in 0..30 {
-        let dest = dir.path().join(format!("{i}.mp3"));
-        jobs.push(uc.enqueue(slow.clone(), track(&id, "1", None), dest));
-    }
-    uc.cancel_all();
+    let events: Events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    // Le rappel ralentit Queued : un thread de travail inactif aurait le temps
+    // de traiter la tâche avant que Queued soit enregistré si l'ordre était mauvais.
+    let uc = DownloadUseCase::new(Arc::new(move |e| {
+        if matches!(e, DownloadEvent::Queued { .. }) {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        sink.lock().unwrap().push(e);
+    }));
+    // La tâche A occupe le thread (~20 ms) ; B est mise en file pendant ce temps et
+    // le thread la prend dès la fin de A, pendant que le rappel Queued de B dort.
+    let mut busy = FakeSource::new(100);
+    busy.chunk = 10;
+    busy.delay = Duration::from_millis(2);
+    let a = uc.enqueue(
+        Arc::new(busy),
+        track(&id, "a", None),
+        dir.path().join("a.mp3"),
+    );
     wait_for(&events, |e| {
-        matches!(e.last(), Some(DownloadEvent::Idle)) && uc.pending() == 0
+        e.iter()
+            .any(|x| matches!(x, DownloadEvent::Progress { .. }))
+    });
+    let b = uc.enqueue(
+        Arc::new(FakeSource::new(10)),
+        track(&id, "b", None),
+        dir.path().join("b.mp3"),
+    );
+    let jobs = [a, b];
+    wait_for(&events, |e| {
+        e.iter()
+            .filter(|x| matches!(x, DownloadEvent::Finished { .. }))
+            .count()
+            == 2
     });
     let ev = events.lock().unwrap();
     let id_of = |e: &DownloadEvent| match e {
@@ -341,6 +363,24 @@ fn queued_precedes_other_events_of_same_job() {
     for job in jobs {
         let first = ev.iter().find(|e| id_of(e) == Some(job)).unwrap();
         assert!(matches!(first, DownloadEvent::Queued { .. }), "job {job}");
+    }
+}
+
+struct HookGuard(Option<Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>>);
+
+impl HookGuard {
+    fn silence() -> Self {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        Self(Some(previous))
+    }
+}
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            std::panic::set_hook(h);
+        }
     }
 }
 
@@ -361,7 +401,6 @@ fn panicking_source_fails_job_and_queue_keeps_working() {
     wait_for(&events, |e| {
         e.iter().any(|x| matches!(x, DownloadEvent::Idle))
     });
-    std::panic::set_hook(previous);
     assert!(!dir.path().join("bad.mp3.part").exists());
     assert_eq!(uc.pending(), 0);
     assert!(events
