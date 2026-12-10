@@ -201,6 +201,7 @@ name = "application"
 version = "0.1.0"
 dependencies = [
  "domain",
+ "tempfile",
  "thiserror 1.0.69",
 ]
 

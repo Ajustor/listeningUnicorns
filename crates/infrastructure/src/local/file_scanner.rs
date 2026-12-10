@@ -163,6 +163,18 @@ impl LibraryScannerPort for LocalFileScanner {
         Ok(tracks)
     }
 
+    fn read_track(&self, path: &Path) -> Option<Track> {
+        let supported = path
+            .extension()
+            .and_then(|x| x.to_str())
+            .map(|x| {
+                self.supported_extensions()
+                    .contains(&x.to_lowercase().as_str())
+            })
+            .unwrap_or(false);
+        (supported && path.is_file()).then(|| Self::read_metadata(path))
+    }
+
     fn read_artwork(&self, path: &Path) -> Option<Artwork> {
         Self::embedded_artwork(path).or_else(|| Self::sidecar_artwork(path))
     }
@@ -215,5 +227,20 @@ mod tests {
         assert_eq!(t.album, "Mon Album");
         let d = t.duration.expect("duration read without tags");
         assert!((d.as_secs_f64() - 1.0).abs() < 0.05, "{d:?}");
+    }
+
+    #[test]
+    fn read_track_requires_supported_existing_file() {
+        let dir = std::env::temp_dir().join(format!("lu-read-track-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("a.wav");
+        untagged_wav(&wav);
+        std::fs::write(dir.join("n.txt"), b"x").unwrap();
+
+        let s = LocalFileScanner::new();
+        assert!(s.read_track(&wav).is_some());
+        assert!(s.read_track(&dir.join("n.txt")).is_none());
+        assert!(s.read_track(&dir.join("absent.wav")).is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
