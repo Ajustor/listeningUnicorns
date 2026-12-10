@@ -138,6 +138,11 @@ pub fn spec() -> AppSpec<state::App> {
                     b.enter(parent.to_path_buf());
                 }
             }),
+            ("album-artist", |s| {
+                state::demo_scene(s);
+                s.go(state::View::Album(0));
+                s.open_album_artist_sheet(0);
+            }),
             ("access", |s| {
                 s.demo = true;
                 s.loaded = true;

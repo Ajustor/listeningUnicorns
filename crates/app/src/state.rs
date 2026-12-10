@@ -25,6 +25,7 @@ use infrastructure::persistence::source_store::SourceStore;
 use infrastructure::remote::subsonic::SubsonicClient;
 use rune::{Image, ImageCache, TextEdit, Tx, Waker};
 
+use crate::album_artists::{ALBUM_ARTISTS_FILE, AlbumArtists};
 use crate::folder_tree::{self, FolderNode};
 use crate::folders::Browser;
 use crate::platform::{self, Access};
@@ -248,6 +249,14 @@ pub struct Album {
     pub year: Option<u32>,
     /// Indices into `App::tracks`, in disc order.
     pub tracks: Vec<usize>,
+}
+
+/// The sheet to choose the artist of a whole album.
+pub struct AlbumArtistSheet {
+    /// `Album::key` of the album (its index changes when the library is rebuilt).
+    pub album: String,
+    /// The artist typed in the field.
+    pub name: TextEdit,
 }
 
 pub struct Artist {
@@ -627,6 +636,10 @@ pub struct App {
     book: SharedBook,
     /// No configuration folder: the settings live in memory (told once).
     warn_config: bool,
+    /// Artist of whole albums, chosen by the user (`album_artists.json`).
+    pub album_artists: AlbumArtists,
+    album_artists_path: Option<PathBuf>,
+    pub album_artist_sheet: Option<AlbumArtistSheet>,
     pub sources: SourceStore,
     pub source_form: Option<SourceForm>,
     /// Counts form openings (see `SourceForm::generation`).
@@ -695,6 +708,11 @@ impl App {
             ),
             None => (DownloadIndex::in_memory(), SourceStore::in_memory()),
         };
+        let album_artists_path = config.as_ref().map(|dir| dir.join(ALBUM_ARTISTS_FILE));
+        let album_artists = album_artists_path
+            .as_deref()
+            .map(AlbumArtists::load)
+            .unwrap_or_default();
         let (tx, rx) = channel();
         let dir = load_dir().unwrap_or_else(|| services().default_dir.clone());
         Self {
@@ -735,6 +753,9 @@ impl App {
             show_downloads: false,
             book: Arc::new(Mutex::new(Book::new(index))),
             warn_config: config.is_none(),
+            album_artists,
+            album_artists_path,
+            album_artist_sheet: None,
             sources,
             source_form: None,
             form_generation: 0,
@@ -1919,9 +1940,14 @@ impl App {
             }
             return;
         }
-        let UpdateState::Available(rel) = self.update.clone() else { return };
+        let UpdateState::Available(rel) = self.update.clone() else {
+            return;
+        };
         if !update::IN_APP || rel.asset_url.is_none() {
-            let url = rel.asset_url.clone().unwrap_or_else(|| rel.page_url.clone());
+            let url = rel
+                .asset_url
+                .clone()
+                .unwrap_or_else(|| rel.page_url.clone());
             if tx.open_url(&url).is_err() {
                 self.toast("Impossible d'ouvrir le lien de téléchargement");
             }
@@ -2068,10 +2094,146 @@ impl App {
         self.scan();
     }
 
+    // ── Album artist ──────────────────────────────────────────────────────────
+
+    /// Distinct folders holding the tracks of `album`.
+    fn album_folders(&self, album: usize) -> Vec<PathBuf> {
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for &t in &self.albums[album].tracks {
+            let folder = self.tracks[t].path.parent().unwrap_or(Path::new(""));
+            if !folders.iter().any(|f| f == folder) {
+                folders.push(folder.to_path_buf());
+            }
+        }
+        folders
+    }
+
+    /// Has the user chosen an artist for (a folder of) this album?
+    pub fn album_has_chosen_artist(&self, album: usize) -> bool {
+        let title = &self.albums[album].title;
+        self.album_folders(album)
+            .iter()
+            .any(|f| self.album_artists.get(f, title).is_some())
+    }
+
+    pub fn open_album_artist_sheet(&mut self, album: usize) {
+        let Some(a) = self.albums.get(album) else {
+            return;
+        };
+        self.album_artist_sheet = Some(AlbumArtistSheet {
+            album: a.key.clone(),
+            name: TextEdit::new(""),
+        });
+    }
+
+    pub fn close_album_artist_sheet(&mut self) {
+        self.album_artist_sheet = None;
+    }
+
+    fn sheet_album(&self) -> Option<usize> {
+        let key = &self.album_artist_sheet.as_ref()?.album;
+        self.albums.iter().position(|a| &a.key == key)
+    }
+
+    /// « Valider » : the artist typed in the field. An empty name keeps the sheet open.
+    pub fn save_album_artist_sheet(&mut self) {
+        let Some(sheet) = &self.album_artist_sheet else {
+            return;
+        };
+        let name = sheet.name.text.trim().to_string();
+        let Some(album) = self.sheet_album() else {
+            self.album_artist_sheet = None;
+            return;
+        };
+        if name.is_empty() {
+            self.toast("Entre le nom de l'artiste");
+            return;
+        }
+        self.album_artist_sheet = None;
+        self.assign_album_artist(album, name);
+    }
+
+    /// « Rétablir » : back to the artists of the files.
+    pub fn reset_album_artist_sheet(&mut self) {
+        if let Some(album) = self.sheet_album() {
+            self.clear_album_artist(album);
+        }
+        self.album_artist_sheet = None;
+    }
+
+    /// Makes `artist` the artist of every folder holding the album's tracks,
+    /// saves it and regroups the library. An empty name is refused.
+    pub fn assign_album_artist(&mut self, album: usize, artist: String) {
+        let artist = artist.trim().to_string();
+        if artist.is_empty() || album >= self.albums.len() {
+            return;
+        }
+        let title = self.albums[album].title.clone();
+        for folder in self.album_folders(album) {
+            self.album_artists
+                .set(folder, title.clone(), artist.clone());
+        }
+        self.regroup_after_album_artist(album);
+    }
+
+    /// Removes the choices made for the album's folders and regroups the library.
+    pub fn clear_album_artist(&mut self, album: usize) {
+        if album >= self.albums.len() {
+            return;
+        }
+        let title = self.albums[album].title.clone();
+        for folder in self.album_folders(album) {
+            self.album_artists.clear(&folder, &title);
+        }
+        self.regroup_after_album_artist(album);
+    }
+
+    /// Saves the associations and rebuilds the library from the repository's
+    /// own tracks (no rescan; `App::tracks` already carry the old choices).
+    /// The page stays on the album holding the same first track.
+    fn regroup_after_album_artist(&mut self, album: usize) {
+        if let Some(path) = &self.album_artists_path
+            && self.album_artists.save(path).is_err()
+        {
+            self.toast("Impossible d'enregistrer l'artiste de l'album");
+        }
+        let Ok(tracks) = services().library.get_all_tracks() else {
+            self.toast("Bibliothèque illisible");
+            return;
+        };
+        let first = self.tracks[self.albums[album].tracks[0]].id.clone();
+        // Pages hold indices: note what they point at before they move.
+        let album_keys: Vec<String> = self.albums.iter().map(|a| a.key.clone()).collect();
+        let artist_names: Vec<String> = self.artists.iter().map(|a| a.name.clone()).collect();
+        let (view, history) = (self.view.clone(), std::mem::take(&mut self.history));
+        self.set_library(tracks);
+        let moved_album = self.by_id.get(&first).map(|&t| self.album_of[t]);
+        let remap = |v: &View| -> Option<View> {
+            Some(match v {
+                View::Album(i) if *i == album => View::Album(moved_album?),
+                View::Album(i) => {
+                    let key = album_keys.get(*i)?;
+                    View::Album(self.albums.iter().position(|a| &a.key == key)?)
+                }
+                View::Artist(i) => {
+                    let name = artist_names.get(*i)?;
+                    View::Artist(self.artists.iter().position(|a| &a.name == name)?)
+                }
+                other => other.clone(),
+            })
+        };
+        self.history = history.iter().filter_map(remap).collect();
+        self.view = remap(&view).unwrap_or(View::Albums);
+    }
+
     // ── Internals ─────────────────────────────────────────────────────────────
 
     pub(crate) fn set_library(&mut self, tracks: Vec<Track>) {
         let current = self.player.current.clone();
+        // The associations apply to this fresh copy, never to tracks already
+        // changed by an earlier call.
+        let mut tracks = tracks;
+        let album_artist = self.album_artists.apply(&mut tracks);
         self.tracks = tracks;
         self.haystack = self
             .tracks
@@ -2085,16 +2247,18 @@ impl App {
             .map(|(i, t)| (t.id.clone(), i))
             .collect();
 
-        // Albums, keyed by (album, artist), sorted by title.
+        // Albums, keyed by (album, album artist), sorted by title. The album
+        // artist is the one chosen for the album, else the track's.
         let mut index: HashMap<(String, String), usize> = HashMap::new();
         let mut albums: Vec<Album> = Vec::new();
         for (i, t) in self.tracks.iter().enumerate() {
-            let k = (t.album.clone(), t.artist.clone());
+            let artist = album_artist[i].clone().unwrap_or_else(|| t.artist.clone());
+            let k = (t.album.clone(), artist.clone());
             let a = *index.entry(k).or_insert_with(|| {
                 albums.push(Album {
-                    key: format!("{}\u{1f}{}", t.album, t.artist),
+                    key: format!("{}\u{1f}{}", t.album, artist),
                     title: t.album.clone(),
-                    artist: t.artist.clone(),
+                    artist,
                     year: t.year,
                     tracks: Vec::new(),
                 });

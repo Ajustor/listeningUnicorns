@@ -905,6 +905,7 @@ fn album_page(s: &App, a: usize, p: &Palette, pad: f32, wide: bool) -> El {
             row()
                 .pt(10.0)
                 .gap(10.0)
+                .flex_wrap()
                 .child(pill(
                     "album-play",
                     Some(&icons::PLAY),
@@ -926,6 +927,14 @@ fn album_page(s: &App, a: usize, p: &Palette, pad: f32, wide: bool) -> El {
                         let list = list.clone();
                         move |s: &mut App| s.shuffle_list(&list)
                     },
+                ))
+                .child(pill(
+                    "album/artist",
+                    None,
+                    "Artiste de l'album",
+                    false,
+                    p,
+                    move |s: &mut App| s.open_album_artist_sheet(a),
                 )),
         );
     let cover = artwork(

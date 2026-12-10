@@ -1695,3 +1695,212 @@ mod remote {
         assert_eq!(rt.state.view, View::Remote(id));
     }
 }
+
+// ── Album artist ─────────────────────────────────────────────────────────────
+
+mod album_artist {
+    use super::*;
+    use std::path::Path;
+
+    /// A silent WAV file carrying the given tags (RIFF INFO), when not empty.
+    fn tagged_wav(path: &Path, title: &str, artist: &str, album: &str) {
+        let rate: u32 = 8000;
+        let data_len: u32 = rate * 2;
+        let mut info = b"INFO".to_vec();
+        for (id, value) in [(b"INAM", title), (b"IART", artist), (b"IPRD", album)] {
+            if value.is_empty() {
+                continue;
+            }
+            let mut v = value.as_bytes().to_vec();
+            v.push(0);
+            if v.len() % 2 == 1 {
+                v.push(0);
+            }
+            info.extend_from_slice(id);
+            info.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            info.extend_from_slice(&v);
+        }
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len + 8 + info.len() as u32).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        b.resize(b.len() + data_len as usize, 0);
+        b.extend_from_slice(b"LIST");
+        b.extend_from_slice(&(info.len() as u32).to_le_bytes());
+        b.extend_from_slice(&info);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// An app whose library repository holds these files `(path, title,
+    /// artist, album)`, scanned from a fresh folder.
+    fn library_app(config: PathBuf, files: &[(&str, &str, &str, &str)]) -> App {
+        init_services();
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!("lu-aa-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (path, title, artist, album) in files {
+            tagged_wav(&root.join(path), title, artist, album);
+        }
+        crate::state::services()
+            .library
+            .scan_and_index(&root)
+            .unwrap();
+        let mut s = app_in(config);
+        s.lib_root = root;
+        reload(&mut s);
+        s
+    }
+
+    /// The app's library, read again from the repository.
+    fn reload(s: &mut App) {
+        let tracks = crate::state::services().library.get_all_tracks().unwrap();
+        s.set_library(tracks);
+    }
+
+    fn split_album() -> [(&'static str, &'static str, &'static str, &'static str); 3] {
+        [
+            ("Compil/1.wav", "Un", "Ada", "Compil"),
+            ("Compil/2.wav", "Deux", "Bob", "Compil"),
+            ("Compil/3.wav", "Trois", "Cléo", "Compil"),
+        ]
+    }
+
+    fn album_index(s: &App, title: &str) -> usize {
+        s.albums.iter().position(|a| a.title == title).unwrap()
+    }
+
+    #[test]
+    fn assigning_an_artist_merges_a_split_album() {
+        let mut s = library_app(config_dir(), &split_album());
+        assert_eq!(s.albums.len(), 3);
+        s.assign_album_artist(0, "Divers".into());
+        assert_eq!(s.albums.len(), 1);
+        assert_eq!(s.albums[0].tracks.len(), 3);
+        assert_eq!(s.albums[0].artist, "Divers");
+        assert_eq!(s.artists.len(), 1);
+        assert_eq!(s.artists[0].name, "Divers");
+        // The tracks keep their own artists.
+        let mut artists: Vec<_> = s.tracks.iter().map(|t| t.artist.clone()).collect();
+        artists.sort();
+        assert_eq!(artists, ["Ada", "Bob", "Cléo"]);
+    }
+
+    #[test]
+    fn assignment_covers_every_folder_of_the_album() {
+        let config = config_dir();
+        let files = [
+            ("Live/CD1/a.wav", "A", "", "Live"),
+            ("Live/CD1/b.wav", "B", "", "Live"),
+            ("Live/CD2/c.wav", "C", "", "Live"),
+        ];
+        let mut s = library_app(config.clone(), &files);
+        assert_eq!(s.albums.len(), 1);
+        assert_eq!(s.albums[0].artist, "Unknown Artist");
+        s.assign_album_artist(0, "Les Licornes".into());
+        assert_eq!(s.albums.len(), 1);
+        assert_eq!(s.albums[0].artist, "Les Licornes");
+        assert_eq!(s.albums[0].tracks.len(), 3);
+        assert_eq!(s.artists[0].name, "Les Licornes");
+        // It survives a restart: a new app on the same configuration folder.
+        let mut again = app_in(config);
+        reload(&mut again);
+        assert_eq!(again.albums.len(), 1);
+        assert_eq!(again.albums[0].artist, "Les Licornes");
+    }
+
+    #[test]
+    fn reset_restores_the_original_albums() {
+        let config = config_dir();
+        let mut s = library_app(config.clone(), &split_album());
+        s.assign_album_artist(0, "Divers".into());
+        assert_eq!(s.albums.len(), 1);
+        s.clear_album_artist(0);
+        assert_eq!(s.albums.len(), 3);
+        let mut artists: Vec<_> = s.albums.iter().map(|a| a.artist.clone()).collect();
+        artists.sort();
+        assert_eq!(artists, ["Ada", "Bob", "Cléo"]);
+        let mut again = app_in(config);
+        reload(&mut again);
+        assert_eq!(again.albums.len(), 3);
+
+        // An untagged album gets its "Unknown Artist" back, not the chosen name.
+        let files = [("Solo/a.wav", "A", "", "Solo")];
+        let mut s = library_app(config_dir(), &files);
+        s.assign_album_artist(0, "Moi".into());
+        assert_eq!(s.albums[0].artist, "Moi");
+        s.clear_album_artist(0);
+        assert_eq!(s.albums[0].artist, "Unknown Artist");
+        assert_eq!(s.tracks[0].artist, "Unknown Artist");
+    }
+
+    #[test]
+    fn album_artist_sheet_picks_an_existing_artist() {
+        let files = [
+            ("Marées/1.wav", "Sel", "Nova Lune", "Marées"),
+            ("Soleil/1.wav", "Sable", "Kaïo", "Soleil"),
+        ];
+        let mut s = library_app(config_dir(), &files);
+        let marees = album_index(&s, "Marées");
+        s.go(View::Album(marees));
+        let mut rt = Runtime::new(s, crate::ui::view, (390.0, 844.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        tap(&mut rt, "album/artist");
+        assert!(rt.find("album-artist/sheet").is_some());
+        assert!(
+            rt.find("album-artist/reset").is_none(),
+            "nothing to reset yet"
+        );
+        tap(&mut rt, "album-artist/pick/0");
+        assert!(rt.find("album-artist/sheet").is_none(), "the sheet closes");
+        let s = &rt.state;
+        let marees = album_index(s, "Marées");
+        assert_eq!(s.albums[marees].artist, "Kaïo");
+        assert_eq!(s.artists.len(), 1);
+        // Still on the page of the reassigned album.
+        assert_eq!(s.view, View::Album(marees));
+
+        // Now there is something to reset.
+        tap(&mut rt, "album/artist");
+        assert!(rt.find("album-artist/reset").is_some());
+        tap(&mut rt, "album-artist/reset");
+        assert!(rt.find("album-artist/sheet").is_none());
+        let s = &rt.state;
+        let marees = album_index(s, "Marées");
+        assert_eq!(s.albums[marees].artist, "Nova Lune");
+        assert_eq!(s.view, View::Album(marees));
+    }
+
+    #[test]
+    fn empty_artist_name_is_refused() {
+        let config = config_dir();
+        let mut s = library_app(config.clone(), &split_album());
+        s.assign_album_artist(0, "   ".into());
+        assert_eq!(s.albums.len(), 3);
+        assert!(
+            !config
+                .join(crate::album_artists::ALBUM_ARTISTS_FILE)
+                .exists()
+        );
+
+        // From the sheet: the field stays open and nothing changes.
+        s.open_album_artist_sheet(0);
+        s.save_album_artist_sheet();
+        assert!(s.album_artist_sheet.is_some());
+        assert_eq!(s.albums.len(), 3);
+        s.album_artist_sheet.as_mut().unwrap().name = rune::TextEdit::new("Divers");
+        s.save_album_artist_sheet();
+        assert!(s.album_artist_sheet.is_none());
+        assert_eq!(s.albums.len(), 1);
+    }
+}
