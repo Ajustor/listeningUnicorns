@@ -1,7 +1,7 @@
 use crate::ports::audio_port::AudioPort;
 use domain::entities::player_state::{PlaybackStatus, PlayerState, RepeatMode};
 use domain::entities::queue::Queue;
-use domain::entities::track::TrackId;
+use domain::entities::track::{Track, TrackId};
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
 use std::sync::{Arc, RwLock};
@@ -137,6 +137,12 @@ impl PlayerUseCase {
 
     pub fn get_state(&self) -> &PlayerState {
         &self.state
+    }
+
+    /// The track being played or paused, if any.
+    pub fn current_track(&self) -> Option<Track> {
+        let id = self.state.current_track_id.as_ref()?;
+        self.repository.read().unwrap().find_by_id(id).ok().flatten()
     }
 
     /// Sync position from audio engine and handle end-of-track.

@@ -1,6 +1,6 @@
 [package]
 name = "listening-unicorns"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "Lecteur de musique local, interface Rune"
 
@@ -20,6 +20,7 @@ rune = { workspace = true }
 dirs = "5"
 serde = { version = "1", features = ["derive"] }
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+ring = "0.17"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 self-replace = "1"

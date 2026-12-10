@@ -18,7 +18,8 @@ use rune::{Image, ImageCache, TextEdit, Tx, Waker};
 
 use crate::folder_tree::{self, FolderNode};
 use crate::folders::Browser;
-use crate::platform::{self, Access, Focus};
+use crate::platform::{self, Access};
+use crate::session;
 use crate::update::{self, UpdateState};
 
 // ── Services (shared with background threads) ────────────────────────────────
@@ -223,12 +224,6 @@ pub struct App {
     pub browser: Option<Browser>,
     /// Can the music files be read (Android permission)?
     pub access: Access,
-    /// Audio focus held (other apps' players are paused).
-    focus: bool,
-    /// Paused by a call or another short sound: resume when it ends.
-    resume_on_gain: bool,
-    /// Volume before Android asked to duck it.
-    ducked: Option<f32>,
     pub scanning: bool,
     pub loaded: bool,
     pub toasts: Vec<Toast>,
@@ -286,9 +281,6 @@ impl App {
             music_dir: TextEdit::new(dir.to_string_lossy().into_owned()),
             browser: None,
             access: platform::storage_access(),
-            focus: false,
-            resume_on_gain: false,
-            ducked: None,
             scanning: false,
             loaded: false,
             toasts: Vec::new(),
@@ -510,7 +502,7 @@ impl App {
             self.refresh();
             return;
         }
-        self.ducked = None;
+        session::clear_duck();
         let res = services().player.lock().unwrap().set_volume(v);
         self.after(res);
     }
@@ -529,69 +521,16 @@ impl App {
         if let Err(e) = res {
             self.toast(format!("Lecture impossible : {e}"));
         }
-        // The user acted: an earlier interruption no longer resumes playback.
-        self.resume_on_gain = false;
         self.refresh();
-        self.sync_focus();
-    }
-
-    /// Holds audio focus exactly while playing, so other apps pause.
-    fn sync_focus(&mut self) {
-        if self.demo {
-            return;
+        // The user acted: audio focus and the media notification follow,
+        // and an earlier interruption no longer resumes playback.
+        if !self.demo {
+            session::user_acted();
         }
-        let playing = self.player.playing();
-        if playing && !self.focus {
-            self.focus = true;
-            platform::request_audio_focus();
-        } else if !playing && self.focus && !self.resume_on_gain {
-            self.focus = false;
-            platform::abandon_audio_focus();
-        }
-    }
-
-    /// Reacts to other apps taking or giving back the audio output.
-    fn on_focus(&mut self, change: Focus) {
-        let playing = self.player.playing();
-        match change {
-            Focus::Gain => {
-                if let Some(v) = self.ducked.take() {
-                    let _ = services().player.lock().unwrap().set_volume(v);
-                }
-                if std::mem::take(&mut self.resume_on_gain) && !playing {
-                    let _ = services().player.lock().unwrap().toggle_play_pause();
-                }
-            }
-            Focus::LossTransient => {
-                if playing {
-                    self.resume_on_gain = true;
-                    let _ = services().player.lock().unwrap().toggle_play_pause();
-                }
-            }
-            Focus::Duck => {
-                if playing && self.ducked.is_none() {
-                    // The player's own volume, not the system one shown.
-                    let v = PlayerSnap::read().volume;
-                    self.ducked = Some(v);
-                    let _ = services().player.lock().unwrap().set_volume(v * 0.25);
-                }
-            }
-            Focus::Loss | Focus::Noisy => {
-                self.resume_on_gain = false;
-                if change == Focus::Loss {
-                    self.focus = false;
-                }
-                if playing {
-                    let _ = services().player.lock().unwrap().toggle_play_pause();
-                }
-            }
-        }
-        self.refresh();
-        self.sync_focus();
     }
 
     fn refresh(&mut self) {
-        self.player = PlayerSnap::read().shown(self.ducked);
+        self.player = PlayerSnap::read().shown(session::ducked());
         self.request_current_cover();
     }
 
@@ -655,18 +594,23 @@ impl App {
     }
 
     /// Installs the available release: in place on desktop, through the
-    /// system installer (download link) on mobile.
+    /// system's package installer on Android (once more when already
+    /// downloaded: after allowing installs, or a dismissed confirmation).
     pub fn install_update(&mut self, tx: &mut Tx) {
+        if let UpdateState::Installed(_) = self.update
+            && !update::SELF_REPLACE
+        {
+            if let Err(e) = update::reinstall() {
+                self.toast(format!("Mise à jour : {e}"));
+            }
+            return;
+        }
         let UpdateState::Available(rel) = self.update.clone() else { return };
-        if !update::SELF_REPLACE {
+        if !update::IN_APP || rel.asset_url.is_none() {
             let url = rel.asset_url.clone().unwrap_or_else(|| rel.page_url.clone());
             if tx.open_url(&url).is_err() {
                 self.toast("Impossible d'ouvrir le lien de téléchargement");
             }
-            return;
-        }
-        if rel.asset_url.is_none() {
-            let _ = tx.open_url(&rel.page_url);
             return;
         }
         self.update = UpdateState::Downloading(rel.clone());
@@ -934,6 +878,9 @@ pub fn setup(s: &mut App, waker: Waker) {
         s.logo = Some(images.load_scaled(LOGO_PNG, 30.0, 3.0));
     }
     platform::set_waker(waker.clone());
+    if !s.demo {
+        session::start(waker.clone());
+    }
     s.waker = Some(waker);
     if cfg!(target_os = "android") && !s.demo {
         // The system media volume does the attenuation (see `set_volume`).
@@ -968,11 +915,6 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                 b.refresh();
             }
         }
-    }
-
-    for change in platform::take_focus_events() {
-        changed = true;
-        s.on_focus(change);
     }
 
     while let Ok(msg) = s.rx.try_recv() {
@@ -1011,7 +953,9 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             }
             Msg::Update(state) => {
                 match &state {
-                    UpdateState::Installed(r) => s.toast(format!("Version {} installée : redémarre pour l'utiliser", r.version)),
+                    UpdateState::Installed(r) if update::SELF_REPLACE => {
+                        s.toast(format!("Version {} installée : redémarre pour l'utiliser", r.version))
+                    }
                     UpdateState::Failed(e) => s.toast(format!("Mise à jour : {e}")),
                     _ => {}
                 }
@@ -1049,21 +993,18 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         return changed;
     }
 
-    // Playback.
+    // Playback (advanced by the `session` thread, which also runs while
+    // the UI sleeps in the background; ticked here too for a smooth
+    // position while the UI draws).
     let was = s.player.clone();
-    {
-        let mut p = services().player.lock().unwrap();
-        p.tick();
-    }
-    let snap = PlayerSnap::read().shown(s.ducked);
+    services().player.lock().unwrap().tick();
+    let snap = PlayerSnap::read().shown(session::ducked());
     if snap != was {
         let track_changed = snap.current != was.current;
         s.player = snap;
         if track_changed {
             s.request_current_cover();
         }
-        // End of the queue: let other apps have the output back.
-        s.sync_focus();
         changed = true;
     }
     if s.player.playing() {
