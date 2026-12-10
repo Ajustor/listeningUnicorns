@@ -5,15 +5,18 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use application::usecases::download_usecase::{DownloadEvent, DownloadUseCase, JobId};
 use application::usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase};
 use domain::entities::player_state::{PlaybackStatus, RepeatMode};
+use domain::entities::source::RemoteRef;
 use domain::entities::track::{Track, TrackId};
+use infrastructure::persistence::download_index::DownloadIndex;
 use rune::{Image, ImageCache, TextEdit, Tx, Waker};
 
 use crate::folder_tree::{self, FolderNode};
@@ -26,6 +29,7 @@ use crate::update::{self, UpdateState};
 pub struct Services {
     pub player: Mutex<PlayerUseCase>,
     pub library: Arc<LibraryUseCase>,
+    pub downloads: Arc<DownloadUseCase>,
     pub default_dir: PathBuf,
 }
 
@@ -39,6 +43,48 @@ pub fn services() -> &'static Services {
     SERVICES
         .get()
         .expect("services installed before the UI starts")
+}
+
+// ── Download events (from the queue's worker thread to the UI) ───────────────
+
+/// Where the queue's callback delivers its events: the running app's channel.
+static DOWNLOAD_SINK: Mutex<Option<Sender<Msg>>> = Mutex::new(None);
+/// Wakes the UI loop; filled by `setup`.
+static DOWNLOAD_WAKER: OnceLock<Waker> = OnceLock::new();
+
+/// The `DownloadUseCase` callback: hands the event to the UI and wakes it.
+pub fn download_event(event: DownloadEvent) {
+    if let Some(tx) = DOWNLOAD_SINK.lock().unwrap().as_ref() {
+        let _ = tx.send(Msg::Download(event));
+    }
+    if let Some(wake) = DOWNLOAD_WAKER.get() {
+        wake();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DownloadState {
+    Waiting,
+    Running,
+}
+
+/// One line of the downloads panel.
+#[derive(Clone, Debug)]
+pub struct DownloadRow {
+    pub id: JobId,
+    pub title: String,
+    pub done: u64,
+    pub total: Option<u64>,
+    pub state: DownloadState,
+}
+
+impl DownloadRow {
+    /// Whole percent, when the size is known.
+    pub fn percent(&self) -> Option<u64> {
+        self.total
+            .filter(|&t| t > 0)
+            .map(|t| (self.done.min(t) * 100 / t).min(100))
+    }
 }
 
 // ── Library model ────────────────────────────────────────────────────────────
@@ -178,6 +224,14 @@ enum Msg {
     Scanned(Result<(PathBuf, Vec<Track>), String>),
     Artwork(usize, Option<Vec<u8>>),
     Update(UpdateState),
+    Download(DownloadEvent),
+    /// A downloaded file was read into the library (or could not be).
+    Downloaded {
+        title: String,
+        path: PathBuf,
+        r#ref: RemoteRef,
+        result: Result<(), String>,
+    },
 }
 
 // ── State ────────────────────────────────────────────────────────────────────
@@ -239,6 +293,15 @@ pub struct App {
     /// Headless preview scenes: the player state is faked, not read.
     pub demo: bool,
 
+    /// Downloads in progress or waiting, oldest first.
+    pub downloads: Vec<DownloadRow>,
+    pub show_downloads: bool,
+    pub index: DownloadIndex,
+    /// Titles finished since the queue was last idle (one toast per batch).
+    batch: Vec<String>,
+    /// A rescan was asked for while downloads were running.
+    scan_deferred: bool,
+
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     art_tx: Option<Sender<(usize, TrackId)>>,
@@ -296,6 +359,13 @@ impl App {
             toasts: Vec::new(),
             next_toast: 0,
             demo: false,
+            downloads: Vec::new(),
+            show_downloads: false,
+            index: DownloadIndex::load(
+                setting_file("downloads.json").unwrap_or_else(|| PathBuf::from("downloads.json")),
+            ),
+            batch: Vec::new(),
+            scan_deferred: false,
             update: UpdateState::Idle,
             update_dismissed: false,
             tx,
@@ -600,6 +670,11 @@ impl App {
         self.request_current_cover();
     }
 
+    /// Applies what the background threads reported (see [`poll`]).
+    pub(crate) fn drain(&mut self) -> bool {
+        drain_messages(self)
+    }
+
     pub fn toast(&mut self, text: impl Into<String>) {
         self.next_toast += 1;
         self.toasts.push(Toast {
@@ -613,10 +688,46 @@ impl App {
         }
     }
 
+    /// Rescan asked by the user.
     pub fn scan(&mut self) {
+        self.request_scan(true);
+    }
+
+    /// Rescan started by the app itself (launch, permission granted).
+    pub(crate) fn scan_quiet(&mut self) {
+        self.request_scan(false);
+    }
+
+    /// Downloads are running or about to: their `.part` files are live.
+    fn downloads_busy(&self) -> bool {
+        !self.downloads.is_empty() || services().downloads.pending() > 0
+    }
+
+    /// A scan removes the interrupted downloads (`*.part`) of the offline
+    /// folder, so it waits until the queue is idle.
+    fn request_scan(&mut self, explicit: bool) {
         if self.scanning {
             return;
         }
+        if self.downloads_busy() {
+            self.scan_deferred = true;
+            if explicit {
+                self.toast("Analyse reportée : téléchargements en cours");
+            }
+            return;
+        }
+        self.scan_deferred = false;
+        self.start_scan();
+    }
+
+    fn run_deferred_scan(&mut self) {
+        if self.scan_deferred && !self.scanning && !self.downloads_busy() {
+            self.scan_deferred = false;
+            self.start_scan();
+        }
+    }
+
+    fn start_scan(&mut self) {
         let dir = PathBuf::from(self.music_dir.text.trim());
         self.scanning = true;
         let tx = self.tx.clone();
@@ -635,6 +746,169 @@ impl App {
                 w();
             }
         });
+    }
+
+    // ── Downloads ─────────────────────────────────────────────────────────────
+
+    /// Applies a queue event. Returns whether the screen needs a redraw
+    /// (progress is only worth one when the percentage moves).
+    pub(crate) fn on_download(&mut self, event: DownloadEvent) -> bool {
+        match event {
+            DownloadEvent::Queued { id, title } => {
+                if !self.downloads.iter().any(|r| r.id == id) {
+                    self.downloads.push(DownloadRow {
+                        id,
+                        title,
+                        done: 0,
+                        total: None,
+                        state: DownloadState::Waiting,
+                    });
+                }
+                true
+            }
+            DownloadEvent::Progress { id, done, total } => {
+                let Some(row) = self.downloads.iter_mut().find(|r| r.id == id) else {
+                    return false;
+                };
+                let before = (row.state, row.percent());
+                row.state = DownloadState::Running;
+                row.done = done;
+                row.total = total;
+                before != (row.state, row.percent())
+            }
+            DownloadEvent::Finished { id, path, r#ref } => {
+                let title = self.take_row(id).unwrap_or_default();
+                self.batch.push(title.clone());
+                // Reading the tags is disk work: off the UI thread.
+                let library = services().library.clone();
+                let tx = self.tx.clone();
+                let waker = self.waker.clone();
+                std::thread::spawn(move || {
+                    let result = library
+                        .index_file(&path)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(Msg::Downloaded {
+                        title,
+                        path,
+                        r#ref,
+                        result,
+                    });
+                    if let Some(w) = waker {
+                        w();
+                    }
+                });
+                true
+            }
+            DownloadEvent::Failed { id, title, error } => {
+                self.take_row(id);
+                self.toast(format!("Échec : {title} ({error})"));
+                true
+            }
+            DownloadEvent::Cancelled { id } => {
+                self.take_row(id);
+                true
+            }
+            DownloadEvent::Idle => {
+                match self.batch.len() {
+                    0 => {}
+                    1 => self.toast(format!("Téléchargé : {}", self.batch[0])),
+                    n => self.toast(format!("{n} titres téléchargés")),
+                }
+                self.batch.clear();
+                self.run_deferred_scan();
+                true
+            }
+        }
+    }
+
+    fn take_row(&mut self, id: JobId) -> Option<String> {
+        let i = self.downloads.iter().position(|r| r.id == id)?;
+        Some(self.downloads.remove(i).title)
+    }
+
+    /// The downloaded file was read: remember where it came from and show it.
+    fn on_downloaded(
+        &mut self,
+        title: String,
+        path: PathBuf,
+        r#ref: RemoteRef,
+        result: Result<(), String>,
+    ) {
+        if let Err(e) = result {
+            self.toast(format!("Échec : {title} ({e})"));
+            return;
+        }
+        self.index.insert(path, r#ref);
+        self.save_index();
+        if self.scanning {
+            // The running scan may have missed the file: scan again after it.
+            self.scan_deferred = true;
+        } else {
+            self.reload_library();
+        }
+    }
+
+    fn reload_library(&mut self) {
+        if let Ok(tracks) = services().library.get_all_tracks() {
+            self.set_library(tracks);
+        }
+    }
+
+    fn save_index(&self) {
+        if !self.demo {
+            let _ = self.index.save();
+        }
+    }
+
+    pub fn index_contains(&self, path: &Path) -> bool {
+        self.index.contains_path(path)
+    }
+
+    /// Deletes a downloaded file, its library entry and its index entry. A
+    /// file that is already gone is not an error.
+    pub fn delete_download(&mut self, path: &Path) {
+        if let Err(e) = services().library.remove_file(path) {
+            self.toast(format!("Suppression impossible : {e}"));
+            return;
+        }
+        self.index.remove(path);
+        self.save_index();
+        self.reload_library();
+    }
+
+    /// Preview scene: a few downloads in flight, the panel open.
+    pub fn demo_downloads(&mut self) {
+        let rows = [
+            (
+                "Chaleur",
+                3_400_000,
+                Some(8_000_000),
+                DownloadState::Running,
+            ),
+            ("Sable", 0, None, DownloadState::Waiting),
+            ("Oasis", 0, None, DownloadState::Waiting),
+        ];
+        self.downloads = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (title, done, total, state))| DownloadRow {
+                id: i as JobId,
+                title: title.into(),
+                done,
+                total,
+                state,
+            })
+            .collect();
+        self.show_downloads = true;
+    }
+
+    pub fn cancel_download(&mut self, id: JobId) {
+        services().downloads.cancel(id);
+    }
+
+    pub fn cancel_all_downloads(&mut self) {
+        services().downloads.cancel_all();
     }
 
     /// Looks for a newer release in the background. `manual` reports the
@@ -966,61 +1240,12 @@ fn spawn_artwork_worker(tx: Sender<Msg>, waker: Option<Waker>) -> Sender<(usize,
 /// The app icon (`scripts/draw-icon.py`).
 const LOGO_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 
-// ── Runtime hooks ────────────────────────────────────────────────────────────
-
-pub fn setup(s: &mut App, waker: Waker) {
-    if s.images.is_none() {
-        s.images = Some(ImageCache::new(waker.clone()));
-    }
-    if s.logo.is_none()
-        && let Some(images) = &s.images
-    {
-        s.logo = Some(images.load_scaled(LOGO_PNG, 30.0, 3.0));
-    }
-    platform::set_waker(waker.clone());
-    s.waker = Some(waker);
-    if cfg!(target_os = "android") && !s.demo {
-        // The system media volume does the attenuation (see `set_volume`).
-        let _ = services().player.lock().unwrap().set_volume(1.0);
-    }
-    if !s.demo {
-        s.access = platform::storage_access();
-        // Without the permission the scan would find nothing: it starts
-        // when Android grants it (see `poll`).
-        if s.access == Access::Granted {
-            s.scan();
-        }
-        if std::env::var_os("LISTENING_UNICORNS_NO_UPDATE").is_none() {
-            s.check_updates(false);
-        }
-    }
-}
-
-/// Called by the runtime on wake-ups: drains background results, follows
-/// playback and asks for the next wake-up while something is moving.
-pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
-    s.now = now;
+/// Applies what the background threads reported. Returns whether something on
+/// screen changed.
+fn drain_messages(s: &mut App) -> bool {
     let mut changed = false;
-
-    let access = platform::storage_access();
-    if access != s.access && !s.demo {
-        changed = true;
-        s.access = access;
-        if access == Access::Granted {
-            s.scan();
-            if let Some(b) = &mut s.browser {
-                b.refresh();
-            }
-        }
-    }
-
-    for change in platform::take_focus_events() {
-        changed = true;
-        s.on_focus(change);
-    }
-
     while let Ok(msg) = s.rx.try_recv() {
-        changed = true;
+        let mut redraw = true;
         match msg {
             Msg::Scanned(Ok((dir, tracks))) => {
                 s.scanning = false;
@@ -1036,6 +1261,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                         if n > 1 { "s" } else { "" }
                     ));
                 }
+                s.run_deferred_scan();
             }
             Msg::Scanned(Err(e)) => {
                 s.scanning = false;
@@ -1043,6 +1269,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                     s.toast(e);
                 }
                 s.loaded = true;
+                s.run_deferred_scan();
             }
             Msg::Artwork(album, Some(bytes)) => {
                 if let Some(images) = &s.images {
@@ -1064,8 +1291,81 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
                 }
                 s.update = state;
             }
+            Msg::Download(event) => {
+                // Progress that does not move the percentage is not a redraw.
+                redraw = s.on_download(event);
+            }
+            Msg::Downloaded {
+                title,
+                path,
+                r#ref,
+                result,
+            } => s.on_downloaded(title, path, r#ref, result),
+        }
+        changed |= redraw;
+    }
+    changed
+}
+
+// ── Runtime hooks ────────────────────────────────────────────────────────────
+
+pub fn setup(s: &mut App, waker: Waker) {
+    if s.images.is_none() {
+        s.images = Some(ImageCache::new(waker.clone()));
+    }
+    if s.logo.is_none()
+        && let Some(images) = &s.images
+    {
+        s.logo = Some(images.load_scaled(LOGO_PNG, 30.0, 3.0));
+    }
+    platform::set_waker(waker.clone());
+    let _ = DOWNLOAD_WAKER.set(waker.clone());
+    *DOWNLOAD_SINK.lock().unwrap() = Some(s.tx.clone());
+    s.waker = Some(waker);
+    if cfg!(target_os = "android") && !s.demo {
+        // The system media volume does the attenuation (see `set_volume`).
+        let _ = services().player.lock().unwrap().set_volume(1.0);
+    }
+    if !s.demo {
+        s.access = platform::storage_access();
+        // Without the permission the scan would find nothing: it starts
+        // when Android grants it (see `poll`).
+        if s.access == Access::Granted {
+            s.scan_quiet();
+        }
+        if s.index.prune_missing() > 0 {
+            s.save_index();
+        }
+        if std::env::var_os("LISTENING_UNICORNS_NO_UPDATE").is_none() {
+            s.check_updates(false);
         }
     }
+}
+
+/// Called by the runtime on wake-ups: drains background results, follows
+/// playback and asks for the next wake-up while something is moving.
+pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    s.now = now;
+    let mut changed = false;
+
+    let access = platform::storage_access();
+    if access != s.access && !s.demo {
+        changed = true;
+        s.access = access;
+        if access == Access::Granted {
+            s.scan_quiet();
+            if let Some(b) = &mut s.browser {
+                b.refresh();
+            }
+        }
+    }
+
+    for change in platform::take_focus_events() {
+        changed = true;
+        s.on_focus(change);
+    }
+
+    changed |= s.drain();
 
     // Covers asked for while building the view.
     let pending: Vec<usize> = PENDING_COVERS.with(|p| std::mem::take(&mut *p.borrow_mut()));

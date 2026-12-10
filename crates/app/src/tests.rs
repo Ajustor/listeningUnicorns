@@ -258,3 +258,216 @@ fn offline_root_if_resolved_follows_offline_root() {
     #[cfg(target_os = "android")]
     let _ = root;
 }
+
+// ── Downloads ────────────────────────────────────────────────────────────────
+
+mod downloads {
+    use super::*;
+    use application::usecases::download_usecase::DownloadEvent;
+    use domain::entities::source::{RemoteRef, SourceId};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    fn queued(s: &mut App, id: u64, title: &str) {
+        s.on_download(DownloadEvent::Queued {
+            id,
+            title: title.into(),
+        });
+    }
+
+    fn remote(item: &str) -> RemoteRef {
+        RemoteRef {
+            source: SourceId::new(),
+            item: item.into(),
+        }
+    }
+
+    /// One second of 8 kHz mono 16-bit silence, without any tag.
+    fn wav(path: &Path) {
+        let rate: u32 = 8000;
+        let data_len: u32 = rate * 2;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        b.resize(b.len() + data_len as usize, 0);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b).unwrap();
+    }
+
+    fn wait_for(s: &mut App, done: impl Fn(&App) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done(s) {
+            assert!(Instant::now() < end, "timed out");
+            s.drain();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lu-dl-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn download_badge_shows_pending_count() {
+        let mut rt = runtime((390.0, 844.0));
+        assert!(rt.find("downloads/badge").is_none());
+        queued(&mut rt.state, 1, "Sel");
+        queued(&mut rt.state, 2, "Phare");
+        rt.invalidate();
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("downloads/badge").is_some());
+        assert_eq!(rt.state.downloads.len(), 2);
+
+        // The panel lists them and cancels.
+        tap(&mut rt, "downloads/badge");
+        assert!(rt.state.show_downloads);
+        assert!(rt.find("downloads/panel").is_some());
+        assert!(rt.find("downloads/cancel/1").is_some());
+        assert!(rt.find("downloads/cancel-all").is_some());
+        tap(&mut rt, "downloads/close");
+        assert!(!rt.state.show_downloads);
+    }
+
+    #[test]
+    fn badge_is_in_the_sidebar_on_desktop() {
+        let mut rt = runtime((1200.0, 800.0));
+        queued(&mut rt.state, 1, "Sel");
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("downloads/badge").is_some());
+    }
+
+    #[test]
+    fn progress_only_redraws_when_the_percent_changes() {
+        let mut s = app();
+        queued(&mut s, 1, "Sel");
+        let p = |done| DownloadEvent::Progress {
+            id: 1,
+            done,
+            total: Some(1000),
+        };
+        assert!(s.on_download(p(10))); // Queued -> running
+        assert!(!s.on_download(p(11)));
+        assert!(!s.on_download(p(19)));
+        assert!(s.on_download(p(20)));
+        assert_eq!(s.downloads[0].done, 20);
+    }
+
+    #[test]
+    fn finished_download_joins_library() {
+        let dir = temp("finish");
+        let file = dir.join("Serveurs/s/Artiste/Album/01 - Titre.wav");
+        wav(&file);
+        let mut s = app();
+        queued(&mut s, 7, "Titre");
+        s.on_download(DownloadEvent::Finished {
+            id: 7,
+            path: file.clone(),
+            r#ref: remote("t1"),
+        });
+        assert!(s.downloads.is_empty());
+        wait_for(&mut s, |s| s.tracks.iter().any(|t| t.path == file));
+        assert!(s.index_contains(&file));
+        s.on_download(DownloadEvent::Idle);
+        assert!(s.toasts.iter().any(|t| t.text == "Téléchargé : Titre"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn batch_gets_a_single_toast() {
+        let mut s = app();
+        s.toasts.clear();
+        for (i, t) in ["A", "B"].into_iter().enumerate() {
+            queued(&mut s, i as u64, t);
+            s.on_download(DownloadEvent::Finished {
+                id: i as u64,
+                path: PathBuf::from("/absent/x.wav"),
+                r#ref: remote(t),
+            });
+        }
+        s.on_download(DownloadEvent::Idle);
+        s.on_download(DownloadEvent::Idle);
+        let n = s
+            .toasts
+            .iter()
+            .filter(|t| t.text == "2 titres téléchargés")
+            .count();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn failed_download_toasts_and_clears_the_row() {
+        let mut s = app();
+        queued(&mut s, 3, "Sel");
+        s.on_download(DownloadEvent::Failed {
+            id: 3,
+            title: "Sel".into(),
+            error: "réseau coupé".into(),
+        });
+        assert!(s.downloads.is_empty());
+        assert!(
+            s.toasts
+                .iter()
+                .any(|t| t.text == "Échec : Sel (réseau coupé)")
+        );
+    }
+
+    #[test]
+    fn rescan_waits_for_running_downloads() {
+        let mut s = app();
+        s.music_dir = rune::TextEdit::new("/absent/lu-dl-scan");
+        queued(&mut s, 1, "Sel");
+        s.scan();
+        assert!(!s.scanning, "no scan while a .part may be live");
+        assert!(s.toasts.iter().any(|t| t.text.contains("téléchargements")));
+        s.on_download(DownloadEvent::Cancelled { id: 1 });
+        s.on_download(DownloadEvent::Idle);
+        assert!(s.scanning, "the deferred scan runs once idle");
+    }
+
+    #[test]
+    fn automatic_rescan_defers_silently() {
+        let mut s = app();
+        s.toasts.clear();
+        queued(&mut s, 1, "Sel");
+        s.scan_quiet();
+        assert!(!s.scanning);
+        assert!(s.toasts.is_empty());
+    }
+
+    #[test]
+    fn delete_download_removes_file_track_and_index_entry_even_if_gone() {
+        let dir = temp("delete");
+        let file = dir.join("a.wav");
+        wav(&file);
+        let mut s = app();
+        queued(&mut s, 1, "A");
+        s.on_download(DownloadEvent::Finished {
+            id: 1,
+            path: file.clone(),
+            r#ref: remote("a"),
+        });
+        wait_for(&mut s, |s| s.tracks.iter().any(|t| t.path == file));
+        // The file vanishes behind our back.
+        std::fs::remove_file(&file).unwrap();
+        s.delete_download(&file);
+        assert!(!s.tracks.iter().any(|t| t.path == file));
+        assert!(!s.index_contains(&file));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

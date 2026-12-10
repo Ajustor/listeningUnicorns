@@ -98,6 +98,7 @@ pub fn sidebar(s: &App, p: &Palette) -> El {
         .child(items)
         .child(el().grow(1.0))
         .child(stats)
+        .child(super::downloads::badge(s, p, false))
 }
 
 pub fn tabs(s: &App, p: &Palette, bottom_inset: f32) -> El {

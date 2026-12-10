@@ -2,6 +2,7 @@
 //! window: desktop (sidebar + bottom bar) or phone (tabs + mini player)
 //! depending on the window width.
 
+pub mod downloads;
 pub mod folders;
 pub mod library;
 pub mod nav;
@@ -48,13 +49,23 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             .pl(left)
             .pr(right)
             .child(content)
-            .child(player::mini(s, cx, &p))
+            .child(
+                row()
+                    .key("shell/dock")
+                    .w_full()
+                    .items_center()
+                    .child(player::mini(s, cx, &p).grow(1.0).min_w(0.0))
+                    .child(downloads::badge(s, &p, true)),
+            )
             .child(nav::tabs(s, &p, bottom))
     };
 
     let mut root = el().key("root").w_full().h_full().fill(p.bg).child(body);
     if s.now_playing {
         root = root.child(player::now_playing(s, cx, &p, w, h, safe));
+    }
+    if s.show_downloads {
+        root = root.child(downloads::panel(s, &p, w, h, safe));
     }
     if let Some(b) = &s.browser {
         root = root.child(folders::sheet(s, b, &p, w, h, safe));
@@ -92,6 +103,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
 
 /// Window-wide keyboard shortcuts (ignored while typing in a field).
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.show_downloads && ev.key == Key::Escape {
+        s.show_downloads = false;
+        return true;
+    }
     if s.browser.is_some() {
         if ev.key == Key::Escape {
             folders::close_or_up(s);

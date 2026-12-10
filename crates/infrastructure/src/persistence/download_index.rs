@@ -63,6 +63,11 @@ impl DownloadIndex {
         self.entries.remove(path);
     }
 
+    /// Le fichier local `path` est-il un téléchargement connu ?
+    pub fn contains_path(&self, path: &Path) -> bool {
+        self.entries.contains_key(path)
+    }
+
     /// Chemin local du téléchargement correspondant à `r`, s'il existe.
     pub fn contains_ref(&self, r: &RemoteRef) -> Option<&Path> {
         self.entries
@@ -111,6 +116,17 @@ mod tests {
 
         let reloaded = DownloadIndex::load(file);
         assert_eq!(reloaded.contains_ref(&r), Some(Path::new("/music/a.mp3")));
+    }
+
+    #[test]
+    fn contains_path_follows_insert_and_remove() {
+        let mut index = DownloadIndex::load(PathBuf::from("/absent/downloads.json"));
+        let p = PathBuf::from("/music/a.mp3");
+        assert!(!index.contains_path(&p));
+        index.insert(p.clone(), remote("x"));
+        assert!(index.contains_path(&p));
+        index.remove(&p);
+        assert!(!index.contains_path(&p));
     }
 
     #[test]

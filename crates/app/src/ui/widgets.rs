@@ -185,6 +185,24 @@ pub fn slider(
         .child(knob)
 }
 
+/// A thin, non-interactive progress bar (`value` in `[0, 1]`; `None` shows a
+/// faint full-width track for an unknown size).
+pub fn progress_bar(key: &str, value: Option<f32>, thick: f32, color: Color) -> El {
+    let fill = el()
+        .key(format!("{key}/fill"))
+        .h(thick)
+        .w_frac(value.unwrap_or(0.0).clamp(0.0, 1.0))
+        .radius(thick / 2.0)
+        .fill(color)
+        .motion(SNAPPY);
+    el().key(key.to_string())
+        .w_full()
+        .h(thick)
+        .radius(thick / 2.0)
+        .fill(Color::WHITE.alpha(0.14))
+        .child(fill)
+}
+
 /// Three little bars that dance while the track plays.
 pub fn equalizer(key: &str, phase: u32, playing: bool, color: Color) -> El {
     let mut r = row()

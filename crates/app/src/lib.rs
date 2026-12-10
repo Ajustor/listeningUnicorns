@@ -17,7 +17,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use application::ports::audio_port::AudioPort;
-use application::usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase};
+use application::usecases::{
+    download_usecase::DownloadUseCase, library_usecase::LibraryUseCase,
+    player_usecase::PlayerUseCase,
+};
 use domain::repositories::track_repository::TrackRepository;
 use infrastructure::{
     audio::rodio_player::RodioPlayer, local::file_scanner::LocalFileScanner,
@@ -60,6 +63,7 @@ pub fn install_services() {
     state::install(state::Services {
         player: Mutex::new(PlayerUseCase::new(audio, repository.clone())),
         library: Arc::new(LibraryUseCase::new(scanner, repository)),
+        downloads: Arc::new(DownloadUseCase::new(Arc::new(state::download_event))),
         default_dir: default_music_dir(),
     });
 }
@@ -97,6 +101,10 @@ pub fn spec() -> AppSpec<state::App> {
             ("settings", |s| {
                 state::demo_scene(s);
                 s.view = state::View::Settings;
+            }),
+            ("downloads", |s| {
+                state::demo_scene(s);
+                s.demo_downloads();
             }),
             ("update", |s| {
                 state::demo_scene(s);

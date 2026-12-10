@@ -67,9 +67,14 @@ impl LibraryUseCase {
         Ok(track)
     }
 
-    /// Delete the file from disk and drop it from the library.
+    /// Delete the file from disk and drop it from the library. A file that
+    /// is already gone still leaves the library.
     pub fn remove_file(&self, path: &Path) -> Result<(), DomainError> {
-        std::fs::remove_file(path).map_err(|e| DomainError::Io(e.to_string()))?;
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(DomainError::Io(e.to_string())),
+        }
         self.repository
             .write()
             .unwrap()

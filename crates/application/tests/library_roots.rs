@@ -163,3 +163,15 @@ fn remove_file_deletes_file_and_track() {
     assert!(!f.exists());
     assert_eq!(uc.track_count(), 0);
 }
+
+#[test]
+fn remove_file_already_gone_still_drops_the_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let f: PathBuf = dir.path().join("a.mp3");
+    touch(&f);
+    let uc = usecase();
+    uc.index_file(&f).unwrap();
+    std::fs::remove_file(&f).unwrap();
+    uc.remove_file(&f).unwrap();
+    assert_eq!(uc.track_count(), 0);
+}
