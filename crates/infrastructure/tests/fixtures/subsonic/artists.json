@@ -1,0 +1,5 @@
+{"subsonic-response": {"status":"ok","version":"1.16.1","artists":{"ignoredArticles":"The","index":[
+ {"name":"A","artist":[{"id":"ar-1","name":"Aphex Twin","albumCount":3},{"id":"ar-2","name":"Autechre","albumCount":2}]},
+ {"name":"B","artist":[{"id":"ar-3","name":"Boards of Canada","albumCount":4}]},
+ {"name":"C"}
+]}}}
