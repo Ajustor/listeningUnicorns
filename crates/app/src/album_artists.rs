@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use domain::entities::track::Track;
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,23 @@ impl AlbumArtists {
                 Some(found)
             })
             .collect()
+    }
+}
+
+/// Copie de la table lisible depuis le fil de lecture (notification, écran de
+/// verrouillage), qui n'a pas accès à l'`App`. Verrou feuille : jamais tenu
+/// pendant la prise d'un autre verrou.
+static SHARED: RwLock<Option<AlbumArtists>> = RwLock::new(None);
+
+/// Publie la table courante pour le fil de lecture.
+pub fn publish(table: &AlbumArtists) {
+    *SHARED.write().unwrap_or_else(|e| e.into_inner()) = Some(table.clone());
+}
+
+/// Applique la table publiée à un seul titre.
+pub fn apply_shared(track: &mut Track) {
+    if let Some(table) = SHARED.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        table.apply(std::slice::from_mut(track));
     }
 }
 

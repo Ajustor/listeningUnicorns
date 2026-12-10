@@ -713,6 +713,7 @@ impl App {
             .as_deref()
             .map(AlbumArtists::load)
             .unwrap_or_default();
+        crate::album_artists::publish(&album_artists);
         let (tx, rx) = channel();
         let dir = load_dir().unwrap_or_else(|| services().default_dir.clone());
         Self {
@@ -2192,6 +2193,7 @@ impl App {
     /// own tracks (no rescan; `App::tracks` already carry the old choices).
     /// The page stays on the album holding the same first track.
     fn regroup_after_album_artist(&mut self, album: usize) {
+        crate::album_artists::publish(&self.album_artists);
         if let Some(path) = &self.album_artists_path
             && self.album_artists.save(path).is_err()
         {

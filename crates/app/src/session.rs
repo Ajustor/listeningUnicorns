@@ -80,9 +80,21 @@ impl Playback for PlayerUseCase {
 /// the library (file deleted, rescan) but still plays, the notification stays
 /// up with empty texts.
 fn now_playing_of(track: Option<Track>, s: &PlayerState) -> Option<NowPlaying> {
+    now_playing_with(track, s, crate::album_artists::apply_shared)
+}
+
+/// `now_playing_of` with the album-artist choice applied by `assign`.
+fn now_playing_with(
+    track: Option<Track>,
+    s: &PlayerState,
+    assign: impl FnOnce(&mut Track),
+) -> Option<NowPlaying> {
     s.current_track_id.as_ref()?;
     let (title, artist, album, duration) = match track {
-        Some(t) => (t.title, t.artist, t.album, t.duration.unwrap_or(s.duration)),
+        Some(mut t) => {
+            assign(&mut t);
+            (t.title, t.artist, t.album, t.duration.unwrap_or(s.duration))
+        }
         None => (String::new(), String::new(), String::new(), s.duration),
     };
     Some(NowPlaying {
@@ -360,6 +372,7 @@ pub fn start(waker: Waker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::album_artists::AlbumArtists;
     use crate::platform::MediaCommand;
 
     #[derive(Default)]
@@ -537,6 +550,32 @@ mod tests {
         assert!(!s.sync(&p).contains(&Effect::Hide));
         let idle = PlayerState::default();
         assert_eq!(now_playing_of(None, &idle), None);
+    }
+
+    #[test]
+    fn notification_shows_the_album_artist_chosen_by_the_user() {
+        let state = PlayerState {
+            status: PlaybackStatus::Playing,
+            current_track_id: Some(TrackId::new()),
+            ..PlayerState::default()
+        };
+        let mut table = AlbumArtists::default();
+        table.set("/music/a".into(), "Best Of".into(), "Les Phares".into());
+        let apply = |t: &mut Track| {
+            table.apply(std::slice::from_mut(t));
+        };
+        let track = |artist: &str| {
+            Track::new(
+                "titre",
+                artist,
+                "Best Of",
+                std::path::PathBuf::from("/music/a/01.mp3"),
+            )
+        };
+        let now = now_playing_with(Some(track("Unknown Artist")), &state, apply).unwrap();
+        assert_eq!(now.artist, "Les Phares");
+        let now = now_playing_with(Some(track("Nova")), &state, apply).unwrap();
+        assert_eq!(now.artist, "Nova");
     }
 
     #[test]
