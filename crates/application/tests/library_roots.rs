@@ -175,3 +175,22 @@ fn remove_file_already_gone_still_drops_the_track() {
     uc.remove_file(&f).unwrap();
     assert_eq!(uc.track_count(), 0);
 }
+
+#[test]
+fn missing_primary_root_still_indexes_and_cleans_extra_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = dir.path().join("Hors ligne");
+    let song = extra.join("Serveurs/s/A/B/01 - a.mp3");
+    let part = extra.join("Serveurs/s/A/B/02 - b.mp3.part");
+    touch(&song);
+    touch(&part);
+    let uc = usecase();
+    let err = uc
+        .scan_and_index_roots(&dir.path().join("absent"), &[extra])
+        .unwrap_err();
+    assert!(err.to_string().contains("dossier introuvable"));
+    let tracks = uc.get_all_tracks().unwrap();
+    assert_eq!(tracks.len(), 1, "the downloads stay in the library");
+    assert_eq!(tracks[0].path, song);
+    assert!(!part.exists(), "interrupted downloads are still removed");
+}

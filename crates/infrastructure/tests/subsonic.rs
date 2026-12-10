@@ -194,4 +194,27 @@ fn unreachable_error_hides_secrets() {
     for bad in ["t=", "s=", "hunter2", "u=alice"] {
         assert!(!shown.contains(bad), "fuite {bad} dans {shown}");
     }
+    // Détail court en français, jamais le nom anglais de l'erreur ureq.
+    assert!(err.to_string().contains("connexion refusée"), "{err}");
+    assert!(!err.to_string().contains("ConnectionFailed"), "{err}");
+    assert!(
+        err.to_string().contains(&format!("127.0.0.1:{port}")),
+        "{err}"
+    );
+}
+
+#[test]
+fn transport_errors_read_in_french() {
+    use ureq::ErrorKind as K;
+    let cases = [
+        (K::Dns, "hôte introuvable"),
+        (K::ConnectionFailed, "connexion refusée"),
+        (K::Io, "délai dépassé"),
+        (K::InvalidUrl, "adresse invalide"),
+        (K::BadStatus, "erreur réseau"),
+        (K::TooManyRedirects, "erreur réseau"),
+    ];
+    for (kind, text) in cases {
+        assert_eq!(testing::transport_detail(kind), text, "{kind:?}");
+    }
 }

@@ -15,7 +15,8 @@ struct Entry {
 /// Index persistant des téléchargements : chemin local -> élément distant.
 #[derive(Debug)]
 pub struct DownloadIndex {
-    file: PathBuf,
+    /// `None` : index gardé en mémoire seulement (pas de dossier de configuration).
+    file: Option<PathBuf>,
     entries: HashMap<PathBuf, RemoteRef>,
 }
 
@@ -27,11 +28,25 @@ impl DownloadIndex {
             .and_then(|text| serde_json::from_str::<Vec<Entry>>(&text).ok())
             .map(|list| list.into_iter().map(|e| (e.path, e.r#ref)).collect())
             .unwrap_or_default();
-        Self { file, entries }
+        Self {
+            file: Some(file),
+            entries,
+        }
+    }
+
+    /// Index sans fichier : `save` ne fait rien.
+    pub fn in_memory() -> Self {
+        Self {
+            file: None,
+            entries: HashMap::new(),
+        }
     }
 
     /// Écrit l'index dans `<file>.tmp` puis le renomme, pour ne jamais laisser un fichier à moitié écrit.
     pub fn save(&self) -> Result<(), DomainError> {
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
         let io_err = |e: std::io::Error| DomainError::Io(e.to_string());
         let mut list: Vec<Entry> = self
             .entries
@@ -45,14 +60,14 @@ impl DownloadIndex {
         let json =
             serde_json::to_string_pretty(&list).map_err(|e| DomainError::Io(e.to_string()))?;
 
-        if let Some(parent) = self.file.parent() {
+        if let Some(parent) = file.parent() {
             fs::create_dir_all(parent).map_err(io_err)?;
         }
-        let mut tmp = self.file.clone().into_os_string();
+        let mut tmp = file.clone().into_os_string();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
         fs::write(&tmp, json).map_err(io_err)?;
-        fs::rename(&tmp, &self.file).map_err(io_err)
+        fs::rename(&tmp, file).map_err(io_err)
     }
 
     pub fn insert(&mut self, path: PathBuf, r: RemoteRef) {
@@ -74,6 +89,11 @@ impl DownloadIndex {
             .iter()
             .find(|(_, v)| *v == r)
             .map(|(p, _)| p.as_path())
+    }
+
+    /// Tous les chemins locaux connus.
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.entries.keys().map(PathBuf::as_path)
     }
 
     /// Tous les chemins locaux téléchargés depuis la source `s`.
@@ -155,6 +175,18 @@ mod tests {
         assert_eq!(index.prune_missing(), 1);
         assert_eq!(index.prune_missing(), 0);
         assert!(index.contains_ref(&remote("song-2")).is_none());
+    }
+
+    #[test]
+    fn in_memory_index_saves_nowhere() {
+        let mut index = DownloadIndex::in_memory();
+        index.insert(PathBuf::from("/music/a.mp3"), remote("x"));
+        assert!(index.save().is_ok());
+        assert_eq!(
+            index.paths().collect::<Vec<_>>(),
+            [Path::new("/music/a.mp3")]
+        );
+        assert!(!Path::new("downloads.json").exists());
     }
 
     #[test]

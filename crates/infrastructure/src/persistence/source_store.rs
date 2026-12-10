@@ -1,5 +1,6 @@
 use domain::entities::source::{Source, SourceId};
 use domain::errors::DomainError;
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,10 +14,22 @@ fn io_err(e: std::io::Error) -> DomainError {
 
 /// Stockage des sources (`sources.json`, sans secret) et des mots de passe (`secrets/<uuid>`).
 /// `dir` est le dossier de configuration de l'app. Les écritures passent par un `.tmp` puis un renommage.
-#[derive(Debug)]
+/// Sans dossier (`in_memory`), sources et mots de passe restent en mémoire.
 pub struct SourceStore {
-    dir: PathBuf,
+    dir: Option<PathBuf>,
     sources: Vec<Source>,
+    /// Mots de passe d'un magasin en mémoire seulement.
+    memory_secrets: HashMap<SourceId, String>,
+}
+
+// Implémentation manuelle : les mots de passe en mémoire ne doivent jamais être affichés.
+impl std::fmt::Debug for SourceStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceStore")
+            .field("dir", &self.dir)
+            .field("sources", &self.sources)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SourceStore {
@@ -26,7 +39,25 @@ impl SourceStore {
             .ok()
             .and_then(|text| serde_json::from_str::<Vec<Source>>(&text).ok())
             .unwrap_or_default();
-        Self { dir, sources }
+        Self {
+            dir: Some(dir),
+            sources,
+            memory_secrets: HashMap::new(),
+        }
+    }
+
+    /// Magasin sans fichier : rien n'est écrit sur le disque.
+    pub fn in_memory() -> Self {
+        Self {
+            dir: None,
+            sources: Vec::new(),
+            memory_secrets: HashMap::new(),
+        }
+    }
+
+    /// Les sources sont-elles enregistrées sur le disque ?
+    pub fn is_persistent(&self) -> bool {
+        self.dir.is_some()
     }
 
     pub fn sources(&self) -> &[Source] {
@@ -83,7 +114,10 @@ impl SourceStore {
 
     /// Mot de passe de la source `id`, s'il existe. Ne jamais l'afficher ni le journaliser.
     pub fn secret(&self, id: &SourceId) -> Option<String> {
-        fs::read_to_string(self.secret_path(id)).ok()
+        match &self.dir {
+            Some(dir) => fs::read_to_string(secret_path(dir, id)).ok(),
+            None => self.memory_secrets.get(id).cloned(),
+        }
     }
 
     fn position(&self, id: &SourceId) -> Result<usize, DomainError> {
@@ -93,22 +127,17 @@ impl SourceStore {
             .ok_or_else(|| DomainError::NotFound(format!("source {id}")))
     }
 
-    fn secrets_dir(&self) -> PathBuf {
-        self.dir.join(SECRETS_DIR)
-    }
-
-    /// Chemin du secret, indexé par l'UUID complet (et non la forme courte d'affichage).
-    fn secret_path(&self, id: &SourceId) -> PathBuf {
-        self.secrets_dir().join(id.0.hyphenated().to_string())
-    }
-
     /// Écrit le secret dans `secrets/<uuid>.tmp` (0600), puis le renomme.
-    fn write_secret(&self, id: &SourceId, secret: &str) -> Result<(), DomainError> {
-        let dir = self.secrets_dir();
+    fn write_secret(&mut self, id: &SourceId, secret: &str) -> Result<(), DomainError> {
+        let Some(base) = &self.dir else {
+            self.memory_secrets.insert(id.clone(), secret.to_string());
+            return Ok(());
+        };
+        let dir = base.join(SECRETS_DIR);
         fs::create_dir_all(&dir).map_err(io_err)?;
         restrict_dir(&dir)?;
 
-        let path = self.secret_path(id);
+        let path = secret_path(base, id);
         let mut tmp = path.clone().into_os_string();
         tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
@@ -129,8 +158,12 @@ impl SourceStore {
         })
     }
 
-    fn delete_secret(&self, id: &SourceId) -> Result<(), DomainError> {
-        match fs::remove_file(self.secret_path(id)) {
+    fn delete_secret(&mut self, id: &SourceId) -> Result<(), DomainError> {
+        let Some(dir) = &self.dir else {
+            self.memory_secrets.remove(id);
+            return Ok(());
+        };
+        match fs::remove_file(secret_path(dir, id)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(io_err(e)),
@@ -139,14 +172,22 @@ impl SourceStore {
 
     /// Écrit `sources.json` (sans secret) dans `<file>.tmp` puis le renomme.
     fn save_sources(&self) -> Result<(), DomainError> {
-        fs::create_dir_all(&self.dir).map_err(io_err)?;
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        fs::create_dir_all(dir).map_err(io_err)?;
         let json = serde_json::to_string_pretty(&self.sources)
             .map_err(|e| DomainError::Io(e.to_string()))?;
-        let file = self.dir.join(SOURCES_FILE);
-        let tmp = self.dir.join(format!("{SOURCES_FILE}.tmp"));
+        let file = dir.join(SOURCES_FILE);
+        let tmp = dir.join(format!("{SOURCES_FILE}.tmp"));
         fs::write(&tmp, json).map_err(io_err)?;
         fs::rename(&tmp, &file).map_err(io_err)
     }
+}
+
+/// Chemin du secret, indexé par l'UUID complet (et non la forme courte d'affichage).
+fn secret_path(dir: &Path, id: &SourceId) -> PathBuf {
+    dir.join(SECRETS_DIR).join(id.0.hyphenated().to_string())
 }
 
 /// Crée un fichier neuf (refuse s'il existe) en 0600 sous Unix.
@@ -287,6 +328,22 @@ mod tests {
         let mut store = SourceStore::load(dir.path().to_path_buf());
         assert!(store.update(source("Fantôme"), Some(PASSWORD)).is_err());
         assert!(store.sources().is_empty());
+    }
+
+    #[test]
+    fn in_memory_store_keeps_sources_and_secrets_without_disk() {
+        let s = source("Maison");
+        let mut store = SourceStore::in_memory();
+        store.add(s.clone(), PASSWORD).unwrap();
+        assert_eq!(store.secret(&s.id).as_deref(), Some(PASSWORD));
+        store.update(s.clone(), Some("autre")).unwrap();
+        assert_eq!(store.secret(&s.id).as_deref(), Some("autre"));
+        assert!(!store.is_persistent());
+        store.remove(&s.id).unwrap();
+        assert!(store.sources().is_empty());
+        assert_eq!(store.secret(&s.id), None);
+        // Rien n'est écrit dans le dossier courant.
+        assert!(!Path::new(SOURCES_FILE).exists());
     }
 
     #[test]

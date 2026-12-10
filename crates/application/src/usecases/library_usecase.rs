@@ -32,19 +32,22 @@ impl LibraryUseCase {
     /// Scan the `primary` folder plus every existing `extra` root and make
     /// the union (deduplicated by track id) the content of the library.
     /// Interrupted downloads (`*.part`) are removed from the extra roots
-    /// first.
+    /// first. When `primary` cannot be read, the extra roots still become
+    /// the library and the error is returned afterwards.
     pub fn scan_and_index_roots(
         &self,
         primary: &Path,
         extra: &[PathBuf],
     ) -> Result<usize, DomainError> {
-        if !primary.is_dir() {
-            return Err(DomainError::Io(format!(
-                "dossier introuvable : {}",
-                primary.display()
-            )));
-        }
-        let mut tracks = self.scanner.scan_directory(primary)?;
+        let (mut tracks, primary_err) = if primary.is_dir() {
+            match self.scanner.scan_directory(primary) {
+                Ok(tracks) => (tracks, None),
+                Err(e) => (Vec::new(), Some(e)),
+            }
+        } else {
+            let e = DomainError::Io(format!("dossier introuvable : {}", primary.display()));
+            (Vec::new(), Some(e))
+        };
         for root in extra.iter().filter(|r| r.is_dir()) {
             remove_part_files(root);
             tracks.extend(self.scanner.scan_directory(root)?);
@@ -52,10 +55,15 @@ impl LibraryUseCase {
         let mut seen = HashSet::new();
         tracks.retain(|t| seen.insert(t.id.clone()));
         let count = tracks.len();
-        let mut repo = self.repository.write().unwrap();
-        repo.clear()?;
-        repo.save_many(tracks)?;
-        Ok(count)
+        {
+            let mut repo = self.repository.write().unwrap();
+            repo.clear()?;
+            repo.save_many(tracks)?;
+        }
+        match primary_err {
+            Some(e) => Err(e),
+            None => Ok(count),
+        }
     }
 
     /// Add (or refresh) a single file in the library without rescanning.

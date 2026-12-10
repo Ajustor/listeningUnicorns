@@ -47,6 +47,25 @@ impl std::fmt::Debug for SubsonicClient {
     }
 }
 
+/// Cause courte, en français, d'une erreur de transport (jamais l'URL).
+fn transport_detail(kind: ureq::ErrorKind) -> &'static str {
+    match kind {
+        ureq::ErrorKind::Dns => "hôte introuvable",
+        ureq::ErrorKind::ConnectionFailed => "connexion refusée",
+        ureq::ErrorKind::Io => "délai dépassé",
+        ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::UnknownScheme => "adresse invalide",
+        _ => "erreur réseau",
+    }
+}
+
+/// Cause courte, en français, d'une lecture interrompue.
+fn read_detail(kind: std::io::ErrorKind) -> &'static str {
+    match kind {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => "délai dépassé",
+        _ => "lecture interrompue",
+    }
+}
+
 fn host_of(base: &str) -> String {
     let rest = base.split_once("://").map_or(base, |(_, r)| r);
     let authority = rest.split('/').next().unwrap_or("");
@@ -95,9 +114,11 @@ impl SubsonicClient {
             ureq::Error::Status(404, _) => SourceError::NotFound,
             ureq::Error::Status(code, _) => SourceError::Server(format!("HTTP {code}")),
             // Pas de Display de l'erreur : il contient l'URL complète (jeton, sel).
-            ureq::Error::Transport(t) => {
-                SourceError::Unreachable(format!("{} ({:?})", host_of(&self.base_url), t.kind()))
-            }
+            ureq::Error::Transport(t) => SourceError::Unreachable(format!(
+                "{} ({})",
+                host_of(&self.base_url),
+                transport_detail(t.kind())
+            )),
         })
     }
 
@@ -336,6 +357,10 @@ pub mod testing {
         super::endpoint(base, method)
     }
 
+    pub fn transport_detail(kind: ureq::ErrorKind) -> &'static str {
+        super::transport_detail(kind)
+    }
+
     pub fn parse_ping(json: &str) -> Result<(), SourceError> {
         super::parse_ping(json)
     }
@@ -424,9 +449,7 @@ impl MusicSourcePort for SubsonicClient {
         resp.into_reader()
             .take(32 * 1024 * 1024)
             .read_to_end(&mut bytes)
-            .map_err(|e| {
-                SourceError::Unreachable(format!("lecture interrompue ({:?})", e.kind()))
-            })?;
+            .map_err(|e| SourceError::Unreachable(read_detail(e.kind()).to_string()))?;
         Ok(bytes)
     }
 
@@ -455,10 +478,7 @@ impl MusicSourcePort for SubsonicClient {
                     Ok(n) => filled += n,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(e) => {
-                        return Err(SourceError::Unreachable(format!(
-                            "lecture interrompue ({:?})",
-                            e.kind()
-                        )))
+                        return Err(SourceError::Unreachable(read_detail(e.kind()).to_string()))
                     }
                 }
             }
