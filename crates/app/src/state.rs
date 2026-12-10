@@ -296,6 +296,10 @@ pub struct App {
     /// Downloads in progress or waiting, oldest first.
     pub downloads: Vec<DownloadRow>,
     pub show_downloads: bool,
+    /// Jobs queued / settled since the queue was last idle (the foreground
+    /// notification's "n/total").
+    batch_total: u32,
+    batch_done: u32,
     pub index: DownloadIndex,
     /// Titles finished since the queue was last idle (one toast per batch).
     batch: Vec<String>,
@@ -361,6 +365,8 @@ impl App {
             demo: false,
             downloads: Vec::new(),
             show_downloads: false,
+            batch_total: 0,
+            batch_done: 0,
             index: DownloadIndex::load(
                 setting_file("downloads.json").unwrap_or_else(|| PathBuf::from("downloads.json")),
             ),
@@ -756,6 +762,12 @@ impl App {
         match event {
             DownloadEvent::Queued { id, title } => {
                 if !self.downloads.iter().any(|r| r.id == id) {
+                    let first = self.batch_total == 0;
+                    self.batch_total += 1;
+                    if first {
+                        platform::downloads_started();
+                    }
+                    platform::downloads_progress(self.batch_done, self.batch_total, &title);
                     self.downloads.push(DownloadRow {
                         id,
                         title,
@@ -777,7 +789,7 @@ impl App {
                 before != (row.state, row.percent())
             }
             DownloadEvent::Finished { id, path, r#ref } => {
-                let title = self.take_row(id).unwrap_or_default();
+                let title = self.settle(id).unwrap_or_default();
                 self.batch.push(title.clone());
                 // Reading the tags is disk work: off the UI thread.
                 let library = services().library.clone();
@@ -801,15 +813,18 @@ impl App {
                 true
             }
             DownloadEvent::Failed { id, title, error } => {
-                self.take_row(id);
+                self.settle(id);
                 self.toast(format!("Échec : {title} ({error})"));
                 true
             }
             DownloadEvent::Cancelled { id } => {
-                self.take_row(id);
+                self.settle(id);
                 true
             }
             DownloadEvent::Idle => {
+                self.batch_total = 0;
+                self.batch_done = 0;
+                platform::downloads_stopped();
                 match self.batch.len() {
                     0 => {}
                     1 => self.toast(format!("Téléchargé : {}", self.batch[0])),
@@ -820,6 +835,19 @@ impl App {
                 true
             }
         }
+    }
+
+    /// Removes a finished, failed or cancelled row and reports the batch's
+    /// progress (the next job's title, or this one's when none is left).
+    fn settle(&mut self, id: JobId) -> Option<String> {
+        let title = self.take_row(id)?;
+        self.batch_done += 1;
+        let current = self
+            .downloads
+            .first()
+            .map_or(title.as_str(), |r| r.title.as_str());
+        platform::downloads_progress(self.batch_done, self.batch_total, current);
+        Some(title)
     }
 
     fn take_row(&mut self, id: JobId) -> Option<String> {

@@ -14,11 +14,16 @@
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <!-- Vérification et téléchargement des mises à jour. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Téléchargements hors ligne en arrière-plan, avec leur notification. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:label="listeningUnicorns"
         android:icon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:hasCode="true">
         <uses-library
             android:name="androidx.window.extensions"
@@ -37,6 +42,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service
+            android:name=".DownloadService"
+            android:foregroundServiceType="dataSync"
+            android:exported="false" />
         <provider
             android:name="dev.rune.RuneClipboardProvider"
             android:authorities="com.ajustor.listeningunicorns.rune.clipboard"

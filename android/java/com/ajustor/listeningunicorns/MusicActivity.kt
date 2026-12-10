@@ -88,6 +88,46 @@ class MusicActivity : RuneActivity() {
         }
     }
 
+    // ── Downloads ────────────────────────────────────────────────────────────
+
+    /** Called from Rust, on any thread: a download batch starts. */
+    fun startDownloads() {
+        runOnUiThread {
+            // Android 13+: ask once. The downloads run even if it is refused
+            // (only the notification is hidden).
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+                !getPreferences(MODE_PRIVATE).getBoolean(ASKED_NOTIFICATIONS, false)
+            ) {
+                getPreferences(MODE_PRIVATE).edit().putBoolean(ASKED_NOTIFICATIONS, true).apply()
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+            }
+            updateDownloads(0, 0, "")
+        }
+    }
+
+    /** Called from Rust, on any thread: `done` of `total` tracks are finished. */
+    fun updateDownloads(done: Int, total: Int, title: String) {
+        runOnUiThread {
+            try {
+                startForegroundService(
+                    Intent(this, DownloadService::class.java)
+                        .setAction(DownloadService.ACTION_UPDATE)
+                        .putExtra(DownloadService.EXTRA_DONE, done)
+                        .putExtra(DownloadService.EXTRA_TOTAL, total)
+                        .putExtra(DownloadService.EXTRA_TITLE, title),
+                )
+            } catch (_: RuntimeException) {
+                // Background start refused: the downloads go on without a notification.
+            }
+        }
+    }
+
+    /** Called from Rust, on any thread: the queue is empty. */
+    fun stopDownloads() {
+        runOnUiThread { stopService(Intent(this, DownloadService::class.java)) }
+    }
+
     // ── Audio focus ──────────────────────────────────────────────────────────
 
     private val audio by lazy { getSystemService(AUDIO_SERVICE) as AudioManager }
@@ -188,9 +228,15 @@ class MusicActivity : RuneActivity() {
 
     private external fun nativeVolume(level: Float)
 
-    private companion object {
-        const val REQUEST = 0x4d50
-        const val ASKED = "storage_asked"
-        const val NOISY = 100
+    companion object {
+        private const val REQUEST = 0x4d50
+        private const val REQUEST_NOTIFICATIONS = 0x4d51
+        private const val ASKED = "storage_asked"
+        private const val ASKED_NOTIFICATIONS = "notifications_asked"
+        private const val NOISY = 100
+
+        /** Called by DownloadService's "Annuler tout" action. */
+        @JvmStatic
+        external fun nativeCancelAll()
     }
 }

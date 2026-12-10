@@ -207,6 +207,27 @@ pub fn open_app_settings() -> bool {
     }
 }
 
+/// A download batch begins: keeps the app alive in the background
+/// (Android foreground service); nothing elsewhere.
+pub fn downloads_started() {
+    #[cfg(target_os = "android")]
+    android::call("startDownloads");
+}
+
+/// `done` of `total` tracks are finished; `title` is the one in progress.
+pub fn downloads_progress(done: u32, total: u32, title: &str) {
+    #[cfg(target_os = "android")]
+    android::call_downloads(done, total, title);
+    #[cfg(not(target_os = "android"))]
+    let _ = (done, total, title);
+}
+
+/// The download queue is empty: the foreground service stops.
+pub fn downloads_stopped() {
+    #[cfg(target_os = "android")]
+    android::call("stopDownloads");
+}
+
 /// Starting points of the folder browser: (label, path).
 pub fn roots() -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
@@ -251,7 +272,7 @@ pub fn roots() -> Vec<(String, PathBuf)> {
 mod android {
     use std::sync::Mutex;
 
-    use jni::objects::{GlobalRef, JObject};
+    use jni::objects::{GlobalRef, JObject, JValue};
     use jni::sys::jboolean;
     use jni::{JNIEnv, JavaVM};
 
@@ -292,6 +313,40 @@ mod android {
         level: jni::sys::jfloat,
     ) {
         super::report_volume(level);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_ajustor_listeningunicorns_MusicActivity_nativeCancelAll(
+        _env: JNIEnv,
+        _class: jni::objects::JClass,
+    ) {
+        crate::state::services().downloads.cancel_all();
+    }
+
+    /// Calls `updateDownloads(IILjava/lang/String;)V` of the running MusicActivity.
+    pub fn call_downloads(done: u32, total: u32, title: &str) -> bool {
+        with_activity(|env, activity| {
+            let ok = env
+                .new_string(title)
+                .and_then(|title| {
+                    env.call_method(
+                        activity,
+                        "updateDownloads",
+                        "(IILjava/lang/String;)V",
+                        &[
+                            JValue::Int(done.min(i32::MAX as u32) as i32),
+                            JValue::Int(total.min(i32::MAX as u32) as i32),
+                            JValue::Object(&title),
+                        ],
+                    )
+                })
+                .is_ok();
+            if !ok {
+                let _ = env.exception_clear();
+            }
+            ok
+        })
+        .unwrap_or(false)
     }
 
     /// Calls a `()V` method of the running MusicActivity.
