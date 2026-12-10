@@ -10,9 +10,18 @@ use crate::state::{App, View, fmt_time, normalize};
 
 static INIT: Once = Once::new();
 
+/// A fresh configuration folder per app, so tests never touch the real one.
+fn config_dir() -> PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("lu-cfg-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 fn app() -> App {
     INIT.call_once(crate::install_services);
-    let mut s = App::new();
+    let mut s = App::new_with_config_dir(config_dir());
     s.demo = true;
     let mut tracks = Vec::new();
     for (artist, album, titles) in [
@@ -469,5 +478,232 @@ mod downloads {
         assert!(!s.tracks.iter().any(|t| t.path == file));
         assert!(!s.index_contains(&file));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+// ── Sources (settings) ───────────────────────────────────────────────────────
+
+mod sources {
+    use super::*;
+    use domain::entities::source::{Source, SourceId, SourceKind};
+    use rune::TextEdit;
+
+    fn fill(s: &mut App, name: &str, url: &str, user: &str, password: &str) {
+        let f = s.source_form.as_mut().expect("the form is open");
+        f.name = TextEdit::new(name);
+        f.url = TextEdit::new(url);
+        f.user = TextEdit::new(user);
+        f.password = TextEdit::new(password);
+    }
+
+    /// The page scrolls, so the tests use a window tall enough for the whole form.
+    fn settings(size: (f32, f32)) -> Runtime<App> {
+        let mut rt = runtime((size.0, size.1.max(1800.0)));
+        rt.state.view = View::Settings;
+        rt.invalidate();
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn add_source_form_validates_url() {
+        let mut s = app();
+        s.open_source_form(None);
+        for bad in ["", "   ", "serveur.local", "ftp://x"] {
+            fill(&mut s, "Maison", bad, "alice", "pw");
+            s.save_source();
+            let f = s.source_form.as_ref().expect("the form stays open");
+            assert_eq!(f.result, Some(Err("Adresse invalide".to_string())), "{bad}");
+        }
+        assert!(s.sources.sources().is_empty());
+    }
+
+    #[test]
+    fn http_url_shows_cleartext_warning() {
+        let mut rt = settings((1120.0, 760.0));
+        tap(&mut rt, "sources/add");
+        assert!(rt.find("sources/form/cleartext").is_none());
+        fill(&mut rt.state, "", "http://nas.local:4533", "", "");
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(rt.find("sources/form/cleartext").is_some());
+        fill(&mut rt.state, "", "https://nas.local", "", "");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("sources/form/cleartext").is_none());
+    }
+
+    #[test]
+    fn saved_source_appears_in_settings() {
+        let mut rt = settings((1120.0, 760.0));
+        tap(&mut rt, "sources/add");
+        assert!(rt.find("sources/form/save").is_some());
+        fill(&mut rt.state, "Maison", "https://nas.local/", "alice", "pw");
+        rt.invalidate();
+        rt.frame(0.0);
+        tap(&mut rt, "sources/form/save");
+        assert!(rt.state.source_form.is_none());
+        let src = rt.state.sources.sources()[0].clone();
+        assert_eq!(src.base_url, "https://nas.local");
+        assert_eq!(rt.state.sources.secret(&src.id).as_deref(), Some("pw"));
+        assert!(rt.find(&format!("sources/row/{}", src.id)).is_some());
+        assert!(rt.find(&format!("sources/browse/{}", src.id)).is_some());
+    }
+
+    #[test]
+    fn editing_with_empty_password_keeps_the_old_one() {
+        let mut s = app();
+        s.open_source_form(None);
+        fill(&mut s, "Maison", "https://nas.local", "alice", "secret1");
+        s.save_source();
+        let id = s.sources.sources()[0].id.clone();
+
+        s.open_source_form(Some(&id));
+        let f = s.source_form.as_ref().unwrap();
+        assert_eq!(f.name.text, "Maison");
+        assert!(f.password.text.is_empty(), "never prefilled");
+        fill(&mut s, "Salon", "https://nas.local", "alice", "");
+        s.save_source();
+        assert_eq!(s.sources.sources()[0].name, "Salon");
+        assert_eq!(s.sources.secret(&id).as_deref(), Some("secret1"));
+
+        s.open_source_form(Some(&id));
+        fill(&mut s, "Salon", "https://nas.local", "alice", "secret2");
+        s.save_source();
+        assert_eq!(s.sources.secret(&id).as_deref(), Some("secret2"));
+    }
+
+    #[test]
+    fn form_debug_hides_the_password() {
+        let mut s = app();
+        s.open_source_form(None);
+        fill(&mut s, "Maison", "https://nas.local", "alice", "hunter2");
+        let dbg = format!("{:?}", s.source_form.as_ref().unwrap());
+        assert!(!dbg.contains("hunter2"));
+    }
+
+    #[test]
+    fn test_result_comes_back_and_never_leaks_the_password() {
+        let mut s = app();
+        s.open_source_form(None);
+        // Nothing listens on port 1: the test fails quickly.
+        fill(&mut s, "Maison", "http://127.0.0.1:1", "alice", "hunter2");
+        s.test_source();
+        assert!(s.source_form.as_ref().unwrap().testing);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.source_form.as_ref().unwrap().testing {
+            assert!(std::time::Instant::now() < end, "timed out");
+            s.drain();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let f = s.source_form.as_ref().unwrap();
+        let Some(Err(msg)) = &f.result else {
+            panic!("expected a failure, got {:?}", f.result)
+        };
+        assert!(!msg.contains("hunter2"));
+        assert!(!msg.is_empty());
+    }
+
+    fn add(s: &mut App, name: &str) -> SourceId {
+        let id = SourceId::new();
+        s.sources
+            .add(
+                Source {
+                    id: id.clone(),
+                    kind: SourceKind::Subsonic,
+                    name: name.into(),
+                    base_url: "https://nas.local".into(),
+                    user: "alice".into(),
+                },
+                "pw",
+            )
+            .unwrap();
+        id
+    }
+
+    fn indexed(s: &mut App, id: &SourceId, file: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("lu-src-{}-{file}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        s.index.insert(
+            path.clone(),
+            domain::entities::source::RemoteRef {
+                source: id.clone(),
+                item: file.into(),
+            },
+        );
+        path
+    }
+
+    #[test]
+    fn deleting_a_source_without_downloads_skips_the_question() {
+        let mut s = app();
+        let id = add(&mut s, "Maison");
+        s.ask_delete_source(&id);
+        assert!(s.pending_source_delete.is_none());
+        assert!(s.sources.sources().is_empty());
+        assert!(s.sources.secret(&id).is_none());
+    }
+
+    #[test]
+    fn deleting_a_source_asks_then_keeps_or_deletes_files() {
+        let mut s = app();
+        let id = add(&mut s, "Maison");
+        let kept = indexed(&mut s, &id, "kept.mp3");
+        s.ask_delete_source(&id);
+        assert_eq!(s.pending_source_delete.as_ref().map(|d| d.1), Some(1));
+        assert_eq!(
+            s.sources.sources().len(),
+            1,
+            "nothing happens before the answer"
+        );
+
+        s.cancel_delete_source();
+        assert!(s.pending_source_delete.is_none());
+        assert_eq!(s.sources.sources().len(), 1);
+
+        s.ask_delete_source(&id);
+        s.confirm_delete_source(false);
+        assert!(s.sources.sources().is_empty());
+        assert!(kept.exists(), "kept files stay");
+        assert!(!s.index_contains(&kept), "but leave the index");
+        let _ = std::fs::remove_file(&kept);
+
+        let id = add(&mut s, "Bureau");
+        let gone = indexed(&mut s, &id, "gone.mp3");
+        s.ask_delete_source(&id);
+        s.confirm_delete_source(true);
+        assert!(s.sources.sources().is_empty());
+        assert!(!gone.exists());
+        assert!(!s.index_contains(&gone));
+    }
+
+    #[test]
+    fn client_is_built_from_the_stored_source() {
+        let mut s = app();
+        let id = add(&mut s, "Maison");
+        assert!(s.client(&id).is_some());
+        assert!(s.client(&SourceId::new()).is_none());
+    }
+
+    #[test]
+    fn delete_dialog_buttons_work() {
+        let mut rt = settings((1120.0, 760.0));
+        let id = add(&mut rt.state, "Maison");
+        let kept = indexed(&mut rt.state, &id, "dialog.mp3");
+        rt.invalidate();
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        tap(&mut rt, &format!("sources/delete/{id}"));
+        assert!(rt.find("sources/delete/files").is_some());
+        tap(&mut rt, "sources/delete/cancel");
+        assert!(rt.find("sources/delete/files").is_none());
+        assert_eq!(rt.state.sources.sources().len(), 1);
+        tap(&mut rt, &format!("sources/delete/{id}"));
+        tap(&mut rt, "sources/delete/keep");
+        assert!(rt.state.sources.sources().is_empty());
+        assert!(kept.exists());
+        let _ = std::fs::remove_file(&kept);
     }
 }

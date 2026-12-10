@@ -106,6 +106,11 @@ pub fn spec() -> AppSpec<state::App> {
                 state::demo_scene(s);
                 s.demo_downloads();
             }),
+            ("sources", |s| {
+                state::demo_scene(s);
+                s.view = state::View::Settings;
+                s.demo_sources();
+            }),
             ("update", |s| {
                 state::demo_scene(s);
                 s.update = update::UpdateState::Available(update::Release {

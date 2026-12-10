@@ -11,12 +11,15 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use application::ports::music_source_port::MusicSourcePort;
 use application::usecases::download_usecase::{DownloadEvent, DownloadUseCase, JobId};
 use application::usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase};
 use domain::entities::player_state::{PlaybackStatus, RepeatMode};
-use domain::entities::source::RemoteRef;
+use domain::entities::source::{RemoteRef, Source, SourceId, SourceKind};
 use domain::entities::track::{Track, TrackId};
 use infrastructure::persistence::download_index::DownloadIndex;
+use infrastructure::persistence::source_store::SourceStore;
+use infrastructure::remote::subsonic::SubsonicClient;
 use rune::{Image, ImageCache, TextEdit, Tx, Waker};
 
 use crate::folder_tree::{self, FolderNode};
@@ -214,6 +217,68 @@ pub enum Cover {
     Ready(Image),
 }
 
+/// The add / edit form of a source. The password is never prefilled and never
+/// printed (see the hand-written `Debug`).
+pub struct SourceForm {
+    pub editing: Option<SourceId>,
+    pub name: TextEdit,
+    pub url: TextEdit,
+    pub user: TextEdit,
+    pub password: TextEdit,
+    pub testing: bool,
+    pub result: Option<Result<(), String>>,
+}
+
+impl SourceForm {
+    fn new(editing: Option<&Source>) -> Self {
+        let text =
+            |f: fn(&Source) -> &String| TextEdit::new(editing.map(f).cloned().unwrap_or_default());
+        Self {
+            editing: editing.map(|s| s.id.clone()),
+            name: text(|s| &s.name),
+            url: text(|s| &s.base_url),
+            user: text(|s| &s.user),
+            password: TextEdit::new("").secure(),
+            testing: false,
+            result: None,
+        }
+    }
+
+    /// The URL as typed, without spaces or a trailing slash.
+    pub fn clean_url(&self) -> String {
+        self.url.text.trim().trim_end_matches('/').to_string()
+    }
+
+    pub fn is_cleartext(&self) -> bool {
+        self.url
+            .text
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("http://")
+    }
+
+    fn url_is_valid(&self) -> bool {
+        let url = self.clean_url().to_ascii_lowercase();
+        ["http://", "https://"]
+            .iter()
+            .any(|p| url.strip_prefix(p).is_some_and(|rest| !rest.is_empty()))
+    }
+}
+
+impl std::fmt::Debug for SourceForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceForm")
+            .field("editing", &self.editing)
+            .field("name", &self.name.text)
+            .field("url", &self.url.text)
+            .field("user", &self.user.text)
+            .field("password", &"…")
+            .field("testing", &self.testing)
+            .field("result", &self.result)
+            .finish()
+    }
+}
+
 pub struct Toast {
     pub id: u64,
     pub text: String,
@@ -225,6 +290,8 @@ enum Msg {
     Artwork(usize, Option<Vec<u8>>),
     Update(UpdateState),
     Download(DownloadEvent),
+    /// Outcome of "Tester" in the source form.
+    SourceTested(Result<(), String>),
     /// A downloaded file was read into the library (or could not be).
     Downloaded {
         title: String,
@@ -301,6 +368,12 @@ pub struct App {
     batch_total: u32,
     batch_done: u32,
     pub index: DownloadIndex,
+    pub sources: SourceStore,
+    pub source_form: Option<SourceForm>,
+    /// A source being deleted that has downloaded files: (source, file count).
+    pub pending_source_delete: Option<(SourceId, usize)>,
+    /// The source whose catalogue the user asked to browse.
+    pub browse_source: Option<SourceId>,
     /// Titles finished since the queue was last idle (one toast per batch).
     batch: Vec<String>,
     /// A rescan was asked for while downloads were running.
@@ -324,6 +397,15 @@ impl Default for App {
 
 impl App {
     pub fn new() -> Self {
+        let dir = setting_file("sources.json")
+            .and_then(|f| f.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        Self::new_with_config_dir(dir)
+    }
+
+    /// `new` with an explicit configuration folder (sources, secrets, download
+    /// index): tests use a temporary one.
+    pub fn new_with_config_dir(config: PathBuf) -> Self {
         let (tx, rx) = channel();
         let dir = load_dir().unwrap_or_else(|| services().default_dir.clone());
         Self {
@@ -367,9 +449,11 @@ impl App {
             show_downloads: false,
             batch_total: 0,
             batch_done: 0,
-            index: DownloadIndex::load(
-                setting_file("downloads.json").unwrap_or_else(|| PathBuf::from("downloads.json")),
-            ),
+            index: DownloadIndex::load(config.join("downloads.json")),
+            sources: SourceStore::load(config),
+            source_form: None,
+            pending_source_delete: None,
+            browse_source: None,
             batch: Vec::new(),
             scan_deferred: false,
             update: UpdateState::Idle,
@@ -905,6 +989,187 @@ impl App {
         self.reload_library();
     }
 
+    // ── Sources ───────────────────────────────────────────────────────────────
+
+    /// A client for the stored source, built from its password each call.
+    pub fn client(&self, id: &SourceId) -> Option<Arc<dyn MusicSourcePort>> {
+        let source = self.sources.sources().iter().find(|s| &s.id == id)?;
+        let secret = self.sources.secret(id)?;
+        Some(Arc::new(SubsonicClient::new(source, secret)))
+    }
+
+    /// Opens the form to add a source, or to edit `id`.
+    pub fn open_source_form(&mut self, id: Option<&SourceId>) {
+        let source = id.and_then(|id| self.sources.sources().iter().find(|s| &s.id == id));
+        self.source_form = Some(SourceForm::new(source));
+    }
+
+    pub fn close_source_form(&mut self) {
+        self.source_form = None;
+    }
+
+    /// Checks the form and stores the source. A failure is shown in the form.
+    pub fn save_source(&mut self) {
+        let Some(form) = &mut self.source_form else {
+            return;
+        };
+        let invalid = |msg: &str| Some(Err(msg.to_string()));
+        let name = form.name.text.trim().to_string();
+        let user = form.user.text.trim().to_string();
+        let password = form.password.text.clone();
+        form.result = if !form.url_is_valid() {
+            invalid("Adresse invalide")
+        } else if name.is_empty() {
+            invalid("Nom requis")
+        } else if user.is_empty() {
+            invalid("Utilisateur requis")
+        } else if form.editing.is_none() && password.is_empty() {
+            invalid("Mot de passe requis")
+        } else {
+            None
+        };
+        if form.result.is_some() {
+            return;
+        }
+        let source = Source {
+            id: form.editing.clone().unwrap_or_default(),
+            kind: SourceKind::Subsonic,
+            name,
+            base_url: form.clean_url(),
+            user,
+        };
+        let stored = if form.editing.is_some() {
+            let secret = (!password.is_empty()).then_some(password.as_str());
+            self.sources.update(source, secret)
+        } else {
+            self.sources.add(source, &password)
+        };
+        match stored {
+            Ok(()) => self.source_form = None,
+            Err(e) => {
+                if let Some(f) = &mut self.source_form {
+                    f.result = Some(Err(format!("Enregistrement impossible : {e}")));
+                }
+            }
+        }
+    }
+
+    /// Pings the server with the form's values, off the UI thread.
+    pub fn test_source(&mut self) {
+        let Some(form) = &mut self.source_form else {
+            return;
+        };
+        if form.testing {
+            return;
+        }
+        if !form.url_is_valid() {
+            form.result = Some(Err("Adresse invalide".into()));
+            return;
+        }
+        // An empty password while editing means "the stored one".
+        let mut password = form.password.text.clone();
+        if password.is_empty()
+            && let Some(id) = &form.editing
+        {
+            password = self.sources.secret(id).unwrap_or_default();
+        }
+        let source = Source {
+            id: form.editing.clone().unwrap_or_default(),
+            kind: SourceKind::Subsonic,
+            name: form.name.text.trim().to_string(),
+            base_url: form.clean_url(),
+            user: form.user.text.trim().to_string(),
+        };
+        form.testing = true;
+        form.result = None;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let result = SubsonicClient::new(&source, password)
+                .ping()
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::SourceTested(result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// "Supprimer" on a source: asks what to do with its downloaded files, or
+    /// deletes it right away when there are none.
+    pub fn ask_delete_source(&mut self, id: &SourceId) {
+        let n = self.index.paths_of_source(id).len();
+        if n == 0 {
+            self.remove_source(id);
+        } else {
+            self.pending_source_delete = Some((id.clone(), n));
+        }
+    }
+
+    pub fn cancel_delete_source(&mut self) {
+        self.pending_source_delete = None;
+    }
+
+    /// Answers the deletion question: delete the downloaded files too, or keep
+    /// them in the library (they only leave the download index).
+    pub fn confirm_delete_source(&mut self, delete_files: bool) {
+        let Some((id, _)) = self.pending_source_delete.take() else {
+            return;
+        };
+        let paths = self.index.paths_of_source(&id);
+        if delete_files {
+            for path in &paths {
+                self.delete_download(path);
+            }
+        } else {
+            for path in &paths {
+                self.index.remove(path);
+            }
+            self.save_index();
+        }
+        self.remove_source(&id);
+    }
+
+    fn remove_source(&mut self, id: &SourceId) {
+        if let Err(e) = self.sources.remove(id) {
+            self.toast(format!("Suppression impossible : {e}"));
+        }
+        if self.browse_source.as_ref() == Some(id) {
+            self.browse_source = None;
+        }
+    }
+
+    /// Preview scene: two servers and the add form, a test result shown.
+    pub fn demo_sources(&mut self) {
+        // A throwaway store: the preview must not touch the real sources.
+        let dir = std::env::temp_dir().join(format!("lu-demo-sources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        self.sources = SourceStore::load(dir);
+        for (name, url, user) in [
+            ("Maison", "https://musique.exemple.fr", "alice"),
+            ("Salon (NAS)", "http://192.168.1.20:4533", "alice"),
+        ] {
+            let _ = self.sources.add(
+                Source {
+                    id: SourceId::new(),
+                    kind: SourceKind::Subsonic,
+                    name: name.into(),
+                    base_url: url.into(),
+                    user: user.into(),
+                },
+                "demo",
+            );
+        }
+        self.open_source_form(None);
+        if let Some(f) = &mut self.source_form {
+            f.name = TextEdit::new("Bureau");
+            f.url = TextEdit::new("http://192.168.1.30:4533");
+            f.user = TextEdit::new("alice");
+            f.password = TextEdit::new("demo").secure();
+            f.result = Some(Ok(()));
+        }
+    }
+
     /// Preview scene: a few downloads in flight, the panel open.
     pub fn demo_downloads(&mut self) {
         let rows = [
@@ -1322,6 +1587,12 @@ fn drain_messages(s: &mut App) -> bool {
             Msg::Download(event) => {
                 // Progress that does not move the percentage is not a redraw.
                 redraw = s.on_download(event);
+            }
+            Msg::SourceTested(result) => {
+                if let Some(f) = &mut s.source_form {
+                    f.testing = false;
+                    f.result = Some(result);
+                }
             }
             Msg::Downloaded {
                 title,

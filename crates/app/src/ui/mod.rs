@@ -8,6 +8,7 @@ pub mod library;
 pub mod nav;
 pub mod player;
 pub mod settings;
+pub mod sources;
 pub mod theme;
 pub mod update;
 pub mod widgets;
@@ -66,6 +67,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.show_downloads {
         root = root.child(downloads::panel(s, &p, w, h, safe));
+    }
+    if let Some(d) = sources::delete_dialog(s, &p, w, h) {
+        root = root.child(d);
     }
     if let Some(b) = &s.browser {
         root = root.child(folders::sheet(s, b, &p, w, h, safe));

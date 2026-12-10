@@ -137,6 +137,7 @@ pub fn page(s: &App, p: &Palette, pad: f32) -> El {
                 .child(dir_box)
                 .child(buttons),
         ))
+        .child(super::sources::card(s, p))
         .child(card("card-stats", "Statistiques", stats))
         .child(card("card-keys", "Raccourcis clavier", keys))
         .child(card("card-about", "À propos", super::update::about(s, p)))
