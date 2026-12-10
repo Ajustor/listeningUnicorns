@@ -1939,6 +1939,8 @@ dependencies = [
  "rune",
  "self-replace",
  "serde",
+ "serde_json",
+ "tempfile",
  "ureq",
  "winresource",
 ]
