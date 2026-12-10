@@ -43,6 +43,16 @@ class PlaybackService : Service() {
                 override fun onSeekTo(pos: Long) = command(CMD_SEEK, pos)
                 override fun onStop() = command(CMD_STOP, 0)
             })
+            // After the system stops this idle service, a media key restarts
+            // it (plain startService) with a toggle.
+            setMediaButtonReceiver(
+                PendingIntent.getService(
+                    this@PlaybackService,
+                    5,
+                    Intent(this@PlaybackService, PlaybackService::class.java).setAction(ACTION_TOGGLE),
+                    PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
             isActive = true
         }
     }
@@ -55,23 +65,34 @@ class PlaybackService : Service() {
             ACTION_STOP -> CMD_STOP
             else -> null
         }
-        // Nothing to drive once playback is gone (e.g. a stale notification
-        // button after the process died): the native side may not be loaded.
-        if (code != null && desired != null) command(code, 0)
-        // Started with startForegroundService (no action): startForeground
-        // comes first, whatever was asked meanwhile. A button tap is a plain
-        // startService and follows the current state instead.
+        if (code != null) {
+            // Button tap, swipe-away or media key: a plain startService, so no
+            // startForeground is owed. Forward the command and let Rust push
+            // the new state (no re-render of the old one). With nothing
+            // desired (process restarted, playback over) there is nothing to
+            // drive and the native side may not be loaded: stop quietly.
+            if (desired != null) command(code, 0) else stop()
+            return START_NOT_STICKY
+        }
+        // Started with startForegroundService: startForeground comes first,
+        // whatever was asked meanwhile.
         val state = desired
         if (state == null) {
             post(State("", "", "", 0, 0, false, null), true)
             stop()
         } else {
-            post(state, code == null)
+            post(state, true)
         }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        if (instance === this && desired != null) {
+            // Stopped by the system while paused (not by stop()): the session
+            // dies with us, so drop the notification rather than leave dead
+            // controls behind.
+            getSystemService(NotificationManager::class.java).cancel(ID)
+        }
         if (instance === this) instance = null
         session?.release()
         session = null
