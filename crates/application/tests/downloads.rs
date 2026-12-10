@@ -15,6 +15,7 @@ struct FakeSource {
     chunk: u64,
     fail_after: Option<u64>,
     delay: Duration,
+    panics: bool,
 }
 
 impl FakeSource {
@@ -24,6 +25,7 @@ impl FakeSource {
             chunk: 100,
             fail_after: None,
             delay: Duration::ZERO,
+            panics: false,
         }
     }
 }
@@ -57,6 +59,9 @@ impl MusicSourcePort for FakeSource {
         out: &mut dyn Write,
         progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
     ) -> Result<(), SourceError> {
+        if self.panics {
+            panic!("panique simulée");
+        }
         let mut done = 0u64;
         while done < self.total {
             if let Some(k) = self.fail_after {
@@ -304,4 +309,74 @@ fn idle_emitted_when_queue_drains() {
             && matches!(e.last(), Some(DownloadEvent::Idle))
     });
     assert_eq!(uc.pending(), 0);
+}
+
+#[test]
+fn queued_precedes_other_events_of_same_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = SourceId::new();
+    let (uc, events) = usecase();
+    let mut slow = FakeSource::new(2000);
+    slow.chunk = 10;
+    slow.delay = Duration::from_micros(200);
+    let slow: Arc<dyn MusicSourcePort> = Arc::new(slow);
+    let mut jobs = Vec::new();
+    for i in 0..30 {
+        let dest = dir.path().join(format!("{i}.mp3"));
+        jobs.push(uc.enqueue(slow.clone(), track(&id, "1", None), dest));
+    }
+    uc.cancel_all();
+    wait_for(&events, |e| {
+        matches!(e.last(), Some(DownloadEvent::Idle)) && uc.pending() == 0
+    });
+    let ev = events.lock().unwrap();
+    let id_of = |e: &DownloadEvent| match e {
+        DownloadEvent::Queued { id, .. }
+        | DownloadEvent::Progress { id, .. }
+        | DownloadEvent::Finished { id, .. }
+        | DownloadEvent::Failed { id, .. }
+        | DownloadEvent::Cancelled { id } => Some(*id),
+        DownloadEvent::Idle => None,
+    };
+    for job in jobs {
+        let first = ev.iter().find(|e| id_of(e) == Some(job)).unwrap();
+        assert!(matches!(first, DownloadEvent::Queued { .. }), "job {job}");
+    }
+}
+
+#[test]
+fn panicking_source_fails_job_and_queue_keeps_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = SourceId::new();
+    let (uc, events) = usecase();
+    let mut bad = FakeSource::new(100);
+    bad.panics = true;
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    uc.enqueue(
+        Arc::new(bad),
+        track(&id, "1", None),
+        dir.path().join("bad.mp3"),
+    );
+    wait_for(&events, |e| {
+        e.iter().any(|x| matches!(x, DownloadEvent::Idle))
+    });
+    std::panic::set_hook(previous);
+    assert!(!dir.path().join("bad.mp3.part").exists());
+    assert_eq!(uc.pending(), 0);
+    assert!(events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, DownloadEvent::Failed { error, .. } if error == "erreur interne")));
+    uc.enqueue(
+        Arc::new(FakeSource::new(100)),
+        track(&id, "2", None),
+        dir.path().join("ok.mp3"),
+    );
+    wait_for(&events, |e| {
+        e.iter()
+            .any(|x| matches!(x, DownloadEvent::Finished { .. }))
+    });
+    assert!(dir.path().join("ok.mp3").exists());
 }

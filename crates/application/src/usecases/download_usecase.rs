@@ -3,6 +3,7 @@ use domain::entities::source::{RemoteRef, RemoteTrack};
 use domain::errors::SourceError;
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufWriter, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -86,10 +87,16 @@ impl DownloadUseCase {
         dest: PathBuf,
     ) -> JobId {
         let title = track.title.clone();
-        let (id, start) = {
+        let id = {
             let mut st = self.inner.state.lock().unwrap();
             let id = st.next_id;
             st.next_id += 1;
+            id
+        };
+        // Queued part avant que la tâche soit visible du thread de travail.
+        self.inner.emit(DownloadEvent::Queued { id, title });
+        let start = {
+            let mut st = self.inner.state.lock().unwrap();
             let generation = st.generation;
             st.queue.push_back(Job {
                 id,
@@ -100,9 +107,8 @@ impl DownloadUseCase {
             });
             let start = !st.started;
             st.started = true;
-            (id, start)
+            start
         };
-        (self.inner.on_event)(DownloadEvent::Queued { id, title });
         if start {
             let inner = self.inner.clone();
             std::thread::spawn(move || inner.work());
@@ -137,8 +143,9 @@ impl Drop for DownloadUseCase {
 }
 
 impl Inner {
+    /// Un rappel qui panique ne doit pas tuer le thread de travail.
     fn emit(&self, e: DownloadEvent) {
-        (self.on_event)(e);
+        let _ = catch_unwind(AssertUnwindSafe(|| (self.on_event)(e)));
     }
 
     fn is_cancelled(&self, job: &Job) -> bool {
@@ -164,14 +171,21 @@ impl Inner {
         loop {
             // Un événement n'est jamais émis pendant que le verrou est tenu.
             let Some(job) = self.next_job() else { return };
-            let event = self.run(&job);
-            self.emit(event);
+            let event = catch_unwind(AssertUnwindSafe(|| self.run(&job))).unwrap_or_else(|_| {
+                let _ = std::fs::remove_file(part_path(&job.dest));
+                DownloadEvent::Failed {
+                    id: job.id,
+                    title: job.track.title.clone(),
+                    error: "erreur interne".to_string(),
+                }
+            });
             let drained = {
                 let mut st = self.state.lock().unwrap();
                 st.cancelled.remove(&job.id);
                 st.running = None;
                 st.queue.is_empty()
             };
+            self.emit(event);
             if drained {
                 self.emit(DownloadEvent::Idle);
             }
