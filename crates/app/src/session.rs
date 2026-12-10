@@ -308,6 +308,10 @@ static COVER: Mutex<Option<(TrackId, Option<Vec<u8>>)>> = Mutex::new(None);
 /// The embedded picture of the track, looked up only when the track changes.
 /// Called with no lock held.
 fn cover_of(track: Option<&TrackId>) -> Option<Vec<u8>> {
+    // Only Android shows a cover; elsewhere `show_playback` does nothing.
+    if !cfg!(target_os = "android") {
+        return None;
+    }
     let id = track?;
     if let Some((cached, cover)) = COVER.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
         && cached == id

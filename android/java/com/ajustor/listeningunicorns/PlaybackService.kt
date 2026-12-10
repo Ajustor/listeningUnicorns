@@ -56,6 +56,16 @@ class PlaybackService : Service() {
                     PendingIntent.FLAG_MUTABLE,
                 ),
             )
+            // Tapping the lock-screen / Quick Settings player opens the app.
+            setSessionActivity(
+                PendingIntent.getActivity(
+                    this@PlaybackService,
+                    0,
+                    Intent(this@PlaybackService, MusicActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                ),
+            )
             isActive = true
         }
     }
