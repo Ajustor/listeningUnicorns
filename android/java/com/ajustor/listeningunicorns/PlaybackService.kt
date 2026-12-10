@@ -15,6 +15,7 @@ import android.media.session.PlaybackState
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import android.view.KeyEvent
 
 /**
  * "Now playing" foreground service: while music plays, Android keeps the
@@ -49,8 +50,10 @@ class PlaybackService : Service() {
                 PendingIntent.getService(
                     this@PlaybackService,
                     5,
-                    Intent(this@PlaybackService, PlaybackService::class.java).setAction(ACTION_TOGGLE),
-                    PendingIntent.FLAG_IMMUTABLE,
+                    Intent(this@PlaybackService, PlaybackService::class.java)
+                        .setAction(ACTION_MEDIA_BUTTON_RESTART),
+                    // Mutable: the system fills in the KeyEvent extra.
+                    PendingIntent.FLAG_MUTABLE,
                 ),
             )
             isActive = true
@@ -63,6 +66,7 @@ class PlaybackService : Service() {
             ACTION_TOGGLE -> CMD_TOGGLE
             ACTION_NEXT -> CMD_NEXT
             ACTION_STOP -> CMD_STOP
+            ACTION_MEDIA_BUTTON_RESTART -> intent?.let { mediaKeyCode(it) }
             else -> null
         }
         if (code != null) {
@@ -72,6 +76,11 @@ class PlaybackService : Service() {
             // desired (process restarted, playback over) there is nothing to
             // drive and the native side may not be loaded: stop quietly.
             if (desired != null) command(code, 0) else stop()
+            return START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_MEDIA_BUTTON_RESTART) {
+            // Key ignored (up event, repeat, unknown key): nothing to do.
+            if (desired == null) stop()
             return START_NOT_STICKY
         }
         // Started with startForegroundService: startForeground comes first,
@@ -97,6 +106,26 @@ class PlaybackService : Service() {
         session?.release()
         session = null
         super.onDestroy()
+    }
+
+    /** Native command of a media key that restarted the service, if it counts. */
+    private fun mediaKeyCode(intent: Intent): Int? {
+        val event = if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
+        }
+        if (event == null || event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0) return null
+        return when (event.keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> CMD_TOGGLE
+            KeyEvent.KEYCODE_MEDIA_PLAY -> CMD_PLAY
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> CMD_PAUSE
+            KeyEvent.KEYCODE_MEDIA_NEXT -> CMD_NEXT
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> CMD_PREVIOUS
+            KeyEvent.KEYCODE_MEDIA_STOP -> CMD_STOP
+            else -> null
+        }
     }
 
     /** Pushes a state to the session and the notification. */
@@ -247,6 +276,7 @@ class PlaybackService : Service() {
         const val ACTION_PREVIOUS = "com.ajustor.listeningunicorns.PREVIOUS"
         const val ACTION_TOGGLE = "com.ajustor.listeningunicorns.TOGGLE"
         const val ACTION_NEXT = "com.ajustor.listeningunicorns.NEXT"
+        const val ACTION_MEDIA_BUTTON_RESTART = "com.ajustor.listeningunicorns.MEDIA_BUTTON_RESTART"
         const val ACTION_STOP = "com.ajustor.listeningunicorns.STOP"
 
         // Codes of the native MediaCommand.
