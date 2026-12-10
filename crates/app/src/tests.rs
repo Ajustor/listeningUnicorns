@@ -706,4 +706,113 @@ mod sources {
         assert!(kept.exists());
         let _ = std::fs::remove_file(&kept);
     }
+
+    fn wait_test(s: &mut App) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.source_form.as_ref().unwrap().testing {
+            assert!(std::time::Instant::now() < end, "timed out");
+            s.drain();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn late_test_result_is_ignored_by_another_form() {
+        let mut s = app();
+        s.open_source_form(None);
+        fill(&mut s, "A", "http://127.0.0.1:1", "alice", "pw");
+        s.test_source();
+        s.close_source_form();
+        s.open_source_form(None);
+        // Let form A's thread report back.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        s.drain();
+        let f = s.source_form.as_ref().unwrap();
+        assert!(f.result.is_none());
+        assert!(!f.testing);
+    }
+
+    #[test]
+    fn late_test_result_does_not_stop_the_new_forms_own_test() {
+        let mut s = app();
+        s.open_source_form(None);
+        fill(&mut s, "A", "http://127.0.0.1:1", "alice", "pw");
+        s.test_source();
+        s.close_source_form();
+        s.open_source_form(None);
+        fill(&mut s, "B", "http://127.0.0.1:1", "alice", "pw");
+        s.test_source();
+        wait_test(&mut s);
+        assert!(matches!(
+            s.source_form.as_ref().unwrap().result,
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn changing_host_requires_the_password_again() {
+        let mut s = app();
+        s.open_source_form(None);
+        fill(
+            &mut s,
+            "Maison",
+            "https://nas.local/music",
+            "alice",
+            "secret1",
+        );
+        s.save_source();
+        let id = s.sources.sources()[0].id.clone();
+
+        // Another host: save and test both refuse an empty password.
+        s.open_source_form(Some(&id));
+        fill(&mut s, "Maison", "https://autre.example", "alice", "");
+        s.save_source();
+        assert_eq!(
+            s.source_form.as_ref().unwrap().result,
+            Some(Err("Mot de passe requis".to_string()))
+        );
+        s.test_source();
+        let f = s.source_form.as_ref().unwrap();
+        assert_eq!(f.result, Some(Err("Mot de passe requis".to_string())));
+        assert!(!f.testing);
+        assert_eq!(s.sources.sources()[0].base_url, "https://nas.local/music");
+
+        // A different port or scheme counts as another server too.
+        for url in ["https://nas.local:8443", "http://nas.local"] {
+            fill(&mut s, "Maison", url, "alice", "");
+            s.save_source();
+            assert_eq!(
+                s.source_form.as_ref().unwrap().result,
+                Some(Err("Mot de passe requis".to_string())),
+                "{url}"
+            );
+        }
+
+        // With a password typed, the move is allowed.
+        fill(&mut s, "Maison", "https://autre.example", "alice", "neuf");
+        s.save_source();
+        assert!(s.source_form.is_none());
+        assert_eq!(s.sources.secret(&id).as_deref(), Some("neuf"));
+    }
+
+    #[test]
+    fn same_host_keeps_the_stored_password() {
+        let mut s = app();
+        s.open_source_form(None);
+        fill(
+            &mut s,
+            "Maison",
+            "https://NAS.local/music",
+            "alice",
+            "secret1",
+        );
+        s.save_source();
+        let id = s.sources.sources()[0].id.clone();
+        s.open_source_form(Some(&id));
+        fill(&mut s, "Maison", "https://nas.local/autre", "alice", "");
+        s.save_source();
+        assert!(s.source_form.is_none());
+        assert_eq!(s.sources.sources()[0].base_url, "https://nas.local/autre");
+        assert_eq!(s.sources.secret(&id).as_deref(), Some("secret1"));
+    }
 }

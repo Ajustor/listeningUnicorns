@@ -227,10 +227,22 @@ pub struct SourceForm {
     pub password: TextEdit,
     pub testing: bool,
     pub result: Option<Result<(), String>>,
+    /// Identifies this opening of the form: a late test result for another one is ignored.
+    generation: u64,
+    /// Scheme, host and port of the stored URL when editing.
+    stored_origin: Option<String>,
+}
+
+/// `scheme://host:port` of a URL, lower-cased (the path is dropped).
+fn origin(url: &str) -> String {
+    let url = url.trim().to_ascii_lowercase();
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", &url));
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    format!("{scheme}://{host}")
 }
 
 impl SourceForm {
-    fn new(editing: Option<&Source>) -> Self {
+    fn new(editing: Option<&Source>, generation: u64) -> Self {
         let text =
             |f: fn(&Source) -> &String| TextEdit::new(editing.map(f).cloned().unwrap_or_default());
         Self {
@@ -241,6 +253,17 @@ impl SourceForm {
             password: TextEdit::new("").secure(),
             testing: false,
             result: None,
+            generation,
+            stored_origin: editing.map(|s| origin(&s.base_url)),
+        }
+    }
+
+    /// The stored password may only be reused for the server it was saved for:
+    /// a new host needs the password typed again.
+    fn password_required(&self) -> bool {
+        match &self.stored_origin {
+            None => true,
+            Some(stored) => *stored != origin(&self.url.text),
         }
     }
 
@@ -291,7 +314,7 @@ enum Msg {
     Update(UpdateState),
     Download(DownloadEvent),
     /// Outcome of "Tester" in the source form.
-    SourceTested(Result<(), String>),
+    SourceTested(u64, Result<(), String>),
     /// A downloaded file was read into the library (or could not be).
     Downloaded {
         title: String,
@@ -370,6 +393,8 @@ pub struct App {
     pub index: DownloadIndex,
     pub sources: SourceStore,
     pub source_form: Option<SourceForm>,
+    /// Counts form openings (see `SourceForm::generation`).
+    form_generation: u64,
     /// A source being deleted that has downloaded files: (source, file count).
     pub pending_source_delete: Option<(SourceId, usize)>,
     /// The source whose catalogue the user asked to browse.
@@ -452,6 +477,7 @@ impl App {
             index: DownloadIndex::load(config.join("downloads.json")),
             sources: SourceStore::load(config),
             source_form: None,
+            form_generation: 0,
             pending_source_delete: None,
             browse_source: None,
             batch: Vec::new(),
@@ -1001,7 +1027,8 @@ impl App {
     /// Opens the form to add a source, or to edit `id`.
     pub fn open_source_form(&mut self, id: Option<&SourceId>) {
         let source = id.and_then(|id| self.sources.sources().iter().find(|s| &s.id == id));
-        self.source_form = Some(SourceForm::new(source));
+        self.form_generation += 1;
+        self.source_form = Some(SourceForm::new(source, self.form_generation));
     }
 
     pub fn close_source_form(&mut self) {
@@ -1023,7 +1050,7 @@ impl App {
             invalid("Nom requis")
         } else if user.is_empty() {
             invalid("Utilisateur requis")
-        } else if form.editing.is_none() && password.is_empty() {
+        } else if password.is_empty() && form.password_required() {
             invalid("Mot de passe requis")
         } else {
             None
@@ -1066,7 +1093,12 @@ impl App {
             form.result = Some(Err("Adresse invalide".into()));
             return;
         }
-        // An empty password while editing means "the stored one".
+        if form.password.text.is_empty() && form.password_required() {
+            form.result = Some(Err("Mot de passe requis".into()));
+            return;
+        }
+        // An empty password while editing the same server means "the stored one".
+        let generation = form.generation;
         let mut password = form.password.text.clone();
         if password.is_empty()
             && let Some(id) = &form.editing
@@ -1088,7 +1120,7 @@ impl App {
             let result = SubsonicClient::new(&source, password)
                 .ping()
                 .map_err(|e| e.to_string());
-            let _ = tx.send(Msg::SourceTested(result));
+            let _ = tx.send(Msg::SourceTested(generation, result));
             if let Some(w) = waker {
                 w();
             }
@@ -1588,8 +1620,11 @@ fn drain_messages(s: &mut App) -> bool {
                 // Progress that does not move the percentage is not a redraw.
                 redraw = s.on_download(event);
             }
-            Msg::SourceTested(result) => {
-                if let Some(f) = &mut s.source_form {
+            Msg::SourceTested(generation, result) => {
+                if let Some(f) = &mut s.source_form
+                    && f.generation == generation
+                    && f.testing
+                {
                     f.testing = false;
                     f.result = Some(result);
                 }
