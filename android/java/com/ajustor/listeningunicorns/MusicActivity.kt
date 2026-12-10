@@ -18,6 +18,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.system.Os
 import android.widget.Toast
 import dev.rune.RuneActivity
 import java.io.File
@@ -37,6 +38,14 @@ class MusicActivity : RuneActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Android sets no HOME: without these, Rust's config folder resolves
+        // to nothing and the settings are never saved.
+        try {
+            Os.setenv("XDG_CONFIG_HOME", filesDir.absolutePath, true)
+            Os.setenv("XDG_DATA_HOME", filesDir.absolutePath, false)
+            Os.setenv("HOME", filesDir.absolutePath, false)
+        } catch (_: Exception) {
+        }
         super.onCreate(savedInstanceState) // loads liblistening_unicorns.so
         nativeAttach()
         report()
