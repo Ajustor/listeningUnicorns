@@ -46,8 +46,8 @@ compatibles.
 | ![Sources sur desktop](docs/screenshots/desktop-sources.png) | ![Parcours sur desktop](docs/screenshots/desktop-browse.png) |
 | ![Sources sur mobile](docs/screenshots/mobile-sources.png) | ![Parcours sur mobile](docs/screenshots/mobile-browse.png) |
 
-- **Mot de passe** : un fichier privé (droits 0600) par serveur, jamais dans
-  `sources.json`.
+- **Mot de passe** : un fichier privé par serveur, jamais dans `sources.json`
+  (droits 0600 sous Linux, macOS et Android).
 - **`http://`** : un avertissement rappelle que le mot de passe circule en clair.
   Préfère `https://` dès que le serveur est accessible hors de chez toi.
 - **Dossier hors ligne** : les téléchargements ne vont jamais dans ta

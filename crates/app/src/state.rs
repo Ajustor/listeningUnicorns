@@ -2513,7 +2513,8 @@ pub fn demo_scene(s: &mut App) {
     s.lib_root = dir.clone();
     s.set_library(lib.get_all_tracks().unwrap_or_default());
     s.loaded = true;
-    s.music_dir = TextEdit::new(dir.to_string_lossy().into_owned());
+    // Screenshots show a neutral folder name, whatever the scanned folder is.
+    s.music_dir = TextEdit::new("~/Musique".to_string());
     s.resort();
     let images = ImageCache::new(Arc::new(|| {}));
     for a in 0..s.albums.len() {
