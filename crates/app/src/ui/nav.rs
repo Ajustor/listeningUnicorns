@@ -15,7 +15,7 @@ const ITEMS: [(&str, &Icon, View); 4] = [
 
 fn section_of(v: &View, history: &[View]) -> View {
     match v {
-        View::Album(_) | View::Artist(_) => history
+        View::Album(_) | View::Artist(_) | View::Folder(_) => history
             .first()
             .cloned()
             .filter(View::is_root)

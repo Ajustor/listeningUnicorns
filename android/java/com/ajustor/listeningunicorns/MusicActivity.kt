@@ -6,12 +6,15 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import dev.rune.RuneActivity
 
@@ -34,11 +37,17 @@ class MusicActivity : RuneActivity() {
         nativeAttach()
         report()
         if (!hasStorage() && !asked()) requestStorage()
+        // Volume keys change the media volume even while paused, and the
+        // in-app slider follows them.
+        volumeControlStream = AudioManager.STREAM_MUSIC
+        contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, volumeObserver)
+        reportVolume()
     }
 
     override fun onResume() {
         super.onResume()
         report() // the permission may have changed in the system settings
+        reportVolume()
     }
 
     override fun onRequestPermissionsResult(
@@ -117,6 +126,31 @@ class MusicActivity : RuneActivity() {
         }
     }
 
+    // ── Volume ───────────────────────────────────────────────────────────────
+
+    private val volumeObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) = reportVolume()
+    }
+
+    private fun reportVolume() {
+        val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        nativeVolume(audio.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / max)
+    }
+
+    /** Called from Rust, on any thread: the in-app slider sets the media volume. */
+    fun setSystemVolume(level: Float) {
+        runOnUiThread {
+            val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            val index = Math.round(level * max).coerceIn(0, max)
+            try {
+                audio.setStreamVolume(AudioManager.STREAM_MUSIC, index, 0)
+            } catch (_: SecurityException) {
+                // Do Not Disturb may refuse it.
+            }
+            reportVolume()
+        }
+    }
+
     /** Called from Rust when the user pauses or playback ends. */
     fun abandonAudioFocus() {
         runOnUiThread { releaseAudio() }
@@ -131,6 +165,7 @@ class MusicActivity : RuneActivity() {
     }
 
     override fun onDestroy() {
+        contentResolver.unregisterContentObserver(volumeObserver)
         releaseAudio()
         super.onDestroy()
     }
@@ -146,6 +181,8 @@ class MusicActivity : RuneActivity() {
     private external fun nativeStorage(granted: Boolean)
 
     private external fun nativeAudioFocus(change: Int)
+
+    private external fun nativeVolume(level: Float)
 
     private companion object {
         const val REQUEST = 0x4d50

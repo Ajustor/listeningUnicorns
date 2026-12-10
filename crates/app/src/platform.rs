@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use rune::Waker;
 
@@ -108,6 +108,45 @@ pub fn abandon_audio_focus() {
     android::call("abandonAudioFocus");
 }
 
+/// Android's media volume (0..=1), as last reported; `u32::MAX` until then.
+static SYSTEM_VOLUME: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The system media volume, where the app's volume is the system's
+/// (Android); `None` where the app has its own.
+pub fn system_volume() -> Option<f32> {
+    match SYSTEM_VOLUME.load(Ordering::Acquire) {
+        u32::MAX => None,
+        bits => Some(f32::from_bits(bits)),
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn report_volume(level: f32) {
+    let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+    let old = SYSTEM_VOLUME.swap(level.to_bits(), Ordering::AcqRel);
+    if old != level.to_bits()
+        && let Some(w) = WAKER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    {
+        w();
+    }
+}
+
+/// Sets the system media volume. Returns false where the app has its own
+/// volume (desktop), which the caller then sets instead.
+pub fn set_system_volume(level: f32) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let level = level.clamp(0.0, 1.0);
+        SYSTEM_VOLUME.store(level.to_bits(), Ordering::Release);
+        android::call_float("setSystemVolume", level)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = level;
+        false
+    }
+}
+
 /// Opens the app's page in Android's settings.
 pub fn open_app_settings() -> bool {
     #[cfg(target_os = "android")]
@@ -195,8 +234,26 @@ mod android {
         super::push_focus(change);
     }
 
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_ajustor_listeningunicorns_MusicActivity_nativeVolume(
+        _env: JNIEnv,
+        _this: JObject,
+        level: jni::sys::jfloat,
+    ) {
+        super::report_volume(level);
+    }
+
     /// Calls a `()V` method of the running MusicActivity.
     pub fn call(method: &str) -> bool {
+        call_with(method, "()V", &[])
+    }
+
+    /// Calls a `(F)V` method of the running MusicActivity.
+    pub fn call_float(method: &str, value: f32) -> bool {
+        call_with(method, "(F)V", &[jni::objects::JValue::Float(value)])
+    }
+
+    fn call_with(method: &str, sig: &str, args: &[jni::objects::JValue]) -> bool {
         let Some(activity) = ACTIVITY.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
             return false;
         };
@@ -208,7 +265,7 @@ mod android {
         let Ok(mut env) = vm.attach_current_thread() else {
             return false;
         };
-        let ok = env.call_method(activity.as_obj(), method, "()V", &[]).is_ok();
+        let ok = env.call_method(activity.as_obj(), method, sig, args).is_ok();
         if !ok {
             let _ = env.exception_clear();
         }

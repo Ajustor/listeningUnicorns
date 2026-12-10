@@ -11,46 +11,41 @@ impl LocalFileScanner {
         Self
     }
 
+    /// Track from the file's tags, best effort: a file without tags (or
+    /// one lofty can't read) still gets its duration when readable, the file
+    /// name as title and its folder as album.
     fn read_metadata(path: &Path) -> Track {
+        use lofty::{AudioFile, Probe, TaggedFileExt};
+
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("Unknown")
             .to_string();
+        let folder = path
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Unknown Album")
+            .to_string();
+        let mut track = Track::new(stem, "Unknown Artist", folder, path.to_path_buf());
 
-        let mut track = Track::new(
-            stem.clone(),
-            "Unknown Artist",
-            "Unknown Album",
-            path.to_path_buf(),
-        );
-
-        // Best-effort metadata reading with lofty
-        if let Some(tagged) = Self::try_read_lofty(path) {
-            track = tagged;
+        let Some(tagged) = Probe::open(path).ok().and_then(|p| p.read().ok()) else {
+            return track;
+        };
+        let duration = tagged.properties().duration();
+        if !duration.is_zero() {
+            track.duration = Some(duration);
         }
-
+        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            Self::apply_tag(&mut track, tag);
+        }
         track
     }
 
-    fn try_read_lofty(path: &Path) -> Option<Track> {
-        use lofty::{AudioFile, ItemKey, Probe, TaggedFileExt};
-
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Unknown")
-            .to_string();
-        let mut track = Track::new(stem, "Unknown Artist", "Unknown Album", path.to_path_buf());
-
-        let tagged = Probe::open(path).ok()?.read().ok()?;
-
-        // Get audio properties (duration)
-        let duration = tagged.properties().duration();
-        track.duration = Some(duration);
-
-        // Get tags
-        let tag = tagged.primary_tag().or_else(|| tagged.first_tag())?;
+    fn apply_tag(track: &mut Track, tag: &lofty::Tag) {
+        use lofty::ItemKey;
 
         if let Some(v) = tag.get_string(&ItemKey::TrackTitle) {
             if !v.is_empty() {
@@ -86,8 +81,6 @@ impl LocalFileScanner {
         if let Some(v) = tag.get_string(&ItemKey::Genre) {
             track.genre = Some(v.to_string());
         }
-
-        Some(track)
     }
 }
 
@@ -178,5 +171,49 @@ impl LibraryScannerPort for LocalFileScanner {
         &[
             "mp3", "flac", "ogg", "wav", "m4a", "aac", "opus", "wma", "ape", "mpc",
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One second of 8 kHz mono 16-bit silence, without any tag.
+    fn untagged_wav(path: &Path) {
+        let rate: u32 = 8000;
+        let data_len: u32 = rate * 2;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        b.extend_from_slice(&1u16.to_le_bytes()); // mono
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        b.resize(b.len() + data_len as usize, 0);
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn untagged_file_keeps_duration_and_takes_folder_as_album() {
+        let root = std::env::temp_dir().join(format!("lu-scan-{}", std::process::id()));
+        let dir = root.join("Mon Album");
+        std::fs::create_dir_all(&dir).unwrap();
+        untagged_wav(&dir.join("01 Intro.wav"));
+
+        let tracks = LocalFileScanner::new().scan_directory(&root).unwrap();
+        std::fs::remove_dir_all(&root).ok();
+
+        assert_eq!(tracks.len(), 1);
+        let t = &tracks[0];
+        assert_eq!(t.title, "01 Intro");
+        assert_eq!(t.album, "Mon Album");
+        let d = t.duration.expect("duration read without tags");
+        assert!((d.as_secs_f64() - 1.0).abs() < 0.05, "{d:?}");
     }
 }
