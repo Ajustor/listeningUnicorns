@@ -60,14 +60,22 @@ class PlaybackService : Service() {
             .setOngoing(true)
             .setShowWhen(false)
             .build()
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-        } else {
-            startForeground(ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            } else {
+                startForeground(ID, notification)
+            }
+        } catch (_: RuntimeException) {
+            // Refused (background start rules): playback goes on without it.
+            stop()
         }
     }
 
     private fun stop() {
+        // Forgotten now, not at onDestroy: a show() right after starts a
+        // fresh service instead of updating this stopping one.
+        if (instance === this) instance = null
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

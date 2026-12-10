@@ -994,8 +994,10 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
 
     // Playback (advanced by the `session` thread, which also runs while
-    // the UI sleeps in the background).
+    // the UI sleeps in the background; ticked here too for a smooth
+    // position while the UI draws).
     let was = s.player.clone();
+    services().player.lock().unwrap().tick();
     let snap = PlayerSnap::read().shown(session::ducked());
     if snap != was {
         let track_changed = snap.current != was.current;

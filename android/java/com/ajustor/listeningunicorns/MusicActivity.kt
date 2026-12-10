@@ -159,6 +159,9 @@ class MusicActivity : RuneActivity() {
 
     // ── Self-update ──────────────────────────────────────────────────────────
 
+    /** An APK is being copied into an install session. Main thread only. */
+    private var installing = false
+
     /** Called from Rust: where to write a downloaded update's APK. */
     fun updateApkPath(): String {
         val dir = File(cacheDir, "updates").apply { mkdirs() }
@@ -185,6 +188,8 @@ class MusicActivity : RuneActivity() {
                 }
                 return@runOnUiThread
             }
+            if (installing) return@runOnUiThread
+            installing = true
             val context = applicationContext
             Thread {
                 try {
@@ -193,6 +198,8 @@ class MusicActivity : RuneActivity() {
                     runOnUiThread {
                         Toast.makeText(context, "Mise à jour : installation impossible (${e.javaClass.simpleName})", Toast.LENGTH_LONG).show()
                     }
+                } finally {
+                    runOnUiThread { installing = false }
                 }
             }.start()
         }
