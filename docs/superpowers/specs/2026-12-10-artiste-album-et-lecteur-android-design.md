@@ -18,15 +18,17 @@ pas de lecteur dans le volet de notifications ni sur l'écran de verrouillage.
   l'état de lecture (position, durée, vitesse).
 - Écran de verrouillage et volet : le lecteur système qui découle de la session.
 - Boutons du casque, du Bluetooth et de la voiture, écran éteint, app en arrière-plan.
-- Reprise après balayage de l'app : un bouton média alors que l'app ne tourne
-  plus relance la lecture du dernier titre (récepteur `MEDIA_BUTTON` qui
-  redémarre l'activité ou le service ; la file est reprise de l'état sauvegardé).
+- Après un balayage de l'app : tant que le processus vit, les boutons média et le
+  lecteur du volet continuent de marcher. En lecture, le service au premier plan
+  garde le processus ; en pause, la notification reste (effaçable) avec sa session.
 
 ### Non-objectifs
 - Widget d'écran d'accueil (chantier séparé, plus tard si demandé).
 - Contrôles média système sur ordinateur (MPRIS, Windows, macOS) : plus tard,
   non testé par l'utilisateur pour l'instant.
 - Android Auto (navigation dans la bibliothèque depuis la voiture).
+- Relancer la lecture par un bouton média une fois le processus tué par le système
+  (demande un `MediaBrowserService` et une file sauvegardée : plus tard).
 
 ### Conception
 - Les commandes de la session (play, pause, suivant, précédent, seek) arrivent
@@ -36,7 +38,8 @@ pas de lecteur dans le volet de notifications ni sur l'écran de verrouillage.
 - Rust publie les métadonnées et l'état (titre, artiste, album, durée, position,
   lecture ou pause, pochette en octets) quand ils changent, depuis le fil
   `session` ; Kotlin met à jour la session et la notification.
-- La pochette est réduite côté Rust (≈ 512 px) avant de passer par JNI.
+- La pochette passe en octets bruts (celle des tags) et Kotlin la décode réduite
+  (≈ 512 px) avec `BitmapFactory` : aucune nouvelle dépendance Rust.
 - Le focus audio existant (appels, notifications, écouteurs débranchés) ne change pas.
 - La notification existante « en cours de lecture » devient la notification
   `MediaStyle` (une seule notification).
@@ -49,7 +52,7 @@ pas de lecteur dans le volet de notifications ni sur l'écran de verrouillage.
 
 ### À vérifier sur la version publiée
 Casque filaire et Bluetooth, écran éteint ; lecteur du volet et de l'écran de
-verrouillage ; reprise après balayage de l'app.
+verrouillage ; contrôles après balayage de l'app, en lecture et en pause.
 
 ## 2. Artiste d'un album
 
