@@ -13,3 +13,19 @@ pub enum DomainError {
     #[error("Storage error: {0}")]
     Storage(String),
 }
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum SourceError {
+    #[error("serveur injoignable : {0}")]
+    Unreachable(String),
+    #[error("identifiants refusés")]
+    Auth,
+    #[error("introuvable sur le serveur")]
+    NotFound,
+    #[error("erreur du serveur : {0}")]
+    Server(String),
+    #[error("écriture impossible : {0}")]
+    Io(String),
+    #[error("annulé")]
+    Cancelled,
+}

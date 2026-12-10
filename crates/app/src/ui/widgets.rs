@@ -1,8 +1,8 @@
 //! Small reusable pieces: icon buttons, artwork, sliders, equaliser.
 
 use rune::{
-    Color, Curve, Drag, Easing, El, Icon, Phase, SurfaceFit, Transition, Tx, col, el, icon, row,
-    text,
+    Color, Curve, Drag, Easing, El, Icon, Image, Phase, SurfaceFit, Transition, Tx, col, el, icon,
+    row, text,
 };
 
 use super::theme::{Palette, SNAPPY, font};
@@ -68,6 +68,22 @@ pub fn artwork(
     p: &Palette,
 ) -> El {
     let key = key.into();
+    if let Some(a) = album {
+        s.wants_cover(a);
+    }
+    artwork_image(key, album, album.and_then(|a| s.cover(a)), size, radius, p)
+}
+
+/// [`artwork`] for an image that is already at hand (or not yet): `seed`
+/// picks the placeholder's hue.
+pub fn artwork_image(
+    key: String,
+    seed: Option<usize>,
+    image: Option<&Image>,
+    size: Option<f32>,
+    radius: f32,
+    p: &Palette,
+) -> El {
     let mut base = el()
         .key(key.clone())
         .radius(radius)
@@ -79,7 +95,9 @@ pub fn artwork(
     };
     // Placeholder: a night gradient whose hue stays in the suite's
     // teal-to-violet range (215°-305°).
-    let hue = album.map(|a| 215.0 + (a as f32 * 47.0) % 90.0).unwrap_or(290.0);
+    let hue = seed
+        .map(|a| 215.0 + (a as f32 * 47.0) % 90.0)
+        .unwrap_or(290.0);
     base = base.linear_gradient(
         2.4,
         [
@@ -89,22 +107,19 @@ pub fn artwork(
     );
     let glyph = (size.unwrap_or(120.0) * 0.36).clamp(14.0, 56.0);
     base = base.child(icon(&icons::MUSIC, glyph).color(p.text.alpha(0.35)));
-    if let Some(a) = album {
-        s.wants_cover(a);
-        if let Some(img) = s.cover(a) {
-            base = base.child(
-                el().key(format!("{key}/img"))
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .pixels_fit(img.pixels(), SurfaceFit::Fill)
-                    .transition(Transition::opacity())
-                    .transition_motion(
-                        Curve::tween(0.35, Easing::EASE_OUT),
-                        Curve::tween(0.15, Easing::EASE_OUT),
-                    ),
-            );
-        }
+    if let Some(img) = image {
+        base = base.child(
+            el().key(format!("{key}/img"))
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .pixels_fit(img.pixels(), SurfaceFit::Fill)
+                .transition(Transition::opacity())
+                .transition_motion(
+                    Curve::tween(0.35, Easing::EASE_OUT),
+                    Curve::tween(0.15, Easing::EASE_OUT),
+                ),
+        );
     }
     base
 }
@@ -181,6 +196,24 @@ pub fn slider(
         })
         .child(track)
         .child(knob)
+}
+
+/// A thin, non-interactive progress bar (`value` in `[0, 1]`; `None` shows a
+/// faint full-width track for an unknown size).
+pub fn progress_bar(key: &str, value: Option<f32>, thick: f32, color: Color) -> El {
+    let fill = el()
+        .key(format!("{key}/fill"))
+        .h(thick)
+        .w_frac(value.unwrap_or(0.0).clamp(0.0, 1.0))
+        .radius(thick / 2.0)
+        .fill(color)
+        .motion(SNAPPY);
+    el().key(key.to_string())
+        .w_full()
+        .h(thick)
+        .radius(thick / 2.0)
+        .fill(Color::WHITE.alpha(0.14))
+        .child(fill)
 }
 
 /// Three little bars that dance while the track plays.

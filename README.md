@@ -33,6 +33,38 @@ palette et la même licorne. Cœur en Rust (clean architecture), interface en
 - Raccourcis : `Espace` lecture/pause, `←`/`→` ±10 s, `N`/`P` suivant/précédent,
   `S` aléatoire, `R` répétition, `Échap` fermer / retour, touches média.
 
+## Sources et hors ligne
+
+Ajoute un serveur personnel dans **Réglages › Sources**, parcours son catalogue
+depuis **Albums › Serveurs**, puis télécharge les titres pour les écouter
+hors ligne : ils rejoignent ta bibliothèque et se lisent sans réseau. La
+lecture directe depuis le serveur (streaming) n'est pas prise en charge. Le
+protocole Subsonic / OpenSubsonic est supporté, donc Navidrome, Gonic,
+Airsonic, Ampache et les autres serveurs compatibles.
+
+| Réglages › Sources | Serveur |
+|---|---|
+| ![Sources sur desktop](docs/screenshots/desktop-sources.png) | ![Parcours sur desktop](docs/screenshots/desktop-browse.png) |
+| ![Sources sur mobile](docs/screenshots/mobile-sources.png) | ![Parcours sur mobile](docs/screenshots/mobile-browse.png) |
+
+- **Mot de passe** : un fichier privé par serveur, jamais dans `sources.json`
+  (droits 0600 sous Linux, macOS et Android).
+- **`http://`** : un avertissement rappelle que le mot de passe circule en clair.
+  Préfère `https://` dès que le serveur est accessible hors de chez toi.
+- **Dossier hors ligne** : les téléchargements ne vont jamais dans ta
+  bibliothèque. Sur desktop, `listening-unicorns/Hors ligne` dans le dossier de
+  données de l'utilisateur (`~/.local/share/` sous Linux, `%APPDATA%` sous
+  Windows, `~/Library/Application Support/` sous macOS). Sur Android, le dossier
+  `Music` propre à l'app : `Android/data/com.ajustor.listeningunicorns/files/Music`.
+  Les titres sont rangés en `Serveurs/<id de la source>/<Artiste>/<Album>/<nn> - <Titre>.<ext>`.
+- **Android** : les téléchargements continuent en arrière-plan, avec une
+  notification « Téléchargement n/total · titre » et un bouton « Annuler tout ».
+  Android 13+ demande l'autorisation des notifications ; refusée, les
+  téléchargements continuent sans notification.
+
+Non pris en charge : YouTube et Spotify, qui n'offrent pas d'API publique
+permettant le téléchargement hors ligne (Spotify impose de contourner un DRM).
+
 ## Architecture
 
 ```

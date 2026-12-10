@@ -10,9 +10,25 @@ use crate::state::{App, View, fmt_time, normalize};
 
 static INIT: Once = Once::new();
 
+/// A fresh configuration folder per app, so tests never touch the real one.
+fn config_dir() -> PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("lu-cfg-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 fn app() -> App {
+    app_in(config_dir())
+}
+
+/// A test app on this configuration folder; its offline folder is next to
+/// it, so scans never touch the real one.
+fn app_in(config: PathBuf) -> App {
     INIT.call_once(crate::install_services);
-    let mut s = App::new();
+    let mut s = App::new_with_config_dir(config.clone());
+    s.set_offline_dir(config.join("offline"));
     s.demo = true;
     let mut tracks = Vec::new();
     for (artist, album, titles) in [
@@ -131,10 +147,16 @@ fn folder_browser_picks_a_folder() {
     assert_eq!(b.dirs[0].songs, 1);
 
     tap(&mut rt, "fb/d-Musique");
-    assert_eq!(rt.state.browser.as_ref().unwrap().path, root.join("Musique"));
+    assert_eq!(
+        rt.state.browser.as_ref().unwrap().path,
+        root.join("Musique")
+    );
     tap(&mut rt, "fb/pick");
     assert!(rt.state.browser.is_none());
-    assert_eq!(rt.state.music_dir.text, root.join("Musique").to_string_lossy());
+    assert_eq!(
+        rt.state.music_dir.text,
+        root.join("Musique").to_string_lossy()
+    );
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -148,16 +170,31 @@ fn sorting_follows_the_folder_tree_and_can_be_changed() {
     s.lib_root = PathBuf::from("/m");
     s.set_sort(Sort::Title);
     s.set_sort(Sort::Folders);
-    let titles = |s: &App| s.filtered().iter().map(|&i| s.tracks[i].title.clone()).collect::<Vec<_>>();
+    let titles = |s: &App| {
+        s.filtered()
+            .iter()
+            .map(|&i| s.tracks[i].title.clone())
+            .collect::<Vec<_>>()
+    };
     // /m/Marées/{Écume,Phare,Sel}.mp3 then /m/Soleil/…, file names in natural order.
-    assert_eq!(titles(&s), ["Écume", "Phare", "Sel", "Chaleur", "Oasis", "Sable"]);
+    assert_eq!(
+        titles(&s),
+        ["Écume", "Phare", "Sel", "Chaleur", "Oasis", "Sable"]
+    );
     assert_eq!(s.folder_of(s.filtered()[0]), "Marées");
 
     s.set_sort(Sort::Title);
-    assert_eq!(titles(&s), ["Chaleur", "Écume", "Oasis", "Phare", "Sable", "Sel"]);
+    assert_eq!(
+        titles(&s),
+        ["Chaleur", "Écume", "Oasis", "Phare", "Sable", "Sel"]
+    );
     s.set_sort(Sort::Artist);
     assert_eq!(titles(&s)[0], "Chaleur"); // Kaïo before Nova Lune, disc order inside
-    let albums: Vec<_> = s.filtered_albums().iter().map(|&a| s.albums[a].title.clone()).collect();
+    let albums: Vec<_> = s
+        .filtered_albums()
+        .iter()
+        .map(|&a| s.albums[a].title.clone())
+        .collect();
     assert_eq!(albums, ["Soleil", "Marées"]);
     s.set_sort(Sort::Folders);
 }
@@ -176,10 +213,19 @@ fn albums_tab_lists_folders_and_opens_sub_albums() {
     let mut s = app();
     // A sub-folder inside "Marées": a sub-album.
     let mut tracks: Vec<Track> = s.tracks.clone();
-    tracks.push(Track::new("Bonus", "Nova Lune", "Marées", PathBuf::from("/m/Marées/Live/Bonus.mp3")));
+    tracks.push(Track::new(
+        "Bonus",
+        "Nova Lune",
+        "Marées",
+        PathBuf::from("/m/Marées/Live/Bonus.mp3"),
+    ));
     s.set_library(tracks);
     s.set_sort(crate::state::Sort::Folders);
-    let names = |s: &App, ids: Vec<usize>| ids.iter().map(|&f| s.folders[f].name.clone()).collect::<Vec<_>>();
+    let names = |s: &App, ids: Vec<usize>| {
+        ids.iter()
+            .map(|&f| s.folders[f].name.clone())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(names(&s, s.filtered_folders(0)), ["Marées", "Soleil"]);
     let marees = s.filtered_folders(0)[0];
     assert_eq!(names(&s, s.filtered_folders(marees)), ["Live"]);
@@ -197,8 +243,1428 @@ fn albums_tab_lists_folders_and_opens_sub_albums() {
     tap(&mut rt, &format!("folder-{soleil}"));
     assert_eq!(rt.state.view, View::Folder(soleil));
     assert!(rt.find("folder-play").is_some());
-    let order: Vec<_> = rt.state.folders[soleil].all.iter().map(|&t| rt.state.tracks[t].title.as_str()).collect();
+    let order: Vec<_> = rt.state.folders[soleil]
+        .all
+        .iter()
+        .map(|&t| rt.state.tracks[t].title.as_str())
+        .collect();
     assert_eq!(order, ["Chaleur", "Oasis", "Sable"]);
     tap(&mut rt, "back");
     assert_eq!(rt.state.view, View::Albums);
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn offline_root_is_under_data_dir() {
+    assert!(
+        crate::platform::offline_root().ends_with("listening-unicorns/Hors ligne"),
+        "{:?}",
+        crate::platform::offline_root()
+    );
+}
+
+#[test]
+fn offline_root_if_resolved_follows_offline_root() {
+    let root = crate::platform::offline_root();
+    #[cfg(not(target_os = "android"))]
+    assert_eq!(
+        crate::platform::offline_root_if_resolved(),
+        Some(root.as_path())
+    );
+    #[cfg(target_os = "android")]
+    let _ = root;
+}
+
+// ── Downloads ────────────────────────────────────────────────────────────────
+
+mod downloads {
+    use super::*;
+    use application::usecases::download_usecase::DownloadEvent;
+    use domain::entities::source::{RemoteRef, SourceId};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    /// Reports an event as the queue's worker does, then lets the UI see it.
+    fn event(s: &mut App, e: DownloadEvent) {
+        s.worker_event(e);
+        s.drain();
+    }
+
+    fn queued(s: &mut App, id: u64, title: &str) {
+        event(
+            s,
+            DownloadEvent::Queued {
+                id,
+                title: title.into(),
+            },
+        );
+    }
+
+    fn remote(item: &str) -> RemoteRef {
+        RemoteRef {
+            source: SourceId::new(),
+            item: item.into(),
+        }
+    }
+
+    /// One second of 8 kHz mono 16-bit silence, without any tag.
+    fn wav(path: &Path) {
+        let rate: u32 = 8000;
+        let data_len: u32 = rate * 2;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + data_len).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&data_len.to_le_bytes());
+        b.resize(b.len() + data_len as usize, 0);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b).unwrap();
+    }
+
+    fn wait_for(s: &mut App, done: impl Fn(&App) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done(s) {
+            assert!(Instant::now() < end, "timed out");
+            s.drain();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lu-dl-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn download_badge_shows_pending_count() {
+        let mut rt = runtime((390.0, 844.0));
+        assert!(rt.find("downloads/badge").is_none());
+        queued(&mut rt.state, 1, "Sel");
+        queued(&mut rt.state, 2, "Phare");
+        rt.invalidate();
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("downloads/badge").is_some());
+        assert_eq!(rt.state.downloads.len(), 2);
+
+        // The panel lists them and cancels.
+        tap(&mut rt, "downloads/badge");
+        assert!(rt.state.show_downloads);
+        assert!(rt.find("downloads/panel").is_some());
+        assert!(rt.find("downloads/cancel/1").is_some());
+        assert!(rt.find("downloads/cancel-all").is_some());
+        tap(&mut rt, "downloads/close");
+        assert!(!rt.state.show_downloads);
+    }
+
+    #[test]
+    fn badge_is_in_the_sidebar_on_desktop() {
+        let mut rt = runtime((1200.0, 800.0));
+        queued(&mut rt.state, 1, "Sel");
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("downloads/badge").is_some());
+    }
+
+    #[test]
+    fn progress_only_redraws_when_the_percent_changes() {
+        let mut s = app();
+        queued(&mut s, 1, "Sel");
+        let p = |done| DownloadEvent::Progress {
+            id: 1,
+            done,
+            total: Some(1000),
+        };
+        assert!(s.on_download(p(10))); // Queued -> running
+        assert!(!s.on_download(p(11)));
+        assert!(!s.on_download(p(19)));
+        assert!(s.on_download(p(20)));
+        assert_eq!(s.downloads[0].done, 20);
+    }
+
+    #[test]
+    fn finished_download_joins_library() {
+        let dir = temp("finish");
+        let file = dir.join("Serveurs/s/Artiste/Album/01 - Titre.wav");
+        wav(&file);
+        let mut s = app();
+        queued(&mut s, 7, "Titre");
+        event(
+            &mut s,
+            DownloadEvent::Finished {
+                id: 7,
+                path: file.clone(),
+                r#ref: remote("t1"),
+            },
+        );
+        assert!(s.downloads.is_empty());
+        assert!(s.tracks.iter().any(|t| t.path == file));
+        assert!(s.index_contains(&file));
+        event(&mut s, DownloadEvent::Idle);
+        assert!(s.toasts.iter().any(|t| t.text == "Téléchargé : Titre"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn batch_gets_a_single_toast() {
+        let mut s = app();
+        s.toasts.clear();
+        for (i, t) in ["A", "B"].into_iter().enumerate() {
+            queued(&mut s, i as u64, t);
+            event(
+                &mut s,
+                DownloadEvent::Finished {
+                    id: i as u64,
+                    path: PathBuf::from("/absent/x.wav"),
+                    r#ref: remote(t),
+                },
+            );
+        }
+        event(&mut s, DownloadEvent::Idle);
+        event(&mut s, DownloadEvent::Idle);
+        let n = s
+            .toasts
+            .iter()
+            .filter(|t| t.text == "2 titres téléchargés")
+            .count();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn failed_download_toasts_and_clears_the_row() {
+        let mut s = app();
+        queued(&mut s, 3, "Sel");
+        s.on_download(DownloadEvent::Failed {
+            id: 3,
+            title: "Sel".into(),
+            error: "réseau coupé".into(),
+        });
+        assert!(s.downloads.is_empty());
+        assert!(
+            s.toasts
+                .iter()
+                .any(|t| t.text == "Échec : Sel (réseau coupé)")
+        );
+    }
+
+    #[test]
+    fn rescan_waits_for_running_downloads() {
+        let mut s = app();
+        s.music_dir = rune::TextEdit::new("/absent/lu-dl-scan");
+        queued(&mut s, 1, "Sel");
+        s.scan();
+        assert!(!s.scanning, "no scan while a .part may be live");
+        assert!(s.toasts.iter().any(|t| t.text.contains("téléchargements")));
+        s.on_download(DownloadEvent::Cancelled { id: 1 });
+        s.on_download(DownloadEvent::Idle);
+        assert!(s.scanning, "the deferred scan runs once idle");
+    }
+
+    #[test]
+    fn automatic_rescan_defers_silently() {
+        let mut s = app();
+        s.toasts.clear();
+        queued(&mut s, 1, "Sel");
+        s.scan_quiet();
+        assert!(!s.scanning);
+        assert!(s.toasts.is_empty());
+    }
+
+    #[test]
+    fn finished_download_is_booked_without_the_ui() {
+        let config = config_dir();
+        let dir = temp("booked");
+        let file = dir.join("Serveurs/s/Artiste/Album/01 - Titre.wav");
+        wav(&file);
+        let mut s = app_in(config.clone());
+        let r = remote("t1");
+        s.worker_event(DownloadEvent::Queued {
+            id: 4,
+            title: "Titre".into(),
+        });
+        {
+            let book = s.book();
+            assert_eq!((book.total, book.pending.len()), (1, 1));
+        }
+        s.worker_event(DownloadEvent::Finished {
+            id: 4,
+            path: file.clone(),
+            r#ref: r.clone(),
+        });
+        // The UI has not polled: index, its file and the library are up to date.
+        assert!(s.book().index.contains_path(&file));
+        assert!(s.book().pending.is_empty());
+        assert_eq!(s.book().done, 1);
+        let saved = infrastructure::persistence::download_index::DownloadIndex::load(
+            config.join("downloads.json"),
+        );
+        assert_eq!(saved.contains_ref(&r), Some(file.as_path()));
+        assert!(
+            crate::state::services()
+                .library
+                .get_all_tracks()
+                .unwrap()
+                .iter()
+                .any(|t| t.path == file)
+        );
+        s.worker_event(DownloadEvent::Idle);
+        {
+            let book = s.book();
+            assert_eq!((book.total, book.done), (0, 0), "batch over");
+        }
+        assert!(!s.tracks.iter().any(|t| t.path == file));
+
+        // The UI catches up when it next runs.
+        s.drain();
+        assert!(s.tracks.iter().any(|t| t.path == file));
+        assert!(s.toasts.iter().any(|t| t.text == "Téléchargé : Titre"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn idle_after_a_new_job_does_not_end_the_batch() {
+        let mut s = app();
+        s.worker_event(DownloadEvent::Queued {
+            id: 1,
+            title: "A".into(),
+        });
+        s.worker_event(DownloadEvent::Cancelled { id: 1 });
+        // A new job is queued before the worker's Idle arrives.
+        s.worker_event(DownloadEvent::Queued {
+            id: 2,
+            title: "B".into(),
+        });
+        s.worker_event(DownloadEvent::Idle);
+        assert_eq!(s.book().total, 2, "the batch goes on");
+        s.drain();
+        assert_eq!(s.downloads.len(), 1);
+        s.worker_event(DownloadEvent::Cancelled { id: 2 });
+        s.worker_event(DownloadEvent::Idle);
+        assert_eq!(s.book().total, 0);
+        s.drain();
+        assert!(s.downloads.is_empty());
+    }
+
+    #[test]
+    fn scan_without_the_music_folder_keeps_the_downloads() {
+        let config = config_dir();
+        let mut s = app_in(config.clone());
+        let offline = config.join("offline");
+        let file = offline.join("Serveurs/s/Artiste/Album/01 - Titre.wav");
+        let part = offline.join("Serveurs/s/Artiste/Album/02 - Autre.wav.part");
+        wav(&file);
+        std::fs::write(&part, b"x").unwrap();
+        s.music_dir = rune::TextEdit::new("/absent/lu-no-music");
+        s.toasts.clear();
+        s.scan();
+        assert!(s.scanning);
+        wait_for(&mut s, |s| !s.scanning);
+        assert_eq!(s.tracks.len(), 1, "only the download is left");
+        assert_eq!(s.tracks[0].path, file);
+        assert!(!part.exists());
+        assert!(
+            s.toasts
+                .iter()
+                .any(|t| t.text.contains("dossier introuvable")),
+            "the music folder is reported"
+        );
+        std::fs::remove_dir_all(&config).unwrap();
+    }
+
+    #[test]
+    fn delete_download_refuses_files_outside_the_offline_folder() {
+        let root = temp("s2-root");
+        let outside = temp("s2-out").join("a.wav");
+        wav(&outside);
+        let mut s = app();
+        s.set_offline_dir(root.clone());
+        s.book().index.insert(outside.clone(), remote("a"));
+        s.delete_download(&outside);
+        assert!(outside.exists(), "a file outside is never deleted");
+        assert!(!s.index_contains(&outside));
+        assert!(s.toasts.iter().any(|t| t.text.contains("refusée")));
+        // `..` cannot climb out either.
+        let sneaky = root.join("..").join("lu-dl-s2-out-x").join("a.wav");
+        s.book().index.insert(sneaky.clone(), remote("b"));
+        s.delete_download(&sneaky);
+        assert!(!s.index_contains(&sneaky));
+        std::fs::remove_dir_all(outside.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn delete_download_removes_file_track_and_index_entry_even_if_gone() {
+        let dir = temp("delete");
+        let file = dir.join("a.wav");
+        wav(&file);
+        let mut s = app();
+        s.set_offline_dir(dir.clone());
+        queued(&mut s, 1, "A");
+        event(
+            &mut s,
+            DownloadEvent::Finished {
+                id: 1,
+                path: file.clone(),
+                r#ref: remote("a"),
+            },
+        );
+        assert!(s.tracks.iter().any(|t| t.path == file));
+        // The file vanishes behind our back.
+        std::fs::remove_file(&file).unwrap();
+        s.delete_download(&file);
+        assert!(!s.tracks.iter().any(|t| t.path == file));
+        assert!(!s.index_contains(&file));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn without_a_config_folder_settings_stay_in_memory_and_the_user_is_told_once() {
+    use domain::entities::source::{Source, SourceId, SourceKind};
+    INIT.call_once(crate::install_services);
+    let mut s = App::new_with_config(None);
+    let id = SourceId::new();
+    s.sources
+        .add(
+            Source {
+                id: id.clone(),
+                kind: SourceKind::Subsonic,
+                name: "Maison".into(),
+                base_url: "https://nas.local".into(),
+                user: "alice".into(),
+            },
+            "pw",
+        )
+        .unwrap();
+    assert_eq!(s.sources.secret(&id).as_deref(), Some("pw"));
+    assert!(!s.sources.is_persistent());
+    assert!(s.book().index.save().is_ok());
+    assert!(!std::path::Path::new("sources.json").exists());
+    assert!(!std::path::Path::new("downloads.json").exists());
+    s.drain();
+    s.drain();
+    let warned = s
+        .toasts
+        .iter()
+        .filter(|t| t.text == "Réglages non enregistrés : dossier de l'app introuvable")
+        .count();
+    assert_eq!(warned, 1);
+}
+
+// ── Sources (settings) ───────────────────────────────────────────────────────
+
+mod sources {
+    use super::*;
+    use domain::entities::source::{Source, SourceId, SourceKind};
+    use rune::TextEdit;
+
+    fn fill(s: &mut App, name: &str, url: &str, user: &str, password: &str) {
+        let f = s.source_form.as_mut().expect("the form is open");
+        f.name = TextEdit::new(name);
+        f.url = TextEdit::new(url);
+        f.user = TextEdit::new(user);
+        f.password = TextEdit::new(password);
+    }
+
+    /// The page scrolls, so the tests use a window tall enough for the whole form.
+    fn settings(size: (f32, f32)) -> Runtime<App> {
+        let mut rt = runtime((size.0, size.1.max(1800.0)));
+        rt.state.view = View::Settings;
+        rt.invalidate();
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn add_source_form_validates_url() {
+        let mut s = app();
+        s.open_source_form(None);
+        for bad in ["", "   ", "serveur.local", "ftp://x"] {
+            fill(&mut s, "Maison", bad, "alice", "pw");
+            s.save_source();
+            let f = s.source_form.as_ref().expect("the form stays open");
+            assert_eq!(f.result, Some(Err("Adresse invalide".to_string())), "{bad}");
+        }
+        assert!(s.sources.sources().is_empty());
+    }
+
+    #[test]
+    fn url_with_credentials_is_refused() {
+        let mut s = app();
+        s.open_source_form(None);
+        let msg = "Adresse invalide : retire l'identifiant de l'adresse".to_string();
+        for bad in [
+            "https://alice:pw@nas.local",
+            "http://alice@nas.local:4533/x",
+        ] {
+            fill(&mut s, "Maison", bad, "alice", "pw");
+            s.save_source();
+            assert_eq!(
+                s.source_form.as_ref().unwrap().result,
+                Some(Err(msg.clone())),
+                "{bad}"
+            );
+            s.test_source();
+            let f = s.source_form.as_ref().unwrap();
+            assert_eq!(f.result, Some(Err(msg.clone())), "{bad}");
+            assert!(!f.testing);
+        }
+        assert!(s.sources.sources().is_empty());
+        // An @ after the host (path or query) is fine.
+        fill(&mut s, "Maison", "https://nas.local/a@b", "alice", "pw");
+        s.save_source();
+        assert!(s.source_form.is_none());
+    }
+
+    #[test]
+    fn http_url_shows_cleartext_warning() {
+        let mut rt = settings((1120.0, 760.0));
+        tap(&mut rt, "sources/add");
+        assert!(rt.find("sources/form/cleartext").is_none());
+        fill(&mut rt.state, "", "http://nas.local:4533", "", "");
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(rt.find("sources/form/cleartext").is_some());
+        fill(&mut rt.state, "", "https://nas.local", "", "");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("sources/form/cleartext").is_none());
+    }
+
+    #[test]
+    fn saved_source_appears_in_settings() {
+        let mut rt = settings((1120.0, 760.0));
+        tap(&mut rt, "sources/add");
+        assert!(rt.find("sources/form/save").is_some());
+        fill(&mut rt.state, "Maison", "https://nas.local/", "alice", "pw");
+        rt.invalidate();
+        rt.frame(0.0);
+        tap(&mut rt, "sources/form/save");
+        assert!(rt.state.source_form.is_none());
+        let src = rt.state.sources.sources()[0].clone();
+        assert_eq!(src.base_url, "https://nas.local");
+        assert_eq!(rt.state.sources.secret(&src.id).as_deref(), Some("pw"));
+        assert!(rt.find(&format!("sources/row/{}", src.id)).is_some());
+        assert!(rt.find(&format!("sources/browse/{}", src.id)).is_some());
+    }
+
+    #[test]
+    fn editing_with_empty_password_keeps_the_old_one() {
+        let mut s = app();
+        s.open_source_form(None);
+        fill(&mut s, "Maison", "https://nas.local", "alice", "secret1");
+        s.save_source();
+        let id = s.sources.sources()[0].id.clone();
+
+        s.open_source_form(Some(&id));
+        let f = s.source_form.as_ref().unwrap();
+        assert_eq!(f.name.text, "Maison");
+        assert!(f.password.text.is_empty(), "never prefilled");
+        fill(&mut s, "Salon", "https://nas.local", "alice", "");
+        s.save_source();
+        assert_eq!(s.sources.sources()[0].name, "Salon");
+        assert_eq!(s.sources.secret(&id).as_deref(), Some("secret1"));
+
+        s.open_source_form(Some(&id));
+        fill(&mut s, "Salon", "https://nas.local", "alice", "secret2");
+        s.save_source();
+        assert_eq!(s.sources.secret(&id).as_deref(), Some("secret2"));
+    }
+
+    #[test]
+    fn form_debug_hides_the_password() {
+        let mut s = app();
+        s.open_source_form(None);
+        fill(&mut s, "Maison", "https://nas.local", "alice", "hunter2");
+        let dbg = format!("{:?}", s.source_form.as_ref().unwrap());
+        assert!(!dbg.contains("hunter2"));
+    }
+
+    #[test]
+    fn test_result_comes_back_and_never_leaks_the_password() {
+        let mut s = app();
+        s.open_source_form(None);
+        // Nothing listens on port 1: the test fails quickly.
+        fill(&mut s, "Maison", "http://127.0.0.1:1", "alice", "hunter2");
+        s.test_source();
+        assert!(s.source_form.as_ref().unwrap().testing);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.source_form.as_ref().unwrap().testing {
+            assert!(std::time::Instant::now() < end, "timed out");
+            s.drain();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let f = s.source_form.as_ref().unwrap();
+        let Some(Err(msg)) = &f.result else {
+            panic!("expected a failure, got {:?}", f.result)
+        };
+        assert!(!msg.contains("hunter2"));
+        assert!(!msg.is_empty());
+    }
+
+    fn add(s: &mut App, name: &str) -> SourceId {
+        let id = SourceId::new();
+        s.sources
+            .add(
+                Source {
+                    id: id.clone(),
+                    kind: SourceKind::Subsonic,
+                    name: name.into(),
+                    base_url: "https://nas.local".into(),
+                    user: "alice".into(),
+                },
+                "pw",
+            )
+            .unwrap();
+        id
+    }
+
+    fn indexed(s: &mut App, id: &SourceId, file: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("lu-src-{}-{file}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        // The test files live directly in the temporary folder.
+        s.set_offline_dir(std::env::temp_dir());
+        s.book().index.insert(
+            path.clone(),
+            domain::entities::source::RemoteRef {
+                source: id.clone(),
+                item: file.into(),
+            },
+        );
+        path
+    }
+
+    #[test]
+    fn deleting_a_source_without_downloads_skips_the_question() {
+        let mut s = app();
+        let id = add(&mut s, "Maison");
+        s.ask_delete_source(&id);
+        assert!(s.pending_source_delete.is_none());
+        assert!(s.sources.sources().is_empty());
+        assert!(s.sources.secret(&id).is_none());
+    }
+
+    #[test]
+    fn deleting_a_source_asks_then_keeps_or_deletes_files() {
+        let mut s = app();
+        let id = add(&mut s, "Maison");
+        let kept = indexed(&mut s, &id, "kept.mp3");
+        s.ask_delete_source(&id);
+        assert_eq!(s.pending_source_delete.as_ref().map(|d| d.1), Some(1));
+        assert_eq!(
+            s.sources.sources().len(),
+            1,
+            "nothing happens before the answer"
+        );
+
+        s.cancel_delete_source();
+        assert!(s.pending_source_delete.is_none());
+        assert_eq!(s.sources.sources().len(), 1);
+
+        s.ask_delete_source(&id);
+        s.confirm_delete_source(false);
+        assert!(s.sources.sources().is_empty());
+        assert!(kept.exists(), "kept files stay");
+        assert!(!s.index_contains(&kept), "but leave the index");
+        let _ = std::fs::remove_file(&kept);
+
+        let id = add(&mut s, "Bureau");
+        let gone = indexed(&mut s, &id, "gone.mp3");
+        s.ask_delete_source(&id);
+        s.confirm_delete_source(true);
+        assert!(s.sources.sources().is_empty());
+        assert!(!gone.exists());
+        assert!(!s.index_contains(&gone));
+    }
+
+    #[test]
+    fn client_is_built_from_the_stored_source() {
+        let mut s = app();
+        let id = add(&mut s, "Maison");
+        assert!(s.client(&id).is_some());
+        assert!(s.client(&SourceId::new()).is_none());
+    }
+
+    #[test]
+    fn delete_dialog_buttons_work() {
+        let mut rt = settings((1120.0, 760.0));
+        let id = add(&mut rt.state, "Maison");
+        let kept = indexed(&mut rt.state, &id, "dialog.mp3");
+        rt.invalidate();
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        tap(&mut rt, &format!("sources/delete/{id}"));
+        assert!(rt.find("sources/delete/files").is_some());
+        tap(&mut rt, "sources/delete/cancel");
+        assert!(rt.find("sources/delete/files").is_none());
+        assert_eq!(rt.state.sources.sources().len(), 1);
+        tap(&mut rt, &format!("sources/delete/{id}"));
+        tap(&mut rt, "sources/delete/keep");
+        assert!(rt.state.sources.sources().is_empty());
+        assert!(kept.exists());
+        let _ = std::fs::remove_file(&kept);
+    }
+
+    fn wait_test(s: &mut App) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while s.source_form.as_ref().unwrap().testing {
+            assert!(std::time::Instant::now() < end, "timed out");
+            s.drain();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn late_test_result_is_ignored_by_another_form() {
+        let mut s = app();
+        s.open_source_form(None);
+        fill(&mut s, "A", "http://127.0.0.1:1", "alice", "pw");
+        s.test_source();
+        s.close_source_form();
+        s.open_source_form(None);
+        // Let form A's thread report back.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        s.drain();
+        let f = s.source_form.as_ref().unwrap();
+        assert!(f.result.is_none());
+        assert!(!f.testing);
+    }
+
+    #[test]
+    fn late_test_result_does_not_stop_the_new_forms_own_test() {
+        let mut s = app();
+        s.open_source_form(None);
+        fill(&mut s, "A", "http://127.0.0.1:1", "alice", "pw");
+        s.test_source();
+        s.close_source_form();
+        s.open_source_form(None);
+        fill(&mut s, "B", "http://127.0.0.1:1", "alice", "pw");
+        s.test_source();
+        wait_test(&mut s);
+        assert!(matches!(
+            s.source_form.as_ref().unwrap().result,
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn changing_host_requires_the_password_again() {
+        let mut s = app();
+        s.open_source_form(None);
+        fill(
+            &mut s,
+            "Maison",
+            "https://nas.local/music",
+            "alice",
+            "secret1",
+        );
+        s.save_source();
+        let id = s.sources.sources()[0].id.clone();
+
+        // Another host: save and test both refuse an empty password.
+        s.open_source_form(Some(&id));
+        fill(&mut s, "Maison", "https://autre.example", "alice", "");
+        s.save_source();
+        assert_eq!(
+            s.source_form.as_ref().unwrap().result,
+            Some(Err("Mot de passe requis".to_string()))
+        );
+        s.test_source();
+        let f = s.source_form.as_ref().unwrap();
+        assert_eq!(f.result, Some(Err("Mot de passe requis".to_string())));
+        assert!(!f.testing);
+        assert_eq!(s.sources.sources()[0].base_url, "https://nas.local/music");
+
+        // A different port or scheme counts as another server too.
+        for url in ["https://nas.local:8443", "http://nas.local"] {
+            fill(&mut s, "Maison", url, "alice", "");
+            s.save_source();
+            assert_eq!(
+                s.source_form.as_ref().unwrap().result,
+                Some(Err("Mot de passe requis".to_string())),
+                "{url}"
+            );
+        }
+
+        // With a password typed, the move is allowed.
+        fill(&mut s, "Maison", "https://autre.example", "alice", "neuf");
+        s.save_source();
+        assert!(s.source_form.is_none());
+        assert_eq!(s.sources.secret(&id).as_deref(), Some("neuf"));
+    }
+
+    #[test]
+    fn same_host_keeps_the_stored_password() {
+        let mut s = app();
+        s.open_source_form(None);
+        fill(
+            &mut s,
+            "Maison",
+            "https://NAS.local/music",
+            "alice",
+            "secret1",
+        );
+        s.save_source();
+        let id = s.sources.sources()[0].id.clone();
+        s.open_source_form(Some(&id));
+        fill(&mut s, "Maison", "https://nas.local/autre", "alice", "");
+        s.save_source();
+        assert!(s.source_form.is_none());
+        assert_eq!(s.sources.sources()[0].base_url, "https://nas.local/autre");
+        assert_eq!(s.sources.secret(&id).as_deref(), Some("secret1"));
+    }
+}
+
+// ── Browsing a server and downloading ────────────────────────────────────────
+
+mod remote {
+    use super::*;
+    use application::ports::music_source_port::MusicSourcePort;
+    use domain::entities::source::{
+        RemoteAlbum, RemoteArtist, RemoteRef, RemoteTrack, SearchResults, Source, SourceId,
+        SourceKind,
+    };
+    use domain::errors::SourceError;
+    use std::io::Write;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
+
+    /// A scripted server: a few artists, albums and titles, with switches to
+    /// fail or to hold a call so the tests control the timing.
+    struct FakeSource {
+        id: SourceId,
+        fail: AtomicBool,
+        hold_browse: AtomicBool,
+        browse_done: AtomicBool,
+        hold_download: AtomicBool,
+        downloads: AtomicUsize,
+    }
+
+    impl FakeSource {
+        fn new(id: SourceId) -> Arc<Self> {
+            Arc::new(Self {
+                id,
+                fail: AtomicBool::new(false),
+                hold_browse: AtomicBool::new(false),
+                browse_done: AtomicBool::new(false),
+                hold_download: AtomicBool::new(false),
+                downloads: AtomicUsize::new(0),
+            })
+        }
+
+        fn rref(&self, item: &str) -> RemoteRef {
+            RemoteRef {
+                source: self.id.clone(),
+                item: item.into(),
+            }
+        }
+
+        fn album(&self, item: &str, title: &str, artist: &str, n: u32) -> RemoteAlbum {
+            RemoteAlbum {
+                r#ref: self.rref(item),
+                title: title.into(),
+                artist: artist.into(),
+                year: Some(2020),
+                cover: None,
+                track_count: n,
+            }
+        }
+
+        fn track(&self, item: &str, title: &str, album: &str, n: u32) -> RemoteTrack {
+            RemoteTrack {
+                r#ref: self.rref(item),
+                title: title.into(),
+                artist: "Nova Lune".into(),
+                album: album.into(),
+                track_number: Some(n),
+                duration: Some(Duration::from_secs(180)),
+                size: Some(5),
+                suffix: "mp3".into(),
+                cover: None,
+            }
+        }
+
+        fn tracks_of(&self, album: &str) -> Vec<RemoteTrack> {
+            match album {
+                "al1" => vec![
+                    self.track("t1", "Sel", "Marées", 1),
+                    self.track("t2", "Phare", "Marées", 2),
+                    self.track("t3", "Écume", "Marées", 3),
+                ],
+                "al2" => vec![
+                    self.track("u1", "Ressac", "Reflux", 1),
+                    self.track("u2", "Jusant", "Reflux", 2),
+                ],
+                _ => Vec::new(),
+            }
+        }
+
+        fn gate(&self) -> Result<(), SourceError> {
+            while self.hold_browse.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if self.fail.load(SeqCst) {
+                return Err(SourceError::Unreachable("hors ligne".into()));
+            }
+            Ok(())
+        }
+
+        fn finish<T>(&self, v: T) -> Result<T, SourceError> {
+            self.browse_done.store(true, SeqCst);
+            Ok(v)
+        }
+    }
+
+    impl MusicSourcePort for FakeSource {
+        fn ping(&self) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn artists(&self) -> Result<Vec<RemoteArtist>, SourceError> {
+            self.gate()?;
+            self.finish(vec![
+                RemoteArtist {
+                    r#ref: self.rref("ar1"),
+                    name: "Nova Lune".into(),
+                    album_count: 2,
+                },
+                RemoteArtist {
+                    r#ref: self.rref("ar2"),
+                    name: "Kaïo".into(),
+                    album_count: 1,
+                },
+            ])
+        }
+
+        fn artist_albums(&self, artist: &RemoteRef) -> Result<Vec<RemoteAlbum>, SourceError> {
+            self.gate()?;
+            self.finish(match artist.item.as_str() {
+                "ar1" => vec![
+                    self.album("al1", "Marées", "Nova Lune", 3),
+                    self.album("al2", "Reflux", "Nova Lune", 2),
+                ],
+                _ => vec![self.album("al3", "Soleil", "Kaïo", 0)],
+            })
+        }
+
+        fn album_tracks(&self, album: &RemoteRef) -> Result<Vec<RemoteTrack>, SourceError> {
+            self.gate()?;
+            self.finish(self.tracks_of(&album.item))
+        }
+
+        fn search(&self, q: &str) -> Result<SearchResults, SourceError> {
+            self.gate()?;
+            let hit = q.to_lowercase().contains("sel");
+            self.finish(SearchResults {
+                artists: Vec::new(),
+                albums: Vec::new(),
+                tracks: if hit {
+                    vec![self.track("t1", "Sel", "Marées", 1)]
+                } else {
+                    Vec::new()
+                },
+            })
+        }
+
+        fn cover(&self, _cover: &str, _size: u32) -> Result<Vec<u8>, SourceError> {
+            Err(SourceError::NotFound)
+        }
+
+        fn download(
+            &self,
+            _track: &RemoteRef,
+            out: &mut dyn Write,
+            progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
+        ) -> Result<(), SourceError> {
+            while self.hold_download.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.downloads.fetch_add(1, SeqCst);
+            out.write_all(b"audio")
+                .map_err(|e| SourceError::Io(e.to_string()))?;
+            progress(5, Some(5));
+            Ok(())
+        }
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, SeqCst);
+        let d = std::env::temp_dir().join(format!("lu-rm-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// An app with one stored source served by a fake, its own download queue
+    /// and an offline folder in a temporary directory.
+    fn setup() -> (App, Arc<FakeSource>, SourceId, PathBuf) {
+        let mut s = app();
+        let id = SourceId::new();
+        s.sources
+            .add(
+                Source {
+                    id: id.clone(),
+                    kind: SourceKind::Subsonic,
+                    name: "Maison".into(),
+                    base_url: "https://nas.local".into(),
+                    user: "alice".into(),
+                },
+                "pw",
+            )
+            .unwrap();
+        let fake = FakeSource::new(id.clone());
+        s.set_client_override(fake.clone());
+        s.use_private_queue();
+        let root = temp("offline");
+        s.set_offline_dir(root.clone());
+        (s, fake, id, root)
+    }
+
+    fn browser(s: App, size: (f32, f32)) -> Runtime<App> {
+        let mut rt = Runtime::new(s, crate::ui::view, size, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn settle(rt: &mut Runtime<App>) {
+        rt.invalidate();
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn pump(rt: &mut Runtime<App>, done: impl Fn(&App) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done(&rt.state) {
+            assert!(Instant::now() < end, "timed out");
+            rt.state.drain();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        settle(rt);
+    }
+
+    fn wait_for(s: &mut App, done: impl Fn(&App) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done(s) {
+            assert!(Instant::now() < end, "timed out");
+            s.drain();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wav_file(path: &std::path::Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"audio").unwrap();
+    }
+
+    #[test]
+    fn browse_lists_artists_then_albums_then_tracks() {
+        let (s, _fake, id, _root) = setup();
+        let mut rt = browser(s, (390.0, 844.0));
+        rt.state.open_remote(id.clone());
+        pump(&mut rt, |s| !s.remote.artists.is_empty());
+        assert_eq!(rt.state.view, View::Remote(id.clone()));
+        assert!(rt.find("remote/artist/ar2").is_some());
+
+        tap(&mut rt, "remote/artist/ar1");
+        assert!(matches!(&rt.state.view, View::RemoteArtist(_, r) if r.item == "ar1"));
+        pump(&mut rt, |s| !s.remote.albums.is_empty());
+        assert!(rt.find("remote/album/al2").is_some());
+
+        tap(&mut rt, "remote/album/al1");
+        assert!(matches!(&rt.state.view, View::RemoteAlbum(_, r) if r.item == "al1"));
+        pump(&mut rt, |s| !s.remote.tracks.is_empty());
+        for item in ["t1", "t2", "t3"] {
+            assert!(rt.find(&format!("remote/track/{item}")).is_some(), "{item}");
+        }
+
+        tap(&mut rt, "back");
+        assert!(matches!(&rt.state.view, View::RemoteArtist(..)));
+        tap(&mut rt, "back");
+        assert_eq!(rt.state.view, View::Remote(id));
+    }
+
+    #[test]
+    fn download_album_enqueues_only_missing_tracks() {
+        let (mut s, fake, id, _root) = setup();
+        fake.hold_download.store(true, SeqCst);
+        let tracks = fake.tracks_of("al1");
+        s.book()
+            .index
+            .insert(PathBuf::from("/x/t1.mp3"), tracks[0].r#ref.clone());
+        s.download_tracks(id, tracks);
+        s.drain();
+        let titles: Vec<_> = s.downloads.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["Phare", "Écume"]);
+        fake.hold_download.store(false, SeqCst);
+        wait_for(&mut s, |s| s.downloads.is_empty());
+        assert_eq!(fake.downloads.load(SeqCst), 2);
+    }
+
+    #[test]
+    fn queued_titles_are_not_queued_twice() {
+        let (mut s, fake, id, _root) = setup();
+        fake.hold_download.store(true, SeqCst);
+        s.download_tracks(id.clone(), fake.tracks_of("al1"));
+        s.download_tracks(id, fake.tracks_of("al1"));
+        s.drain();
+        assert_eq!(s.downloads.len(), 3);
+        fake.hold_download.store(false, SeqCst);
+        wait_for(&mut s, |s| s.downloads.is_empty());
+    }
+
+    #[test]
+    fn titles_colliding_after_sanitize_get_distinct_destinations() {
+        let (mut s, fake, id, root) = setup();
+        fake.hold_download.store(true, SeqCst);
+        let mut a = fake.track("c1", "A/B", "Marées", 1);
+        let mut b = fake.track("c2", "A?B", "Marées", 1);
+        a.track_number = None;
+        b.track_number = None;
+        s.download_tracks(id, vec![a, b]);
+        let mut dests = s.queued_destinations();
+        dests.sort();
+        assert_eq!(dests.len(), 2);
+        let dir = root.join("Serveurs").join(fake.id.to_string());
+        let names: Vec<_> = dests
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["A_B (2).mp3", "A_B.mp3"]);
+        assert!(dests.iter().all(|p| p.starts_with(&dir)));
+        fake.hold_download.store(false, SeqCst);
+        wait_for(&mut s, |s| s.downloads.is_empty());
+    }
+
+    #[test]
+    fn destinations_held_during_a_scan_still_count_as_taken() {
+        let (mut s, fake, id, _root) = setup();
+        s.scanning = true;
+        let mut a = fake.track("c1", "A/B", "Marées", 1);
+        let mut b = fake.track("c2", "A?B", "Marées", 1);
+        a.track_number = None;
+        b.track_number = None;
+        s.download_tracks(id.clone(), vec![a]);
+        s.download_tracks(id, vec![b]);
+        let dests = s.queued_destinations();
+        assert_eq!(dests.len(), 2);
+        assert_ne!(dests[0], dests[1]);
+    }
+
+    #[test]
+    fn downloads_wait_for_the_scan_to_finish() {
+        let (mut s, fake, id, _root) = setup();
+        fake.hold_download.store(true, SeqCst);
+        s.scanning = true;
+        s.download_tracks(id, fake.tracks_of("al1"));
+        s.drain();
+        assert!(s.downloads.is_empty(), "nothing is queued during a scan");
+        assert_eq!(s.queued_destinations().len(), 3, "the jobs are held");
+
+        // The scan ends (this one with an error: nothing is saved).
+        s.tx.send(crate::state::Msg::Scanned {
+            dir: PathBuf::from("/absent"),
+            tracks: None,
+            error: Some("test".into()),
+        })
+        .unwrap();
+        s.drain();
+        assert!(!s.scanning);
+        assert_eq!(s.downloads.len(), 3, "the held jobs start");
+        fake.hold_download.store(false, SeqCst);
+        wait_for(&mut s, |s| s.downloads.is_empty());
+        assert_eq!(fake.downloads.load(SeqCst), 3);
+    }
+
+    #[test]
+    fn download_artist_loads_albums_and_titles_then_queues_everything() {
+        let (mut s, fake, id, _root) = setup();
+        fake.hold_download.store(true, SeqCst);
+        s.download_artist(id, fake.rref("ar1"));
+        wait_for(&mut s, |s| s.downloads.len() == 5);
+        fake.hold_download.store(false, SeqCst);
+        wait_for(&mut s, |s| s.downloads.is_empty());
+        assert_eq!(fake.downloads.load(SeqCst), 5);
+    }
+
+    #[test]
+    fn downloaded_track_shows_badge() {
+        let (mut s, fake, id, _root) = setup();
+        let tracks = fake.tracks_of("al1");
+        s.book()
+            .index
+            .insert(PathBuf::from("/x/t1.mp3"), tracks[0].r#ref.clone());
+        let mut rt = {
+            s.go(View::RemoteAlbum(id, fake.rref("al1")));
+            browser(s, (390.0, 844.0))
+        };
+        pump(&mut rt, |s| !s.remote.tracks.is_empty());
+        assert!(rt.find("remote/badge/t1").is_some());
+        assert!(rt.find("remote/badge/t2").is_none());
+        assert!(rt.find("remote/delete/track/t1").is_some());
+        assert!(rt.find("remote/download/track/t1").is_none());
+        assert!(rt.find("remote/download/track/t2").is_some());
+        assert!(rt.find("remote/delete/track/t2").is_none());
+    }
+
+    #[test]
+    fn delete_downloaded_album_removes_files_and_badges() {
+        let (mut s, fake, id, root) = setup();
+        let mut files = Vec::new();
+        for t in fake.tracks_of("al1") {
+            let f = root.join(format!("{}.mp3", t.r#ref.item));
+            wav_file(&f);
+            s.book().index.insert(f.clone(), t.r#ref.clone());
+            files.push(f);
+        }
+        s.go(View::RemoteAlbum(id, fake.rref("al1")));
+        let mut rt = browser(s, (390.0, 844.0));
+        pump(&mut rt, |s| !s.remote.tracks.is_empty());
+        assert!(rt.find("remote/badge/t2").is_some());
+
+        tap(&mut rt, "remote/delete/album/al1");
+        assert!(
+            files.iter().all(|f| f.exists()),
+            "nothing before the answer"
+        );
+        assert!(rt.find("remote/delete/confirm").is_some());
+        tap(&mut rt, "remote/delete/cancel");
+        assert!(rt.find("remote/delete/confirm").is_none());
+        assert!(files.iter().all(|f| f.exists()));
+
+        tap(&mut rt, "remote/delete/album/al1");
+        tap(&mut rt, "remote/delete/confirm");
+        assert!(files.iter().all(|f| !f.exists()));
+        assert!(files.iter().all(|f| !rt.state.index_contains(f)));
+        for item in ["t1", "t2", "t3"] {
+            assert!(rt.find(&format!("remote/badge/{item}")).is_none(), "{item}");
+        }
+        assert!(rt.find("remote/delete/album/al1").is_none());
+    }
+
+    #[test]
+    fn delete_a_single_track_asks_first() {
+        let (mut s, fake, id, root) = setup();
+        let t = fake.tracks_of("al1");
+        let f = root.join("t1.mp3");
+        wav_file(&f);
+        s.book().index.insert(f.clone(), t[0].r#ref.clone());
+        s.go(View::RemoteAlbum(id, fake.rref("al1")));
+        let mut rt = browser(s, (390.0, 844.0));
+        pump(&mut rt, |s| !s.remote.tracks.is_empty());
+        tap(&mut rt, "remote/delete/track/t1");
+        assert!(f.exists());
+        assert_eq!(
+            rt.state.pending_delete_count(),
+            Some(1),
+            "the dialog asks about one title"
+        );
+        tap(&mut rt, "remote/delete/confirm");
+        assert!(!f.exists());
+    }
+
+    #[test]
+    fn network_error_shows_retry() {
+        let (s, fake, id, _root) = setup();
+        fake.fail.store(true, SeqCst);
+        let mut rt = browser(s, (390.0, 844.0));
+        rt.state.open_remote(id);
+        pump(&mut rt, |s| s.remote.error.is_some());
+        let msg = rt.state.remote.error.clone().unwrap();
+        assert!(msg.contains("hors ligne"), "{msg}");
+        assert!(!msg.contains("pw"));
+        assert!(rt.find("remote/retry").is_some());
+        assert!(rt.state.remote.artists.is_empty());
+
+        fake.fail.store(false, SeqCst);
+        tap(&mut rt, "remote/retry");
+        pump(&mut rt, |s| !s.remote.artists.is_empty());
+        assert!(rt.state.remote.error.is_none());
+        assert!(rt.find("remote/retry").is_none());
+    }
+
+    #[test]
+    fn late_result_does_not_overwrite_another_view() {
+        let (mut s, fake, id, _root) = setup();
+        fake.hold_browse.store(true, SeqCst);
+        s.open_remote(id);
+        assert!(s.remote.loading);
+        s.go(View::Settings);
+        assert!(!s.remote.loading);
+        fake.hold_browse.store(false, SeqCst);
+        wait_for(&mut s, |_| fake.browse_done.load(SeqCst));
+        std::thread::sleep(Duration::from_millis(150));
+        s.drain();
+        assert!(s.remote.artists.is_empty());
+        assert!(!s.remote.loading);
+    }
+
+    #[test]
+    fn late_result_of_a_previous_page_is_dropped() {
+        let (mut s, fake, id, _root) = setup();
+        fake.hold_browse.store(true, SeqCst);
+        s.open_remote(id.clone());
+        // The user moves on before the artists arrive.
+        s.go(View::RemoteArtist(id, fake.rref("ar1")));
+        fake.hold_browse.store(false, SeqCst);
+        wait_for(&mut s, |s| !s.remote.albums.is_empty());
+        std::thread::sleep(Duration::from_millis(150));
+        s.drain();
+        assert!(s.remote.artists.is_empty(), "the artists list is stale");
+        assert_eq!(s.remote.albums.len(), 2);
+    }
+
+    #[test]
+    fn search_lists_results_and_clearing_goes_back_to_artists() {
+        let (s, _fake, id, _root) = setup();
+        let mut rt = browser(s, (390.0, 844.0));
+        rt.state.open_remote(id);
+        pump(&mut rt, |s| !s.remote.artists.is_empty());
+        rt.state.remote.query = rune::TextEdit::new("sel");
+        rt.state.search_remote();
+        pump(&mut rt, |s| !s.remote.tracks.is_empty());
+        assert!(rt.state.remote.artists.is_empty());
+        assert!(rt.find("remote/track/t1").is_some());
+        rt.state.clear_remote_search();
+        pump(&mut rt, |s| !s.remote.artists.is_empty());
+        assert!(rt.state.remote.tracks.is_empty());
+    }
+
+    #[test]
+    fn servers_button_is_on_both_albums_pages_and_needs_a_source() {
+        use crate::state::Sort;
+        for sort in [Sort::Album, Sort::Folders] {
+            let mut rt = runtime((390.0, 844.0));
+            rt.state.set_sort(sort);
+            rt.state.go(View::Albums);
+            settle(&mut rt);
+            assert!(rt.find("albums/servers").is_none(), "{sort:?}: no source");
+
+            let (mut s, _fake, id, _root) = setup();
+            s.set_sort(sort);
+            s.go(View::Albums);
+            let mut rt = browser(s, (390.0, 844.0));
+            settle(&mut rt);
+            assert!(rt.find("albums/servers").is_some(), "{sort:?}");
+            tap(&mut rt, "albums/servers");
+            assert_eq!(rt.state.view, View::Remote(id), "{sort:?}");
+        }
+    }
+
+    fn files_under(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn deleting_a_source_stops_its_downloads() {
+        let (mut s, fake, id, root) = setup();
+        fake.hold_download.store(true, SeqCst);
+        s.download_tracks(id.clone(), fake.tracks_of("al1"));
+        s.drain();
+        assert_eq!(s.downloads.len(), 3);
+        s.ask_delete_source(&id);
+        assert!(s.sources.sources().is_empty());
+        fake.hold_download.store(false, SeqCst);
+        wait_for(&mut s, |s| s.downloads.is_empty());
+        assert!(
+            fake.downloads.load(SeqCst) <= 1,
+            "only the running one got through"
+        );
+        assert!(s.book().index.paths_of_source(&id).is_empty());
+        assert!(s.queued_destinations().is_empty());
+        let left = files_under(&root.join("Serveurs").join(id.to_string()));
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn deleting_a_source_drops_its_held_downloads() {
+        let (mut s, fake, id, _root) = setup();
+        s.scanning = true;
+        s.download_tracks(id.clone(), fake.tracks_of("al1"));
+        assert_eq!(s.queued_destinations().len(), 3);
+        s.ask_delete_source(&id);
+        assert!(s.queued_destinations().is_empty());
+    }
+
+    #[test]
+    fn destinations_differing_only_by_case_are_distinct() {
+        let (mut s, fake, id, root) = setup();
+        fake.hold_download.store(true, SeqCst);
+        let dir = root
+            .join("Serveurs")
+            .join(id.to_string())
+            .join("Nova Lune")
+            .join("Marées");
+        // Another title already downloaded as "02 - PHARE.mp3".
+        s.book()
+            .index
+            .insert(dir.join("02 - PHARE.mp3"), fake.rref("other"));
+        let a = fake.track("c1", "Sel", "Marées", 1);
+        let b = fake.track("c2", "SEL", "Marées", 1);
+        let c = fake.track("c3", "Phare", "Marées", 2);
+        s.download_tracks(id, vec![a, b, c]);
+        let mut names: Vec<_> = s
+            .queued_destinations()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["01 - SEL (2).mp3", "01 - Sel.mp3", "02 - Phare (2).mp3"]
+        );
+        fake.hold_download.store(false, SeqCst);
+        wait_for(&mut s, |s| s.downloads.is_empty());
+    }
+
+    #[test]
+    fn server_covers_are_dropped_when_leaving_the_server_pages() {
+        let (mut s, _fake, id, _root) = setup();
+        s.open_remote(id.clone());
+        s.request_remote_cover(id.clone(), "c1".into());
+        s.request_remote_cover(id.clone(), "c2".into());
+        assert_eq!(s.remote_cover_count(), 2);
+        s.go(View::Albums);
+        assert_eq!(s.remote_cover_count(), 0);
+        // Answers still on their way are not kept either.
+        std::thread::sleep(Duration::from_millis(200));
+        s.drain();
+        assert_eq!(s.remote_cover_count(), 0);
+    }
+
+    #[test]
+    fn browse_button_in_settings_opens_the_server() {
+        let (mut s, _fake, id, _root) = setup();
+        s.view = View::Settings;
+        let mut rt = browser(s, (1120.0, 1800.0));
+        settle(&mut rt);
+        tap(&mut rt, &format!("sources/browse/{id}"));
+        assert_eq!(rt.state.view, View::Remote(id));
+    }
 }

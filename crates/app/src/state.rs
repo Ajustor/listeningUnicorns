@@ -4,16 +4,25 @@
 //! reports back through channels drained in [`poll`]; the UI never blocks.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use application::offline_path;
+use application::ports::music_source_port::MusicSourcePort;
+use application::usecases::download_usecase::{DownloadEvent, DownloadUseCase, JobId};
 use application::usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase};
 use domain::entities::player_state::{PlaybackStatus, RepeatMode};
+use domain::entities::source::{
+    RemoteAlbum, RemoteArtist, RemoteRef, RemoteTrack, SearchResults, Source, SourceId, SourceKind,
+};
 use domain::entities::track::{Track, TrackId};
+use infrastructure::persistence::download_index::DownloadIndex;
+use infrastructure::persistence::source_store::SourceStore;
+use infrastructure::remote::subsonic::SubsonicClient;
 use rune::{Image, ImageCache, TextEdit, Tx, Waker};
 
 use crate::folder_tree::{self, FolderNode};
@@ -27,6 +36,7 @@ use crate::update::{self, UpdateState};
 pub struct Services {
     pub player: Mutex<PlayerUseCase>,
     pub library: Arc<LibraryUseCase>,
+    pub downloads: Arc<DownloadUseCase>,
     pub default_dir: PathBuf,
 }
 
@@ -40,6 +50,193 @@ pub fn services() -> &'static Services {
     SERVICES
         .get()
         .expect("services installed before the UI starts")
+}
+
+/// The services, if they are installed (JNI callbacks must never panic).
+pub fn try_services() -> Option<&'static Services> {
+    SERVICES.get()
+}
+
+// ── Download events (from the queue's worker thread to the UI) ───────────────
+
+/// Where the queue's callback delivers its events: the running app's
+/// channel and bookkeeping. Filled by `setup`.
+static DOWNLOAD_SINK: Mutex<Option<(Sender<Msg>, SharedBook)>> = Mutex::new(None);
+/// Wakes the UI loop; filled by `setup`.
+static DOWNLOAD_WAKER: OnceLock<Waker> = OnceLock::new();
+
+/// The `DownloadUseCase` callback, on the thread that reports the event: does
+/// the bookkeeping, then hands the event to the UI and wakes it.
+pub fn download_event(event: DownloadEvent) {
+    let sink = DOWNLOAD_SINK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some((tx, book)) = sink {
+        let _ = tx.send(book_event(&book, event));
+    }
+    if let Some(wake) = DOWNLOAD_WAKER.get() {
+        wake();
+    }
+}
+
+/// Download bookkeeping done where the queue reports (its worker thread),
+/// not in the UI's poll: Android does not run the poll while the app is in
+/// the background, and the downloads go on there.
+pub(crate) struct Book {
+    pub(crate) index: DownloadIndex,
+    /// Jobs queued and not settled, oldest first: (id, title).
+    pub(crate) pending: Vec<(JobId, String)>,
+    /// Jobs queued / settled since the queue was last idle (the foreground
+    /// notification's "n/total").
+    pub(crate) total: u32,
+    pub(crate) done: u32,
+    /// Sources deleted while their downloads were on the way: what still
+    /// lands for them is deleted.
+    removed: HashSet<SourceId>,
+}
+
+pub(crate) type SharedBook = Arc<Mutex<Book>>;
+
+impl Book {
+    fn new(index: DownloadIndex) -> Self {
+        Self {
+            index,
+            pending: Vec::new(),
+            total: 0,
+            done: 0,
+            removed: HashSet::new(),
+        }
+    }
+}
+
+fn lock_book(book: &Mutex<Book>) -> MutexGuard<'_, Book> {
+    book.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What became of a finished download.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Landed {
+    /// In the library and the download index.
+    Indexed,
+    /// Its source was deleted meanwhile: the file is gone.
+    Dropped,
+    /// On disk, but it could not be read.
+    Failed(String),
+}
+
+/// Applies a queue event to the bookkeeping (index, notification) and
+/// returns what the UI is told. Platform calls are made without the lock.
+fn book_event(book: &Mutex<Book>, event: DownloadEvent) -> Msg {
+    match event {
+        DownloadEvent::Queued { id, ref title } => {
+            let (first, done, total) = {
+                let mut b = lock_book(book);
+                let first = b.total == 0;
+                b.total += 1;
+                b.pending.push((id, title.clone()));
+                (first, b.done, b.total)
+            };
+            if first {
+                platform::downloads_started();
+            }
+            platform::downloads_progress(done, total, title);
+            Msg::Download(event)
+        }
+        DownloadEvent::Finished { id, path, r#ref } => {
+            settle_book(book, id);
+            let landed = land(book, &path, r#ref);
+            Msg::Landed { id, landed }
+        }
+        DownloadEvent::Failed { id, .. } | DownloadEvent::Cancelled { id } => {
+            settle_book(book, id);
+            Msg::Download(event)
+        }
+        DownloadEvent::Idle => {
+            // Idle can come after a new job was queued: stop only when none is left.
+            let stop = {
+                let mut b = lock_book(book);
+                let stop = b.pending.is_empty();
+                if stop {
+                    b.total = 0;
+                    b.done = 0;
+                }
+                stop
+            };
+            if stop {
+                platform::downloads_stopped();
+            }
+            Msg::Download(event)
+        }
+        DownloadEvent::Progress { .. } => Msg::Download(event),
+    }
+}
+
+/// A job is over: reports the batch's progress (the next job's title, or
+/// this one's when none is left).
+fn settle_book(book: &Mutex<Book>, id: JobId) {
+    let (done, total, title) = {
+        let mut b = lock_book(book);
+        let Some(i) = b.pending.iter().position(|(j, _)| *j == id) else {
+            return;
+        };
+        let (_, title) = b.pending.remove(i);
+        b.done += 1;
+        let current = b.pending.first().map_or(title, |(_, t)| t.clone());
+        (b.done, b.total, current)
+    };
+    platform::downloads_progress(done, total, &title);
+}
+
+/// Reads a downloaded file into the library and the download index, unless
+/// its source was deleted meanwhile (then the file is deleted).
+fn land(book: &Mutex<Book>, path: &Path, r#ref: RemoteRef) -> Landed {
+    let library = services().library.clone();
+    let removed = |b: &Book| b.removed.contains(&r#ref.source);
+    if removed(&lock_book(book)) {
+        let _ = library.remove_file(path);
+        return Landed::Dropped;
+    }
+    let indexed = library.index_file(path);
+    let mut b = lock_book(book);
+    if removed(&b) {
+        drop(b);
+        let _ = library.remove_file(path);
+        return Landed::Dropped;
+    }
+    match indexed {
+        Ok(_) => {
+            b.index.insert(path.to_path_buf(), r#ref);
+            let _ = b.index.save();
+            Landed::Indexed
+        }
+        Err(e) => Landed::Failed(e.to_string()),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DownloadState {
+    Waiting,
+    Running,
+}
+
+/// One line of the downloads panel.
+#[derive(Clone, Debug)]
+pub struct DownloadRow {
+    pub id: JobId,
+    pub title: String,
+    pub done: u64,
+    pub total: Option<u64>,
+    pub state: DownloadState,
+}
+
+impl DownloadRow {
+    /// Whole percent, when the size is known.
+    pub fn percent(&self) -> Option<u64> {
+        self.total
+            .filter(|&t| t > 0)
+            .map(|t| (self.done.min(t) * 100 / t).min(100))
+    }
 }
 
 // ── Library model ────────────────────────────────────────────────────────────
@@ -106,6 +303,12 @@ pub enum View {
     Artist(usize),
     /// A folder of the library, shown as an album of sub-albums.
     Folder(usize),
+    /// A server's artists and search. Not a root: Back follows `history`.
+    Remote(SourceId),
+    /// The albums of one artist of a server.
+    RemoteArtist(SourceId, RemoteRef),
+    /// The titles of one album of a server.
+    RemoteAlbum(SourceId, RemoteRef),
 }
 
 impl View {
@@ -113,6 +316,14 @@ impl View {
         matches!(
             self,
             View::Tracks | View::Albums | View::Artists | View::Settings
+        )
+    }
+
+    /// A page of a server (what `App::remote` describes).
+    pub fn is_remote(&self) -> bool {
+        matches!(
+            self,
+            View::Remote(_) | View::RemoteArtist(..) | View::RemoteAlbum(..)
         )
     }
 }
@@ -169,16 +380,191 @@ pub enum Cover {
     Ready(Image),
 }
 
+/// The add / edit form of a source. The password is never prefilled and never
+/// printed (see the hand-written `Debug`).
+pub struct SourceForm {
+    pub editing: Option<SourceId>,
+    pub name: TextEdit,
+    pub url: TextEdit,
+    pub user: TextEdit,
+    pub password: TextEdit,
+    pub testing: bool,
+    pub result: Option<Result<(), String>>,
+    /// Identifies this opening of the form: a late test result for another one is ignored.
+    generation: u64,
+    /// Scheme, host and port of the stored URL when editing.
+    stored_origin: Option<String>,
+}
+
+/// `scheme://host:port` of a URL, lower-cased (the path is dropped).
+fn origin(url: &str) -> String {
+    let url = url.trim().to_ascii_lowercase();
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", &url));
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    format!("{scheme}://{host}")
+}
+
+impl SourceForm {
+    fn new(editing: Option<&Source>, generation: u64) -> Self {
+        let text =
+            |f: fn(&Source) -> &String| TextEdit::new(editing.map(f).cloned().unwrap_or_default());
+        Self {
+            editing: editing.map(|s| s.id.clone()),
+            name: text(|s| &s.name),
+            url: text(|s| &s.base_url),
+            user: text(|s| &s.user),
+            password: TextEdit::new("").secure(),
+            testing: false,
+            result: None,
+            generation,
+            stored_origin: editing.map(|s| origin(&s.base_url)),
+        }
+    }
+
+    /// The stored password may only be reused for the server it was saved for:
+    /// a new host needs the password typed again.
+    fn password_required(&self) -> bool {
+        match &self.stored_origin {
+            None => true,
+            Some(stored) => *stored != origin(&self.url.text),
+        }
+    }
+
+    /// The URL as typed, without spaces or a trailing slash.
+    pub fn clean_url(&self) -> String {
+        self.url.text.trim().trim_end_matches('/').to_string()
+    }
+
+    pub fn is_cleartext(&self) -> bool {
+        self.url
+            .text
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("http://")
+    }
+
+    /// Why the URL cannot be used, if it cannot.
+    fn url_error(&self) -> Option<&'static str> {
+        let url = self.clean_url().to_ascii_lowercase();
+        let Some(rest) = ["http://", "https://"]
+            .iter()
+            .find_map(|p| url.strip_prefix(p))
+            .filter(|rest| !rest.is_empty())
+        else {
+            return Some("Adresse invalide");
+        };
+        // user:password@host would put a secret in the stored, shown URL.
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.contains('@') {
+            return Some("Adresse invalide : retire l'identifiant de l'adresse");
+        }
+        None
+    }
+}
+
+impl std::fmt::Debug for SourceForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceForm")
+            .field("editing", &self.editing)
+            .field("name", &self.name.text)
+            .field("url", &self.url.text)
+            .field("user", &self.user.text)
+            .field("password", &"…")
+            .field("testing", &self.testing)
+            .field("result", &self.result)
+            .finish()
+    }
+}
+
+/// What the server pages show: filled from a background thread, so
+/// `loading` / `error` stand in for the lists until the answer is in.
+pub struct RemoteState {
+    pub loading: bool,
+    pub error: Option<String>,
+    pub artists: Vec<RemoteArtist>,
+    pub albums: Vec<RemoteAlbum>,
+    pub tracks: Vec<RemoteTrack>,
+    /// The search box of the server page.
+    pub query: TextEdit,
+}
+
+impl RemoteState {
+    fn new() -> Self {
+        Self {
+            loading: false,
+            error: None,
+            artists: Vec::new(),
+            albums: Vec::new(),
+            tracks: Vec::new(),
+            query: TextEdit::new(""),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.error = None;
+        self.artists.clear();
+        self.albums.clear();
+        self.tracks.clear();
+    }
+}
+
+/// An answer of the server for the page being shown.
+pub(crate) enum RemoteData {
+    Artists(Vec<RemoteArtist>),
+    Albums(Vec<RemoteAlbum>),
+    Tracks(Vec<RemoteTrack>),
+    Search(SearchResults),
+}
+
+/// A cover to fetch: its key, the client to ask and the server's cover id.
+type CoverRequest = (String, Arc<dyn MusicSourcePort>, String);
+
+/// A download planned but not started yet (held while a scan runs).
+struct Held {
+    source: Arc<dyn MusicSourcePort>,
+    track: RemoteTrack,
+    dest: PathBuf,
+}
+
+/// What "Tout télécharger" has to list on the server first.
+enum Fetch {
+    Album(RemoteRef),
+    Artist(RemoteRef),
+}
+
 pub struct Toast {
     pub id: u64,
     pub text: String,
     pub until: f64,
 }
 
-enum Msg {
-    Scanned(Result<(PathBuf, Vec<Track>), String>),
+pub(crate) enum Msg {
+    /// A scan ended: the library as it now is (`None`: unchanged) and what
+    /// went wrong, if anything (the downloads are indexed even then).
+    Scanned {
+        dir: PathBuf,
+        tracks: Option<Vec<Track>>,
+        error: Option<String>,
+    },
     Artwork(usize, Option<Vec<u8>>),
     Update(UpdateState),
+    Download(DownloadEvent),
+    /// Outcome of "Tester" in the source form.
+    SourceTested(u64, Result<(), String>),
+    /// The server's answer for the page of this generation (see `remote_gen`).
+    Remote(u64, Result<RemoteData, String>),
+    /// A cover fetched from a server (`None`: none or unreachable).
+    RemoteCover(String, Option<Vec<u8>>),
+    /// The titles "Tout télécharger" asked the server for.
+    Fetched(SourceId, Result<Vec<RemoteTrack>, String>),
+    /// The offline folder was resolved off the UI thread: go on with the downloads.
+    OfflineReady(PathBuf, SourceId, Vec<RemoteTrack>),
+    /// A download finished and was booked by the queue's worker (in place of
+    /// `Download(Finished)`).
+    Landed {
+        id: JobId,
+        landed: Landed,
+    },
 }
 
 // ── State ────────────────────────────────────────────────────────────────────
@@ -234,7 +620,44 @@ pub struct App {
     /// Headless preview scenes: the player state is faked, not read.
     pub demo: bool,
 
-    tx: Sender<Msg>,
+    /// Downloads in progress or waiting, oldest first.
+    pub downloads: Vec<DownloadRow>,
+    pub show_downloads: bool,
+    /// Download index and notification counters, shared with the queue's worker.
+    book: SharedBook,
+    /// No configuration folder: the settings live in memory (told once).
+    warn_config: bool,
+    pub sources: SourceStore,
+    pub source_form: Option<SourceForm>,
+    /// Counts form openings (see `SourceForm::generation`).
+    form_generation: u64,
+    /// A source being deleted that has downloaded files: (source, file count).
+    pub pending_source_delete: Option<(SourceId, usize)>,
+    /// What the server pages show.
+    pub remote: RemoteState,
+    /// Counts the server pages asked for: an older answer is dropped.
+    remote_gen: u64,
+    /// Covers of the server pages, by `source/cover id`.
+    remote_covers: HashMap<String, Cover>,
+    remote_art_tx: Option<Sender<CoverRequest>>,
+    /// Downloaded files the user is asked to confirm deleting.
+    pending_remote_delete: Option<Vec<PathBuf>>,
+    /// Where the downloads go (`platform::offline_root` when unset).
+    offline_dir: Option<PathBuf>,
+    /// A stand-in for the server clients (previews and tests).
+    client_override: Option<Arc<dyn MusicSourcePort>>,
+    /// The queue the downloads go to.
+    queue: Arc<DownloadUseCase>,
+    /// Jobs handed to the queue and not settled: destination and origin.
+    inflight: HashMap<JobId, (PathBuf, RemoteRef)>,
+    /// Jobs kept back while a scan runs.
+    held: Vec<Held>,
+    /// Titles finished since the queue was last idle (one toast per batch).
+    batch: Vec<String>,
+    /// A rescan was asked for while downloads were running.
+    scan_deferred: bool,
+
+    pub(crate) tx: Sender<Msg>,
     rx: Receiver<Msg>,
     art_tx: Option<Sender<(usize, TrackId)>>,
     waker: Option<Waker>,
@@ -252,6 +675,26 @@ impl Default for App {
 
 impl App {
     pub fn new() -> Self {
+        let dir = setting_file("sources.json").and_then(|f| f.parent().map(Path::to_path_buf));
+        Self::new_with_config(dir)
+    }
+
+    /// `new` with an explicit configuration folder (sources, secrets, download
+    /// index): tests use a temporary one.
+    pub fn new_with_config_dir(config: PathBuf) -> Self {
+        Self::new_with_config(Some(config))
+    }
+
+    /// Without a configuration folder the sources and the download index
+    /// stay in memory, and the user is told once.
+    pub(crate) fn new_with_config(config: Option<PathBuf>) -> Self {
+        let (index, sources) = match &config {
+            Some(dir) => (
+                DownloadIndex::load(dir.join("downloads.json")),
+                SourceStore::load(dir.clone()),
+            ),
+            None => (DownloadIndex::in_memory(), SourceStore::in_memory()),
+        };
         let (tx, rx) = channel();
         let dir = load_dir().unwrap_or_else(|| services().default_dir.clone());
         Self {
@@ -265,7 +708,9 @@ impl App {
             album_order: Vec::new(),
             folders: Vec::new(),
             artist_order: Vec::new(),
-            sort: load_setting("sort").and_then(|v| Sort::from_id(&v)).unwrap_or(Sort::Folders),
+            sort: load_setting("sort")
+                .and_then(|v| Sort::from_id(&v))
+                .unwrap_or(Sort::Folders),
             lib_root: dir.clone(),
             search: TextEdit::new(""),
             filter_cache: RefCell::new(None),
@@ -286,6 +731,26 @@ impl App {
             toasts: Vec::new(),
             next_toast: 0,
             demo: false,
+            downloads: Vec::new(),
+            show_downloads: false,
+            book: Arc::new(Mutex::new(Book::new(index))),
+            warn_config: config.is_none(),
+            sources,
+            source_form: None,
+            form_generation: 0,
+            pending_source_delete: None,
+            remote: RemoteState::new(),
+            remote_gen: 0,
+            remote_covers: HashMap::new(),
+            remote_art_tx: None,
+            pending_remote_delete: None,
+            offline_dir: None,
+            client_override: None,
+            queue: services().downloads.clone(),
+            inflight: HashMap::new(),
+            held: Vec::new(),
+            batch: Vec::new(),
+            scan_deferred: false,
             update: UpdateState::Idle,
             update_dismissed: false,
             tx,
@@ -353,7 +818,10 @@ impl App {
             .filter(|&f| {
                 q.is_empty()
                     || normalize(&self.folders[f].name).contains(&q)
-                    || self.folders[f].all.iter().any(|&t| self.haystack[t].contains(&q))
+                    || self.folders[f]
+                        .all
+                        .iter()
+                        .any(|&t| self.haystack[t].contains(&q))
             })
             .collect()
     }
@@ -433,11 +901,17 @@ impl App {
         } else {
             self.history.push(self.view.clone());
         }
+        if matches!(view, View::Remote(_)) {
+            // A fresh visit to a server starts without the previous search.
+            self.remote.query.clear();
+        }
         self.view = view;
+        self.on_view_changed();
     }
 
     pub fn back(&mut self) {
         self.view = self.history.pop().unwrap_or(View::Albums);
+        self.on_view_changed();
     }
 
     pub fn play_list(&mut self, list: &[usize], index: usize) {
@@ -534,6 +1008,16 @@ impl App {
         self.request_current_cover();
     }
 
+    /// Applies what the background threads reported (see [`poll`]).
+    pub(crate) fn drain(&mut self) -> bool {
+        // Here rather than in `setup`: the clock is running by now.
+        let warned = std::mem::take(&mut self.warn_config);
+        if warned {
+            self.toast("Réglages non enregistrés : dossier de l'app introuvable");
+        }
+        drain_messages(self) || warned
+    }
+
     pub fn toast(&mut self, text: impl Into<String>) {
         self.next_toast += 1;
         self.toasts.push(Toast {
@@ -547,32 +1031,862 @@ impl App {
         }
     }
 
+    /// Rescan asked by the user.
     pub fn scan(&mut self) {
+        self.request_scan(true);
+    }
+
+    /// Rescan started by the app itself (launch, permission granted).
+    pub(crate) fn scan_quiet(&mut self) {
+        self.request_scan(false);
+    }
+
+    /// Downloads are running or about to: their `.part` files are live.
+    fn downloads_busy(&self) -> bool {
+        !self.downloads.is_empty() || !self.held.is_empty() || self.queue.pending() > 0
+    }
+
+    /// A scan removes the interrupted downloads (`*.part`) of the offline
+    /// folder, so it waits until the queue is idle.
+    fn request_scan(&mut self, explicit: bool) {
         if self.scanning {
+            // Asked for again (permission granted meanwhile…): once more after it.
+            self.scan_deferred = true;
             return;
         }
+        if self.downloads_busy() {
+            self.scan_deferred = true;
+            if explicit {
+                self.toast("Analyse reportée : téléchargements en cours");
+            }
+            return;
+        }
+        self.scan_deferred = false;
+        self.start_scan();
+    }
+
+    fn run_deferred_scan(&mut self) {
+        if self.scan_deferred && !self.scanning && !self.downloads_busy() {
+            self.scan_deferred = false;
+            self.start_scan();
+        }
+    }
+
+    fn start_scan(&mut self) {
         let dir = PathBuf::from(self.music_dir.text.trim());
         self.scanning = true;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         let library = services().library.clone();
+        let offline = self.offline_dir.clone();
         std::thread::spawn(move || {
-            let res = library
-                .scan_and_index(&dir)
-                .and_then(|_| library.get_all_tracks())
-                .map(|t| (dir, t))
-                .map_err(|e| e.to_string());
-            let _ = tx.send(Msg::Scanned(res));
+            // Resolved here, off the UI thread (JNI and disk on Android).
+            let offline = offline.unwrap_or_else(crate::platform::offline_root);
+            // The downloads are indexed even when the music folder cannot be read.
+            let error = library
+                .scan_and_index_roots(&dir, &[offline])
+                .err()
+                .map(|e| e.to_string());
+            let tracks = library.get_all_tracks().ok();
+            let _ = tx.send(Msg::Scanned { dir, tracks, error });
             if let Some(w) = waker {
                 w();
             }
         });
     }
 
+    // ── Downloads ─────────────────────────────────────────────────────────────
+
+    /// Applies a queue event to the screen (the bookkeeping was done by the
+    /// queue's worker, see `book_event`). Returns whether the screen needs a
+    /// redraw (progress is only worth one when the percentage moves).
+    pub(crate) fn on_download(&mut self, event: DownloadEvent) -> bool {
+        match event {
+            DownloadEvent::Queued { id, title } => {
+                if !self.downloads.iter().any(|r| r.id == id) {
+                    self.downloads.push(DownloadRow {
+                        id,
+                        title,
+                        done: 0,
+                        total: None,
+                        state: DownloadState::Waiting,
+                    });
+                }
+                true
+            }
+            DownloadEvent::Progress { id, done, total } => {
+                let Some(row) = self.downloads.iter_mut().find(|r| r.id == id) else {
+                    return false;
+                };
+                let before = (row.state, row.percent());
+                row.state = DownloadState::Running;
+                row.done = done;
+                row.total = total;
+                before != (row.state, row.percent())
+            }
+            // The worker sends `Msg::Landed` instead; taken as booked.
+            DownloadEvent::Finished { id, .. } => {
+                self.on_landed(id, Landed::Indexed);
+                true
+            }
+            DownloadEvent::Failed { id, title, error } => {
+                self.inflight.remove(&id);
+                self.take_row(id);
+                self.toast(format!("Échec : {title} ({error})"));
+                true
+            }
+            DownloadEvent::Cancelled { id } => {
+                self.inflight.remove(&id);
+                self.take_row(id);
+                true
+            }
+            DownloadEvent::Idle => {
+                // A job queued meanwhile: the batch goes on.
+                if !self.downloads.is_empty() {
+                    return false;
+                }
+                match self.batch.len() {
+                    0 => {}
+                    1 => self.toast(format!("Téléchargé : {}", self.batch[0])),
+                    n => self.toast(format!("{n} titres téléchargés")),
+                }
+                self.batch.clear();
+                self.run_deferred_scan();
+                true
+            }
+        }
+    }
+
+    fn take_row(&mut self, id: JobId) -> Option<String> {
+        let i = self.downloads.iter().position(|r| r.id == id)?;
+        Some(self.downloads.remove(i).title)
+    }
+
+    /// A download was booked by the worker: show it.
+    fn on_landed(&mut self, id: JobId, landed: Landed) {
+        // The file is on disk and in the index: it no longer needs a reservation.
+        self.inflight.remove(&id);
+        let title = self.take_row(id).unwrap_or_default();
+        match landed {
+            Landed::Dropped => return,
+            Landed::Failed(e) => self.toast(format!("Échec : {title} ({e})")),
+            Landed::Indexed => {}
+        }
+        self.batch.push(title);
+        if self.scanning {
+            // The running scan may have missed the file: scan again after it.
+            self.scan_deferred = true;
+        } else {
+            self.reload_library();
+        }
+    }
+
+    fn reload_library(&mut self) {
+        if let Ok(tracks) = services().library.get_all_tracks() {
+            self.set_library(tracks);
+        }
+    }
+
+    fn save_index(&self) {
+        if !self.demo {
+            let _ = self.book().index.save();
+        }
+    }
+
+    /// The download bookkeeping (index, notification counters).
+    pub(crate) fn book(&self) -> MutexGuard<'_, Book> {
+        lock_book(&self.book)
+    }
+
+    pub fn index_contains(&self, path: &Path) -> bool {
+        self.book().index.contains_path(path)
+    }
+
+    /// Deletes a downloaded file, its library entry and its index entry. A
+    /// file that is already gone is not an error. Only files of the offline
+    /// folder are deleted: a stray index entry only leaves the index.
+    pub fn delete_download(&mut self, path: &Path) {
+        let inside = self
+            .known_offline_dir()
+            .is_some_and(|root| is_inside(path, &root));
+        if !inside {
+            self.toast("Suppression refusée : fichier hors du dossier hors ligne");
+        } else if let Err(e) = services().library.remove_file(path) {
+            self.toast(format!("Suppression impossible : {e}"));
+            return;
+        }
+        self.book().index.remove(path);
+        self.save_index();
+        self.reload_library();
+    }
+
+    // ── Sources ───────────────────────────────────────────────────────────────
+
+    /// A client for the stored source, built from its password each call.
+    pub fn client(&self, id: &SourceId) -> Option<Arc<dyn MusicSourcePort>> {
+        if let Some(fake) = &self.client_override {
+            return Some(fake.clone());
+        }
+        let source = self.sources.sources().iter().find(|s| &s.id == id)?;
+        let secret = self.sources.secret(id)?;
+        Some(Arc::new(SubsonicClient::new(source, secret)))
+    }
+
+    /// Opens the form to add a source, or to edit `id`.
+    pub fn open_source_form(&mut self, id: Option<&SourceId>) {
+        let source = id.and_then(|id| self.sources.sources().iter().find(|s| &s.id == id));
+        self.form_generation += 1;
+        self.source_form = Some(SourceForm::new(source, self.form_generation));
+    }
+
+    pub fn close_source_form(&mut self) {
+        self.source_form = None;
+    }
+
+    /// Checks the form and stores the source. A failure is shown in the form.
+    pub fn save_source(&mut self) {
+        let Some(form) = &mut self.source_form else {
+            return;
+        };
+        let invalid = |msg: &str| Some(Err(msg.to_string()));
+        let name = form.name.text.trim().to_string();
+        let user = form.user.text.trim().to_string();
+        let password = form.password.text.clone();
+        form.result = if let Some(e) = form.url_error() {
+            invalid(e)
+        } else if name.is_empty() {
+            invalid("Nom requis")
+        } else if user.is_empty() {
+            invalid("Utilisateur requis")
+        } else if password.is_empty() && form.password_required() {
+            invalid("Mot de passe requis")
+        } else {
+            None
+        };
+        if form.result.is_some() {
+            return;
+        }
+        let source = Source {
+            id: form.editing.clone().unwrap_or_default(),
+            kind: SourceKind::Subsonic,
+            name,
+            base_url: form.clean_url(),
+            user,
+        };
+        let stored = if form.editing.is_some() {
+            let secret = (!password.is_empty()).then_some(password.as_str());
+            self.sources.update(source, secret)
+        } else {
+            self.sources.add(source, &password)
+        };
+        match stored {
+            Ok(()) => self.source_form = None,
+            Err(e) => {
+                if let Some(f) = &mut self.source_form {
+                    f.result = Some(Err(format!("Enregistrement impossible : {e}")));
+                }
+            }
+        }
+    }
+
+    /// Pings the server with the form's values, off the UI thread.
+    pub fn test_source(&mut self) {
+        let Some(form) = &mut self.source_form else {
+            return;
+        };
+        if form.testing {
+            return;
+        }
+        if let Some(e) = form.url_error() {
+            form.result = Some(Err(e.into()));
+            return;
+        }
+        if form.password.text.is_empty() && form.password_required() {
+            form.result = Some(Err("Mot de passe requis".into()));
+            return;
+        }
+        // An empty password while editing the same server means "the stored one".
+        let generation = form.generation;
+        let mut password = form.password.text.clone();
+        if password.is_empty()
+            && let Some(id) = &form.editing
+        {
+            password = self.sources.secret(id).unwrap_or_default();
+        }
+        let source = Source {
+            id: form.editing.clone().unwrap_or_default(),
+            kind: SourceKind::Subsonic,
+            name: form.name.text.trim().to_string(),
+            base_url: form.clean_url(),
+            user: form.user.text.trim().to_string(),
+        };
+        form.testing = true;
+        form.result = None;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let result = SubsonicClient::new(&source, password)
+                .ping()
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::SourceTested(generation, result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// "Supprimer" on a source: asks what to do with its downloaded files, or
+    /// deletes it right away when there are none.
+    pub fn ask_delete_source(&mut self, id: &SourceId) {
+        let n = self.book().index.paths_of_source(id).len();
+        if n == 0 {
+            self.remove_source(id);
+        } else {
+            self.pending_source_delete = Some((id.clone(), n));
+        }
+    }
+
+    pub fn cancel_delete_source(&mut self) {
+        self.pending_source_delete = None;
+    }
+
+    /// Answers the deletion question: delete the downloaded files too, or keep
+    /// them in the library (they only leave the download index).
+    pub fn confirm_delete_source(&mut self, delete_files: bool) {
+        let Some((id, _)) = self.pending_source_delete.take() else {
+            return;
+        };
+        let paths = self.book().index.paths_of_source(&id);
+        if delete_files {
+            for path in &paths {
+                self.delete_download(path);
+            }
+        } else {
+            for path in &paths {
+                self.book().index.remove(path);
+            }
+            self.save_index();
+        }
+        self.remove_source(&id);
+    }
+
+    fn remove_source(&mut self, id: &SourceId) {
+        if let Err(e) = self.sources.remove(id) {
+            self.toast(format!("Suppression impossible : {e}"));
+            return;
+        }
+        // Its downloads stop; what still lands is deleted (see `land`).
+        self.book().removed.insert(id.clone());
+        let jobs: Vec<JobId> = self
+            .inflight
+            .iter()
+            .filter(|(_, (_, r))| &r.source == id)
+            .map(|(&job, _)| job)
+            .collect();
+        for job in jobs {
+            self.queue.cancel(job);
+        }
+        self.held.retain(|h| &h.track.r#ref.source != id);
+        if matches!(&self.view, View::Remote(s) | View::RemoteArtist(s, _) | View::RemoteAlbum(s, _) if s == id)
+        {
+            self.go(View::Albums);
+        }
+    }
+
+    // ── Browsing and downloading from a server ────────────────────────────────
+
+    /// Opens the artists page of a stored server.
+    pub fn open_remote(&mut self, id: SourceId) {
+        self.go(View::Remote(id));
+    }
+
+    /// The "Serveurs" button of the albums pages: the only server, or the
+    /// settings where they are listed.
+    pub fn open_servers(&mut self) {
+        match self.sources.sources() {
+            [] => {}
+            [only] => {
+                let id = only.id.clone();
+                self.open_remote(id);
+            }
+            _ => {
+                self.go(View::Settings);
+                self.toast("Choisis un serveur dans les sources");
+            }
+        }
+    }
+
+    /// The view changed: a server page loads its content, any other page
+    /// drops the answers still on their way.
+    fn on_view_changed(&mut self) {
+        if self.view.is_remote() {
+            self.load_remote();
+        } else {
+            self.remote_gen += 1;
+            self.remote.loading = false;
+            self.remote.clear();
+            // Decoded covers are large: they are fetched again on the next visit.
+            self.remote_covers.clear();
+        }
+    }
+
+    /// Asks the server for what the current page shows, off the UI thread.
+    pub fn load_remote(&mut self) {
+        enum Req {
+            Artists,
+            Search(String),
+            Albums(RemoteRef),
+            Tracks(RemoteRef),
+        }
+        self.remote_gen += 1;
+        let generation = self.remote_gen;
+        self.remote.clear();
+        let (source, req) = match &self.view {
+            View::Remote(id) => {
+                let q = self.remote.query.text.trim().to_string();
+                let req = if q.is_empty() {
+                    Req::Artists
+                } else {
+                    Req::Search(q)
+                };
+                (id.clone(), req)
+            }
+            View::RemoteArtist(id, r) => (id.clone(), Req::Albums(r.clone())),
+            View::RemoteAlbum(id, r) => (id.clone(), Req::Tracks(r.clone())),
+            _ => {
+                self.remote.loading = false;
+                return;
+            }
+        };
+        let Some(client) = self.client(&source) else {
+            self.remote.loading = false;
+            self.remote.error = Some("Serveur introuvable".into());
+            return;
+        };
+        self.remote.loading = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let result = match req {
+                Req::Artists => client.artists().map(RemoteData::Artists),
+                Req::Search(q) => client.search(&q).map(RemoteData::Search),
+                Req::Albums(r) => client.artist_albums(&r).map(RemoteData::Albums),
+                Req::Tracks(r) => client.album_tracks(&r).map(RemoteData::Tracks),
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Remote(generation, result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    fn on_remote(&mut self, result: Result<RemoteData, String>) {
+        self.remote.loading = false;
+        match result {
+            Ok(RemoteData::Artists(a)) => self.remote.artists = a,
+            Ok(RemoteData::Albums(a)) => self.remote.albums = a,
+            Ok(RemoteData::Tracks(t)) => self.remote.tracks = t,
+            Ok(RemoteData::Search(r)) => {
+                self.remote.artists = r.artists;
+                self.remote.albums = r.albums;
+                self.remote.tracks = r.tracks;
+            }
+            Err(e) => self.remote.error = Some(format!("Chargement impossible : {e}")),
+        }
+    }
+
+    /// Searches the server with the page's search box (Entrée).
+    pub fn search_remote(&mut self) {
+        if matches!(self.view, View::Remote(_)) {
+            self.load_remote();
+        }
+    }
+
+    pub fn clear_remote_search(&mut self) {
+        self.remote.query.clear();
+        self.search_remote();
+    }
+
+    /// Is this title already on the device?
+    pub fn downloaded(&self, r: &RemoteRef) -> bool {
+        self.book().index.contains_ref(r).is_some()
+    }
+
+    /// The offline folder, when it is known without any work (see `download_tracks`).
+    fn known_offline_dir(&self) -> Option<PathBuf> {
+        self.offline_dir
+            .clone()
+            .or_else(|| platform::offline_root_if_resolved().map(Path::to_path_buf))
+    }
+
+    /// Queues the titles that are not on the device yet. Their destinations
+    /// are chosen here; the queue starts them once no scan is running.
+    pub fn download_tracks(&mut self, source: SourceId, tracks: Vec<RemoteTrack>) {
+        match self.known_offline_dir() {
+            Some(root) => self.queue_tracks(&root, source, tracks),
+            None => {
+                // The folder is resolved on a thread (JNI and disk on Android).
+                let tx = self.tx.clone();
+                let waker = self.waker.clone();
+                std::thread::spawn(move || {
+                    let root = platform::offline_root();
+                    let _ = tx.send(Msg::OfflineReady(root, source, tracks));
+                    if let Some(w) = waker {
+                        w();
+                    }
+                });
+            }
+        }
+    }
+
+    fn queue_tracks(&mut self, root: &Path, source: SourceId, tracks: Vec<RemoteTrack>) {
+        let Some(client) = self.client(&source) else {
+            self.toast("Serveur introuvable");
+            return;
+        };
+        // What is queued or held counts as taken: two titles whose names
+        // collapse to the same file must not share a destination. Names are
+        // compared ignoring case (Android storage, macOS and Windows do).
+        let book = self.book.clone();
+        let book = lock_book(&book);
+        let mut taken: HashSet<String> = self
+            .queued_destinations()
+            .iter()
+            .map(|p| path_case_key(p))
+            .chain(book.index.paths().map(path_case_key))
+            .collect();
+        let mut known: HashSet<RemoteRef> = self
+            .inflight
+            .values()
+            .map(|(_, r)| r.clone())
+            .chain(self.held.iter().map(|h| h.track.r#ref.clone()))
+            .collect();
+        let mut planned = Vec::new();
+        for track in tracks {
+            if book.index.contains_ref(&track.r#ref).is_some() || !known.insert(track.r#ref.clone())
+            {
+                continue;
+            }
+            let dest = offline_path::track_path(root, &track, &|p| {
+                p.exists() || taken.contains(&path_case_key(p))
+            });
+            taken.insert(path_case_key(&dest));
+            planned.push(Held {
+                source: client.clone(),
+                track,
+                dest,
+            });
+        }
+        drop(book);
+        if planned.is_empty() {
+            self.toast("Déjà téléchargé");
+        } else if self.scanning {
+            // A scan deletes the `.part` files of the offline folder: wait for it.
+            self.held.extend(planned);
+            self.toast("Téléchargement dès la fin de l'analyse");
+        } else {
+            for job in planned {
+                self.start_download(job);
+            }
+        }
+    }
+
+    fn start_download(&mut self, job: Held) {
+        let r#ref = job.track.r#ref.clone();
+        let id = self.queue.enqueue(job.source, job.track, job.dest.clone());
+        self.inflight.insert(id, (job.dest, r#ref));
+    }
+
+    /// Starts the downloads held back by a scan, now finished.
+    fn flush_held(&mut self) {
+        if self.scanning {
+            return;
+        }
+        for job in std::mem::take(&mut self.held) {
+            self.start_download(job);
+        }
+    }
+
+    /// Destinations of the downloads queued, running or held.
+    pub(crate) fn queued_destinations(&self) -> Vec<PathBuf> {
+        self.inflight
+            .values()
+            .map(|(dest, _)| dest.clone())
+            .chain(self.held.iter().map(|h| h.dest.clone()))
+            .collect()
+    }
+
+    /// "Tout télécharger" on an album: its titles are listed first when the
+    /// page does not hold them.
+    pub fn download_album(&mut self, source: SourceId, album: RemoteRef) {
+        let on_page = matches!(&self.view, View::RemoteAlbum(_, r) if *r == album);
+        if on_page && !self.remote.loading && !self.remote.tracks.is_empty() {
+            let tracks = self.remote.tracks.clone();
+            self.download_tracks(source, tracks);
+        } else {
+            self.fetch_tracks(source, Fetch::Album(album));
+        }
+    }
+
+    /// "Tout télécharger" on an artist: every title of every album.
+    pub fn download_artist(&mut self, source: SourceId, artist: RemoteRef) {
+        self.fetch_tracks(source, Fetch::Artist(artist));
+    }
+
+    fn fetch_tracks(&mut self, source: SourceId, what: Fetch) {
+        let Some(client) = self.client(&source) else {
+            self.toast("Serveur introuvable");
+            return;
+        };
+        self.toast("Préparation du téléchargement…");
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let list = || -> Result<Vec<RemoteTrack>, domain::errors::SourceError> {
+                match &what {
+                    Fetch::Album(a) => client.album_tracks(a),
+                    Fetch::Artist(a) => {
+                        let mut all = Vec::new();
+                        for album in client.artist_albums(a)? {
+                            all.extend(client.album_tracks(&album.r#ref)?);
+                        }
+                        Ok(all)
+                    }
+                }
+            };
+            let result = list().map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Fetched(source, result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Asks before deleting the downloaded files of these titles.
+    pub fn ask_delete_remote(&mut self, refs: &[RemoteRef]) {
+        let book = self.book();
+        let paths: Vec<PathBuf> = refs
+            .iter()
+            .filter_map(|r| book.index.contains_ref(r).map(Path::to_path_buf))
+            .collect();
+        drop(book);
+        if !paths.is_empty() {
+            self.pending_remote_delete = Some(paths);
+        }
+    }
+
+    pub fn confirm_delete_remote(&mut self) {
+        for path in self.pending_remote_delete.take().unwrap_or_default() {
+            self.delete_download(&path);
+        }
+    }
+
+    pub fn cancel_delete_remote(&mut self) {
+        self.pending_remote_delete = None;
+    }
+
+    /// How many titles the open deletion question is about.
+    pub fn pending_delete_count(&self) -> Option<usize> {
+        self.pending_remote_delete.as_ref().map(Vec::len)
+    }
+
+    /// The cover of a server's album, once fetched (it is requested on first use).
+    pub fn remote_cover(&self, source: &SourceId, cover: &str) -> Option<&Image> {
+        let key = cover_key(source, cover);
+        match self.remote_covers.get(&key) {
+            Some(Cover::Ready(image)) => Some(image),
+            Some(_) => None,
+            None => {
+                PENDING_REMOTE_COVERS.with(|p| p.borrow_mut().push((source.clone(), cover.into())));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn request_remote_cover(&mut self, source: SourceId, cover: String) {
+        let key = cover_key(&source, &cover);
+        if self.remote_covers.contains_key(&key) {
+            return;
+        }
+        let Some(client) = self.client(&source) else {
+            return;
+        };
+        self.remote_covers.insert(key.clone(), Cover::Loading);
+        if self.remote_art_tx.is_none() {
+            self.remote_art_tx = Some(spawn_remote_art_worker(self.tx.clone(), self.waker.clone()));
+        }
+        let _ = self
+            .remote_art_tx
+            .as_ref()
+            .unwrap()
+            .send((key, client, cover));
+    }
+
+    /// Replaces the server clients (previews and tests).
+    pub fn set_client_override(&mut self, client: Arc<dyn MusicSourcePort>) {
+        self.client_override = Some(client);
+    }
+
+    /// Gives the app a download queue of its own, reporting to this app only.
+    #[cfg(test)]
+    pub(crate) fn use_private_queue(&mut self) {
+        let tx = self.tx.clone();
+        let book = self.book.clone();
+        self.queue = Arc::new(DownloadUseCase::new(Arc::new(move |e| {
+            let _ = tx.send(book_event(&book, e));
+        })));
+    }
+
+    /// What the queue's callback does with an event (worker side), without
+    /// the UI draining it.
+    #[cfg(test)]
+    pub(crate) fn worker_event(&self, event: DownloadEvent) {
+        let _ = self.tx.send(book_event(&self.book, event));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remote_cover_count(&self) -> usize {
+        self.remote_covers.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_offline_dir(&mut self, dir: PathBuf) {
+        self.offline_dir = Some(dir);
+    }
+
+    /// Preview scene: two servers and the add form, a test result shown.
+    pub fn demo_sources(&mut self) {
+        // A throwaway store: the preview must not touch the real sources.
+        let dir = std::env::temp_dir().join(format!("lu-demo-sources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        self.sources = SourceStore::load(dir);
+        for (name, url, user) in [
+            ("Maison", "https://musique.exemple.fr", "alice"),
+            ("Salon (NAS)", "http://192.168.1.20:4533", "alice"),
+        ] {
+            let _ = self.sources.add(
+                Source {
+                    id: SourceId::new(),
+                    kind: SourceKind::Subsonic,
+                    name: name.into(),
+                    base_url: url.into(),
+                    user: user.into(),
+                },
+                "demo",
+            );
+        }
+        self.open_source_form(None);
+        if let Some(f) = &mut self.source_form {
+            f.name = TextEdit::new("Bureau");
+            f.url = TextEdit::new("http://192.168.1.30:4533");
+            f.user = TextEdit::new("alice");
+            f.password = TextEdit::new("demo").secure();
+            f.result = Some(Ok(()));
+        }
+    }
+
+    /// Preview scene: an album of a server, some titles already downloaded.
+    pub fn demo_browse(&mut self) {
+        // Throwaway stores: the preview must not touch the real ones.
+        let dir = std::env::temp_dir().join(format!("lu-demo-browse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        self.sources = SourceStore::load(dir.clone());
+        self.book().index = DownloadIndex::load(dir.join("downloads.json"));
+        let id = SourceId::new();
+        let _ = self.sources.add(
+            Source {
+                id: id.clone(),
+                kind: SourceKind::Subsonic,
+                name: "Maison".into(),
+                base_url: "https://musique.exemple.fr".into(),
+                user: "alice".into(),
+            },
+            "demo",
+        );
+        self.client_override = Some(Arc::new(DemoSource));
+        let rref = |item: &str| RemoteRef {
+            source: id.clone(),
+            item: item.into(),
+        };
+        let titles = [
+            ("Sel", 214),
+            ("Phare", 187),
+            ("Écume", 241),
+            ("Ressac", 203),
+            ("Marée haute", 268),
+            ("Jusant", 175),
+        ];
+        self.remote.tracks = titles
+            .iter()
+            .enumerate()
+            .map(|(i, (title, secs))| RemoteTrack {
+                r#ref: rref(&format!("t{}", i + 1)),
+                title: (*title).into(),
+                artist: "Nova Lune".into(),
+                album: "Marées".into(),
+                track_number: Some(i as u32 + 1),
+                duration: Some(Duration::from_secs(*secs)),
+                size: None,
+                suffix: "mp3".into(),
+                cover: Some("al1".into()),
+            })
+            .collect();
+        for item in ["t1", "t2", "t5"] {
+            self.book()
+                .index
+                .insert(PathBuf::from(format!("/demo/{item}.mp3")), rref(item));
+        }
+        self.history = vec![
+            View::Albums,
+            View::Remote(id.clone()),
+            View::RemoteArtist(id.clone(), rref("ar1")),
+        ];
+        let album = rref("al1");
+        self.view = View::RemoteAlbum(id, album);
+    }
+
+    /// Preview scene: a few downloads in flight, the panel open.
+    pub fn demo_downloads(&mut self) {
+        let rows = [
+            (
+                "Chaleur",
+                3_400_000,
+                Some(8_000_000),
+                DownloadState::Running,
+            ),
+            ("Sable", 0, None, DownloadState::Waiting),
+            ("Oasis", 0, None, DownloadState::Waiting),
+        ];
+        self.downloads = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (title, done, total, state))| DownloadRow {
+                id: i as JobId,
+                title: title.into(),
+                done,
+                total,
+                state,
+            })
+            .collect();
+        self.show_downloads = true;
+    }
+
+    pub fn cancel_download(&mut self, id: JobId) {
+        self.queue.cancel(id);
+    }
+
+    pub fn cancel_all_downloads(&mut self) {
+        self.queue.cancel_all();
+    }
+
     /// Looks for a newer release in the background. `manual` reports the
     /// outcome even when there is nothing new.
     pub fn check_updates(&mut self, manual: bool) {
-        if matches!(self.update, UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Installed(_)) {
+        if matches!(
+            self.update,
+            UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Installed(_)
+        ) {
             return;
         }
         self.update = UpdateState::Checking;
@@ -660,11 +1974,22 @@ impl App {
             Sort::Title => order.sort_by_cached_key(|&i| natural(&tracks[i].title)),
             Sort::Artist => order.sort_by_cached_key(|&i| {
                 let t = &tracks[i];
-                (natural(&t.artist), t.year, natural(&t.album), t.track_number.unwrap_or(u32::MAX), natural(&t.title))
+                (
+                    natural(&t.artist),
+                    t.year,
+                    natural(&t.album),
+                    t.track_number.unwrap_or(u32::MAX),
+                    natural(&t.title),
+                )
             }),
             Sort::Album => order.sort_by_cached_key(|&i| {
                 let t = &tracks[i];
-                (natural(&t.album), natural(&t.artist), t.track_number.unwrap_or(u32::MAX), natural(&t.title))
+                (
+                    natural(&t.album),
+                    natural(&t.artist),
+                    t.track_number.unwrap_or(u32::MAX),
+                    natural(&t.title),
+                )
             }),
         }
         // Rank of each track in that order: albums and artists follow it.
@@ -672,18 +1997,32 @@ impl App {
         for (r, &i) in order.iter().enumerate() {
             rank[i] = r;
         }
-        let first = |a: &Album| a.tracks.iter().map(|&t| rank[t]).min().unwrap_or(usize::MAX);
+        let first = |a: &Album| {
+            a.tracks
+                .iter()
+                .map(|&t| rank[t])
+                .min()
+                .unwrap_or(usize::MAX)
+        };
         let mut album_order: Vec<usize> = (0..self.albums.len()).collect();
         match self.sort {
             Sort::Folders | Sort::Artist => album_order.sort_by_key(|&a| first(&self.albums[a])),
-            Sort::Title | Sort::Album => {
-                album_order.sort_by_cached_key(|&a| (natural(&self.albums[a].title), natural(&self.albums[a].artist)))
-            }
+            Sort::Title | Sort::Album => album_order.sort_by_cached_key(|&a| {
+                (
+                    natural(&self.albums[a].title),
+                    natural(&self.albums[a].artist),
+                )
+            }),
         }
         let mut artist_order: Vec<usize> = (0..self.artists.len()).collect();
         if self.sort == Sort::Folders {
             artist_order.sort_by_key(|&ar| {
-                self.artists[ar].albums.iter().map(|&a| first(&self.albums[a])).min().unwrap_or(usize::MAX)
+                self.artists[ar]
+                    .albums
+                    .iter()
+                    .map(|&a| first(&self.albums[a]))
+                    .min()
+                    .unwrap_or(usize::MAX)
             });
         }
         self.order = order;
@@ -782,7 +2121,11 @@ impl App {
         self.albums = albums;
         self.folders = folder_tree::build(
             &self.lib_root,
-            self.tracks.iter().enumerate().map(|(i, t)| (i, t.path.as_path())),
+            crate::platform::offline_root_if_resolved(),
+            self.tracks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (i, t.path.as_path())),
         );
 
         let mut artists: Vec<Artist> = Vec::new();
@@ -808,7 +2151,8 @@ impl App {
         if !matches!(
             self.view,
             View::Tracks | View::Albums | View::Artists | View::Settings
-        ) {
+        ) && !self.view.is_remote()
+        {
             self.view = View::Albums;
             self.history.clear();
         }
@@ -844,6 +2188,29 @@ impl App {
 
 thread_local! {
     static PENDING_COVERS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static PENDING_REMOTE_COVERS: RefCell<Vec<(SourceId, String)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn cover_key(source: &SourceId, cover: &str) -> String {
+    format!("{source}/{cover}")
+}
+
+/// Fetches the covers of a server one after the other.
+fn spawn_remote_art_worker(tx: Sender<Msg>, waker: Option<Waker>) -> Sender<CoverRequest> {
+    let (req_tx, req_rx) = channel::<CoverRequest>();
+    std::thread::spawn(move || {
+        while let Ok((key, client, cover)) = req_rx.recv() {
+            let art = client.cover(&cover, 320).ok();
+            if tx.send(Msg::RemoteCover(key, art)).is_err() {
+                break;
+            }
+            if let Some(w) = &waker {
+                w();
+            }
+        }
+    });
+    req_tx
 }
 
 fn spawn_artwork_worker(tx: Sender<Msg>, waker: Option<Waker>) -> Sender<(usize, TrackId)> {
@@ -866,6 +2233,106 @@ fn spawn_artwork_worker(tx: Sender<Msg>, waker: Option<Waker>) -> Sender<(usize,
 /// The app icon (`scripts/draw-icon.py`).
 const LOGO_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 
+/// Applies what the background threads reported. Returns whether something on
+/// screen changed.
+fn drain_messages(s: &mut App) -> bool {
+    let mut changed = false;
+    while let Ok(msg) = s.rx.try_recv() {
+        let mut redraw = true;
+        match msg {
+            Msg::Scanned { dir, tracks, error } => {
+                s.scanning = false;
+                let first = !s.loaded;
+                s.loaded = true;
+                if let Some(tracks) = tracks {
+                    let n = tracks.len();
+                    s.lib_root = dir.clone();
+                    s.set_library(tracks);
+                    if error.is_none() {
+                        save_dir(&dir);
+                        if !first || n > 0 {
+                            s.toast(format!(
+                                "{n} titre{} dans la bibliothèque",
+                                if n > 1 { "s" } else { "" }
+                            ));
+                        }
+                    }
+                }
+                // Before the permission is answered the music folder is expected to fail.
+                if let Some(e) = error
+                    && (!first || s.access == Access::Granted)
+                {
+                    s.toast(e);
+                }
+                s.flush_held();
+                s.run_deferred_scan();
+            }
+            Msg::Artwork(album, Some(bytes)) => {
+                if let Some(images) = &s.images {
+                    let image = images.load_scaled(bytes, 320.0, 2.0);
+                    s.covers.insert(album, Cover::Decoding(image));
+                }
+            }
+            Msg::Artwork(album, None) => {
+                s.covers.insert(album, Cover::Missing);
+            }
+            Msg::Update(state) => {
+                match &state {
+                    UpdateState::Installed(r) if update::SELF_REPLACE => s.toast(format!(
+                        "Version {} installée : redémarre pour l'utiliser",
+                        r.version
+                    )),
+                    UpdateState::Failed(e) => s.toast(format!("Mise à jour : {e}")),
+                    _ => {}
+                }
+                s.update = state;
+            }
+            Msg::Download(event) => {
+                // Progress that does not move the percentage is not a redraw.
+                redraw = s.on_download(event);
+            }
+            Msg::SourceTested(generation, result) => {
+                if let Some(f) = &mut s.source_form
+                    && f.generation == generation
+                    && f.testing
+                {
+                    f.testing = false;
+                    f.result = Some(result);
+                }
+            }
+            Msg::Landed { id, landed } => s.on_landed(id, landed),
+            Msg::Remote(generation, result) => {
+                // The user moved on: this answer belongs to another page.
+                if generation != s.remote_gen {
+                    redraw = false;
+                } else {
+                    s.on_remote(result);
+                }
+            }
+            // Left the server pages meanwhile: the cover is not kept.
+            Msg::RemoteCover(..) if !s.view.is_remote() => redraw = false,
+            Msg::RemoteCover(key, bytes) => match (bytes, &s.images) {
+                (Some(bytes), Some(images)) => {
+                    let image = images.load_scaled(bytes, 320.0, 2.0);
+                    s.remote_covers.insert(key, Cover::Decoding(image));
+                }
+                (None, _) => {
+                    s.remote_covers.insert(key, Cover::Missing);
+                }
+                (Some(_), None) => redraw = false,
+            },
+            Msg::Fetched(source, result) => match result {
+                Ok(tracks) if tracks.is_empty() => s.toast("Rien à télécharger"),
+                Ok(tracks) => s.download_tracks(source, tracks),
+                Err(e) => s.toast(format!("Téléchargement impossible : {e}")),
+            },
+            Msg::OfflineReady(root, source, tracks) => s.queue_tracks(&root, source, tracks),
+        }
+        changed |= redraw;
+    }
+    changed
+}
+
 // ── Runtime hooks ────────────────────────────────────────────────────────────
 
 pub fn setup(s: &mut App, waker: Waker) {
@@ -878,6 +2345,8 @@ pub fn setup(s: &mut App, waker: Waker) {
         s.logo = Some(images.load_scaled(LOGO_PNG, 30.0, 3.0));
     }
     platform::set_waker(waker.clone());
+    let _ = DOWNLOAD_WAKER.set(waker.clone());
+    *DOWNLOAD_SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some((s.tx.clone(), s.book.clone()));
     if !s.demo {
         session::start(waker.clone());
     }
@@ -888,10 +2357,12 @@ pub fn setup(s: &mut App, waker: Waker) {
     }
     if !s.demo {
         s.access = platform::storage_access();
-        // Without the permission the scan would find nothing: it starts
-        // when Android grants it (see `poll`).
-        if s.access == Access::Granted {
-            s.scan();
+        // The downloads are scanned even without the permission; the music
+        // folder is scanned again when Android grants it (see `poll`).
+        s.scan_quiet();
+        let pruned = s.book().index.prune_missing();
+        if pruned > 0 {
+            s.save_index();
         }
         if std::env::var_os("LISTENING_UNICORNS_NO_UPDATE").is_none() {
             s.check_updates(false);
@@ -910,64 +2381,41 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         changed = true;
         s.access = access;
         if access == Access::Granted {
-            s.scan();
+            s.scan_quiet();
             if let Some(b) = &mut s.browser {
                 b.refresh();
             }
         }
     }
 
-    while let Ok(msg) = s.rx.try_recv() {
-        changed = true;
-        match msg {
-            Msg::Scanned(Ok((dir, tracks))) => {
-                s.scanning = false;
-                let first = !s.loaded;
-                s.loaded = true;
-                let n = tracks.len();
-                s.lib_root = dir.clone();
-                s.set_library(tracks);
-                save_dir(&dir);
-                if !first || n > 0 {
-                    s.toast(format!(
-                        "{n} titre{} dans la bibliothèque",
-                        if n > 1 { "s" } else { "" }
-                    ));
-                }
-            }
-            Msg::Scanned(Err(e)) => {
-                s.scanning = false;
-                if s.loaded {
-                    s.toast(e);
-                }
-                s.loaded = true;
-            }
-            Msg::Artwork(album, Some(bytes)) => {
-                if let Some(images) = &s.images {
-                    let image = images.load_scaled(bytes, 320.0, 2.0);
-                    s.covers.insert(album, Cover::Decoding(image));
-                }
-            }
-            Msg::Artwork(album, None) => {
-                s.covers.insert(album, Cover::Missing);
-            }
-            Msg::Update(state) => {
-                match &state {
-                    UpdateState::Installed(r) if update::SELF_REPLACE => {
-                        s.toast(format!("Version {} installée : redémarre pour l'utiliser", r.version))
-                    }
-                    UpdateState::Failed(e) => s.toast(format!("Mise à jour : {e}")),
-                    _ => {}
-                }
-                s.update = state;
-            }
-        }
-    }
+    changed |= s.drain();
 
     // Covers asked for while building the view.
     let pending: Vec<usize> = PENDING_COVERS.with(|p| std::mem::take(&mut *p.borrow_mut()));
     for album in pending {
         s.request_cover(album);
+    }
+
+    let pending: Vec<_> = PENDING_REMOTE_COVERS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    for (source, cover) in pending {
+        s.request_remote_cover(source, cover);
+    }
+    let mut decoded_remote = Vec::new();
+    for (key, cover) in &s.remote_covers {
+        if let Cover::Decoding(img) = cover
+            && (img.is_ready() || img.error().is_some())
+        {
+            decoded_remote.push((key.clone(), img.clone()));
+        }
+    }
+    for (key, image) in decoded_remote {
+        changed = true;
+        let cover = if image.error().is_some() {
+            Cover::Missing
+        } else {
+            Cover::Ready(image)
+        };
+        s.remote_covers.insert(key, cover);
     }
 
     // Finished decodes: keep the image.
@@ -1059,6 +2507,22 @@ pub fn fmt_time(sec: f64) -> String {
     }
 }
 
+/// Case-insensitive key of a path, for collision checks.
+fn path_case_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
+}
+
+/// Is `path` an absolute path under `root`, without `..`? (No disk access.)
+fn is_inside(path: &Path, root: &Path) -> bool {
+    path.is_absolute()
+        && root.is_absolute()
+        && path != root
+        && path.starts_with(root)
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 fn config_file() -> Option<PathBuf> {
     setting_file("music_dir")
 }
@@ -1095,7 +2559,10 @@ pub fn natural(s: &str) -> String {
     let flush = |digits: &mut String, out: &mut String| {
         if !digits.is_empty() {
             let trimmed = digits.trim_start_matches('0');
-            out.push_str(&format!("{:0>12}", if trimmed.is_empty() { "0" } else { trimmed }));
+            out.push_str(&format!(
+                "{:0>12}",
+                if trimmed.is_empty() { "0" } else { trimmed }
+            ));
             digits.clear();
         }
     };
@@ -1133,6 +2600,41 @@ fn save_dir(dir: &std::path::Path) {
     }
 }
 
+/// The server of the preview scene: it only has a cover (the app icon).
+struct DemoSource;
+
+impl MusicSourcePort for DemoSource {
+    fn ping(&self) -> Result<(), domain::errors::SourceError> {
+        Ok(())
+    }
+    fn artists(&self) -> Result<Vec<RemoteArtist>, domain::errors::SourceError> {
+        Ok(Vec::new())
+    }
+    fn artist_albums(
+        &self,
+        _: &RemoteRef,
+    ) -> Result<Vec<RemoteAlbum>, domain::errors::SourceError> {
+        Ok(Vec::new())
+    }
+    fn album_tracks(&self, _: &RemoteRef) -> Result<Vec<RemoteTrack>, domain::errors::SourceError> {
+        Ok(Vec::new())
+    }
+    fn search(&self, _: &str) -> Result<SearchResults, domain::errors::SourceError> {
+        Err(domain::errors::SourceError::NotFound)
+    }
+    fn cover(&self, _: &str, _: u32) -> Result<Vec<u8>, domain::errors::SourceError> {
+        Ok(LOGO_PNG.to_vec())
+    }
+    fn download(
+        &self,
+        _: &RemoteRef,
+        _: &mut dyn std::io::Write,
+        _: &mut dyn FnMut(u64, Option<u64>) -> bool,
+    ) -> Result<(), domain::errors::SourceError> {
+        Err(domain::errors::SourceError::NotFound)
+    }
+}
+
 // ── Preview scenes (headless `--snap --scene …`) ─────────────────────────────
 
 /// Loads the library from `$MUSIC_DEMO_DIR` synchronously, with artwork, and
@@ -1147,7 +2649,8 @@ pub fn demo_scene(s: &mut App) {
     s.lib_root = dir.clone();
     s.set_library(lib.get_all_tracks().unwrap_or_default());
     s.loaded = true;
-    s.music_dir = TextEdit::new(dir.to_string_lossy().into_owned());
+    // Screenshots show a neutral folder name, whatever the scanned folder is.
+    s.music_dir = TextEdit::new("~/Musique".to_string());
     s.resort();
     let images = ImageCache::new(Arc::new(|| {}));
     for a in 0..s.albums.len() {

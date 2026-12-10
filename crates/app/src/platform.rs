@@ -11,7 +11,11 @@ const UNKNOWN: u8 = 0;
 const DENIED: u8 = 1;
 const GRANTED: u8 = 2;
 
-static ACCESS: AtomicU8 = AtomicU8::new(if cfg!(target_os = "android") { UNKNOWN } else { GRANTED });
+static ACCESS: AtomicU8 = AtomicU8::new(if cfg!(target_os = "android") {
+    UNKNOWN
+} else {
+    GRANTED
+});
 static WAKER: Mutex<Option<Waker>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +61,46 @@ pub fn request_storage() -> bool {
     {
         false
     }
+}
+
+#[cfg(target_os = "android")]
+const ANDROID_OFFLINE_FALLBACK: &str =
+    "/storage/emulated/0/Android/data/com.ajustor.listeningunicorns/files/Music";
+
+static OFFLINE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The managed folder downloaded tracks land in: never the user's music
+/// folder. Resolved on first use (may do JNI and disk work: call it from a
+/// background thread) and cached once it is the real path. Android: the
+/// app's own external music directory; until the activity is attached the
+/// fallback is returned but not cached, so a later call can resolve it.
+pub fn offline_root() -> PathBuf {
+    if let Some(p) = OFFLINE.get() {
+        return p.clone();
+    }
+    #[cfg(target_os = "android")]
+    {
+        match android::call_string("offlineDir") {
+            Some(p) => OFFLINE.get_or_init(|| PathBuf::from(p)).clone(),
+            None => PathBuf::from(ANDROID_OFFLINE_FALLBACK),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        OFFLINE
+            .get_or_init(|| {
+                dirs::data_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("listening-unicorns")
+                    .join("Hors ligne")
+            })
+            .clone()
+    }
+}
+
+/// The managed folder if it was already resolved; never does any work.
+pub fn offline_root_if_resolved() -> Option<&'static std::path::Path> {
+    OFFLINE.get().map(PathBuf::as_path)
 }
 
 /// Audio focus changes reported by Android, oldest first.
@@ -149,7 +193,11 @@ pub fn system_volume() -> Option<f32> {
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn report_volume(level: f32) {
-    let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+    let level = if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let old = SYSTEM_VOLUME.swap(level.to_bits(), Ordering::AcqRel);
     if old != level.to_bits()
         && let Some(w) = WAKER.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -186,11 +234,35 @@ pub fn open_app_settings() -> bool {
     }
 }
 
+/// A download batch begins: keeps the app alive in the background
+/// (Android foreground service); nothing elsewhere.
+pub fn downloads_started() {
+    #[cfg(target_os = "android")]
+    android::call("startDownloads");
+}
+
+/// `done` of `total` tracks are finished; `title` is the one in progress.
+pub fn downloads_progress(done: u32, total: u32, title: &str) {
+    #[cfg(target_os = "android")]
+    android::call_downloads(done, total, title);
+    #[cfg(not(target_os = "android"))]
+    let _ = (done, total, title);
+}
+
+/// The download queue is empty: the foreground service stops.
+pub fn downloads_stopped() {
+    #[cfg(target_os = "android")]
+    android::call("stopDownloads");
+}
+
 /// Starting points of the folder browser: (label, path).
 pub fn roots() -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     if cfg!(target_os = "android") {
-        out.push(("Téléphone".to_string(), PathBuf::from("/storage/emulated/0")));
+        out.push((
+            "Téléphone".to_string(),
+            PathBuf::from("/storage/emulated/0"),
+        ));
         // Memory cards are mounted as /storage/XXXX-XXXX.
         if let Ok(rd) = std::fs::read_dir("/storage") {
             let mut cards: Vec<_> = rd
@@ -227,7 +299,7 @@ pub fn roots() -> Vec<(String, PathBuf)> {
 mod android {
     use std::sync::Mutex;
 
-    use jni::objects::{GlobalRef, JObject};
+    use jni::objects::{GlobalRef, JObject, JValue};
     use jni::sys::jboolean;
     use jni::{JNIEnv, JavaVM};
 
@@ -268,6 +340,43 @@ mod android {
         level: jni::sys::jfloat,
     ) {
         super::report_volume(level);
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_ajustor_listeningunicorns_MusicActivity_nativeCancelAll(
+        _env: JNIEnv,
+        _class: jni::objects::JClass,
+    ) {
+        // Never panic across JNI: without services there is nothing to cancel.
+        if let Some(services) = crate::state::try_services() {
+            services.downloads.cancel_all();
+        }
+    }
+
+    /// Calls `updateDownloads(IILjava/lang/String;)V` of the running MusicActivity.
+    pub fn call_downloads(done: u32, total: u32, title: &str) -> bool {
+        with_activity(|env, activity| {
+            let ok = env
+                .new_string(title)
+                .and_then(|title| {
+                    env.call_method(
+                        activity,
+                        "updateDownloads",
+                        "(IILjava/lang/String;)V",
+                        &[
+                            JValue::Int(done.min(i32::MAX as u32) as i32),
+                            JValue::Int(total.min(i32::MAX as u32) as i32),
+                            JValue::Object(&title),
+                        ],
+                    )
+                })
+                .is_ok();
+            if !ok {
+                let _ = env.exception_clear();
+            }
+            ok
+        })
+        .unwrap_or(false)
     }
 
     /// Calls a `()V` method of the running MusicActivity.

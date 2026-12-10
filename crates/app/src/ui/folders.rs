@@ -65,7 +65,11 @@ pub fn access_card(s: &App, p: &Palette) -> El {
 pub fn sheet(s: &App, b: &Browser, p: &Palette, w: f32, h: f32, safe: [f32; 4]) -> El {
     let [top, right, bottom, left] = safe;
     let wide = w >= super::theme::WIDE;
-    let (sheet_w, sheet_h) = if wide { (560.0_f32.min(w - 48.0), (h - 96.0).min(720.0)) } else { (w, h) };
+    let (sheet_w, sheet_h) = if wide {
+        (560.0_f32.min(w - 48.0), (h - 96.0).min(720.0))
+    } else {
+        (w, h)
+    };
 
     let up = b.parent();
     let header = row()
@@ -74,11 +78,18 @@ pub fn sheet(s: &App, b: &Browser, p: &Palette, w: f32, h: f32, safe: [f32; 4]) 
         .gap(4.0)
         .center_y()
         .child(match up {
-            Some(parent) => icon_button("fb/up", &icons::CHEVRON_LEFT, 22.0, p.text, "Dossier parent", move |s: &mut App| {
-                if let Some(b) = &mut s.browser {
-                    b.enter(parent.clone());
-                }
-            }),
+            Some(parent) => icon_button(
+                "fb/up",
+                &icons::CHEVRON_LEFT,
+                22.0,
+                p.text,
+                "Dossier parent",
+                move |s: &mut App| {
+                    if let Some(b) = &mut s.browser {
+                        b.enter(parent.clone());
+                    }
+                },
+            ),
             None => el().size(46.0, 46.0),
         })
         .child(
@@ -94,7 +105,14 @@ pub fn sheet(s: &App, b: &Browser, p: &Palette, w: f32, h: f32, safe: [f32; 4]) 
                         .truncate(),
                 ),
         )
-        .child(icon_button("fb/close", &icons::CLOSE, 18.0, p.dim, "Fermer", |s: &mut App| s.browser = None));
+        .child(icon_button(
+            "fb/close",
+            &icons::CLOSE,
+            18.0,
+            p.dim,
+            "Fermer",
+            |s: &mut App| s.browser = None,
+        ));
 
     // Storage roots as chips.
     let all_roots = platform::roots();
@@ -117,7 +135,11 @@ pub fn sheet(s: &App, b: &Browser, p: &Palette, w: f32, h: f32, safe: [f32; 4]) 
                 .h(32.0)
                 .center_y()
                 .radius(16.0)
-                .fill(if on { p.accent.alpha(0.18) } else { Color::WHITE.alpha(0.06) })
+                .fill(if on {
+                    p.accent.alpha(0.18)
+                } else {
+                    Color::WHITE.alpha(0.06)
+                })
                 .hover_brightness(1.15)
                 .press_scale(0.96)
                 .motion(SNAPPY)
@@ -126,13 +148,19 @@ pub fn sheet(s: &App, b: &Browser, p: &Palette, w: f32, h: f32, safe: [f32; 4]) 
                         b.enter(path.clone());
                     }
                 })
-                .child(text(label).font(font::SMALL).color(if on { p.accent } else { p.dim })),
+                .child(
+                    text(label)
+                        .font(font::SMALL)
+                        .color(if on { p.accent } else { p.dim }),
+                ),
         );
     }
 
-    let mut list = col().key(format!("fb/list-{}", b.path.display())).w_full().gap(2.0).transition(
-        Transition::opacity().combined(Transition::offset(14.0, 0.0)),
-    );
+    let mut list = col()
+        .key(format!("fb/list-{}", b.path.display()))
+        .w_full()
+        .gap(2.0)
+        .transition(Transition::opacity().combined(Transition::offset(14.0, 0.0)));
     if let Some(err) = &b.error {
         list = list.child(
             col()
@@ -144,7 +172,14 @@ pub fn sheet(s: &App, b: &Browser, p: &Palette, w: f32, h: f32, safe: [f32; 4]) 
                 .child(if s.access == Access::Granted {
                     el()
                 } else {
-                    pill("fb/ask", Some(&icons::CHECK), "Autoriser l'accès", true, p, |s: &mut App| s.ask_access())
+                    pill(
+                        "fb/ask",
+                        Some(&icons::CHECK),
+                        "Autoriser l'accès",
+                        true,
+                        p,
+                        |s: &mut App| s.ask_access(),
+                    )
                 }),
         );
     } else if b.dirs.is_empty() {
@@ -165,7 +200,12 @@ pub fn sheet(s: &App, b: &Browser, p: &Palette, w: f32, h: f32, safe: [f32; 4]) 
             1 => Some(format!("1{plus} titre")),
             n => Some(format!("{n}{plus} titres")),
         };
-        let mut info = col().grow(1.0).min_w(0.0).gap(1.0).child(text(d.name.clone()).font(font::BODY).color(p.text).truncate());
+        let mut info = col().grow(1.0).min_w(0.0).gap(1.0).child(
+            text(d.name.clone())
+                .font(font::BODY)
+                .color(p.text)
+                .truncate(),
+        );
         if let Some(sub) = sub {
             info = info.child(text(sub).font(font::TINY).color(p.accent));
         }
@@ -192,8 +232,16 @@ pub fn sheet(s: &App, b: &Browser, p: &Palette, w: f32, h: f32, safe: [f32; 4]) 
                     el().size(38.0, 38.0)
                         .radius(10.0)
                         .center()
-                        .fill(if d.songs > 0 { p.accent.alpha(0.16) } else { Color::WHITE.alpha(0.06) })
-                        .child(icon(&icons::FOLDER, 18.0).color(if d.songs > 0 { p.accent } else { p.dim })),
+                        .fill(if d.songs > 0 {
+                            p.accent.alpha(0.16)
+                        } else {
+                            Color::WHITE.alpha(0.06)
+                        })
+                        .child(icon(&icons::FOLDER, 18.0).color(if d.songs > 0 {
+                            p.accent
+                        } else {
+                            p.dim
+                        })),
                 )
                 .child(info)
                 .child(icon(&icons::CHEVRON_RIGHT, 16.0).color(p.faint)),
@@ -201,7 +249,11 @@ pub fn sheet(s: &App, b: &Browser, p: &Palette, w: f32, h: f32, safe: [f32; 4]) 
     }
 
     let total = b.songs + b.dirs.iter().map(|d| d.songs).sum::<usize>();
-    let plus = if b.dirs.iter().any(|d| d.more) { "+" } else { "" };
+    let plus = if b.dirs.iter().any(|d| d.more) {
+        "+"
+    } else {
+        ""
+    };
     let here = match total {
         0 => "Aucun titre trouvé ici pour l'instant".to_string(),
         1 => "1 titre dans ce dossier".to_string(),
@@ -216,9 +268,14 @@ pub fn sheet(s: &App, b: &Browser, p: &Palette, w: f32, h: f32, safe: [f32; 4]) 
         .child(text(here).font(font::SMALL).color(p.dim).wrap())
         .child(
             row().w_full().justify_end().child(
-                pill("fb/pick", Some(&icons::CHECK), "Utiliser ce dossier", true, p, |s: &mut App| {
-                    s.pick_browsed()
-                })
+                pill(
+                    "fb/pick",
+                    Some(&icons::CHECK),
+                    "Utiliser ce dossier",
+                    true,
+                    p,
+                    |s: &mut App| s.pick_browsed(),
+                )
                 .opacity(if b.error.is_some() { 0.4 } else { 1.0 }),
             ),
         );
@@ -270,7 +327,11 @@ pub fn sheet(s: &App, b: &Browser, p: &Palette, w: f32, h: f32, safe: [f32; 4]) 
         .absolute(0.0, 0.0)
         .size(w, h)
         .center()
-        .fill(if wide { Color::BLACK.alpha(0.55) } else { Color::TRANSPARENT })
+        .fill(if wide {
+            Color::BLACK.alpha(0.55)
+        } else {
+            Color::TRANSPARENT
+        })
         .transition(Transition::opacity())
         .on_press(|s: &mut App| {
             if s.browser.is_some() {

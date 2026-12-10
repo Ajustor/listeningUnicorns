@@ -15,7 +15,12 @@ const ITEMS: [(&str, &Icon, View); 4] = [
 
 fn section_of(v: &View, history: &[View]) -> View {
     match v {
-        View::Album(_) | View::Artist(_) | View::Folder(_) => history
+        View::Album(_)
+        | View::Artist(_)
+        | View::Folder(_)
+        | View::Remote(_)
+        | View::RemoteArtist(..)
+        | View::RemoteAlbum(..) => history
             .first()
             .cloned()
             .filter(View::is_root)
@@ -98,6 +103,7 @@ pub fn sidebar(s: &App, p: &Palette) -> El {
         .child(items)
         .child(el().grow(1.0))
         .child(stats)
+        .child(super::downloads::badge(s, p, false))
 }
 
 pub fn tabs(s: &App, p: &Palette, bottom_inset: f32) -> El {

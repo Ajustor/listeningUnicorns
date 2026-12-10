@@ -40,11 +40,14 @@ pub fn page(s: &App, p: &Palette, pad: f32) -> El {
                     return;
                 }
                 // System dialog on desktop; the in-app browser if there is none.
-                tx.open_folder(FileDialogOptions::default(), |s: &mut App, res, _| match res {
-                    Ok(Some(path)) => s.set_dir_and_scan(path),
-                    Ok(None) => {}
-                    Err(_) => s.open_browser(),
-                });
+                tx.open_folder(
+                    FileDialogOptions::default(),
+                    |s: &mut App, res, _| match res {
+                        Ok(Some(path)) => s.set_dir_and_scan(path),
+                        Ok(None) => {}
+                        Err(_) => s.open_browser(),
+                    },
+                );
             },
         ),
     );
@@ -112,7 +115,11 @@ pub fn page(s: &App, p: &Palette, pad: f32) -> El {
         .child(if s.access == Access::Granted {
             el()
         } else {
-            card("card-access", "Autorisation", super::folders::access_card(s, p))
+            card(
+                "card-access",
+                "Autorisation",
+                super::folders::access_card(s, p),
+            )
         })
         .child(card(
             "card-dir",
@@ -130,6 +137,7 @@ pub fn page(s: &App, p: &Palette, pad: f32) -> El {
                 .child(dir_box)
                 .child(buttons),
         ))
+        .child(super::sources::card(s, p))
         .child(card("card-stats", "Statistiques", stats))
         .child(card("card-keys", "Raccourcis clavier", keys))
         .child(card("card-about", "À propos", super::update::about(s, p)))

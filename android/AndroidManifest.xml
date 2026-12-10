@@ -18,15 +18,19 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Android 12+ : les mises à jour suivantes s'installent sans confirmation. -->
     <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
-    <!-- Lecture en arrière-plan : service « en cours de lecture ». -->
+    <!-- Lecture et téléchargements en arrière-plan, avec leur notification. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Téléchargements qui continuent écran éteint (verrous de veille et Wi-Fi). -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
         android:label="listeningUnicorns"
         android:icon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:hasCode="true">
         <uses-library
             android:name="androidx.window.extensions"
@@ -45,6 +49,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service
+            android:name=".DownloadService"
+            android:foregroundServiceType="dataSync"
+            android:exported="false" />
         <receiver
             android:name="com.ajustor.listeningunicorns.UpdateInstallReceiver"
             android:exported="false" />

@@ -15,6 +15,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -72,6 +73,9 @@ class MusicActivity : RuneActivity() {
         report()
     }
 
+    /** Called from Rust: the app's own music folder, where downloads land. */
+    fun offlineDir(): String = getExternalFilesDir(Environment.DIRECTORY_MUSIC)!!.absolutePath
+
     /** Called from Rust, on any thread. */
     fun requestStorage() {
         runOnUiThread {
@@ -95,6 +99,37 @@ class MusicActivity : RuneActivity() {
                     .setData(Uri.fromParts("package", packageName, null)),
             )
         }
+    }
+
+    // ── Downloads ────────────────────────────────────────────────────────────
+
+    /** Called from Rust, on any thread: a download batch starts. */
+    fun startDownloads() {
+        runOnUiThread {
+            // Android 13+: ask once. The downloads run even if it is refused
+            // (only the notification is hidden).
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+                !getPreferences(MODE_PRIVATE).getBoolean(ASKED_NOTIFICATIONS, false)
+            ) {
+                getPreferences(MODE_PRIVATE).edit().putBoolean(ASKED_NOTIFICATIONS, true).apply()
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
+            }
+            updateDownloads(0, 0, "")
+        }
+    }
+
+    /**
+     * Called from Rust, on any thread (the download worker, also with the
+     * app in the background): `done` of `total` tracks are finished.
+     */
+    fun updateDownloads(done: Int, total: Int, title: String) {
+        runOnUiThread { DownloadService.show(this, done, total, title) }
+    }
+
+    /** Called from Rust, on any thread: the queue is empty. */
+    fun stopDownloads() {
+        runOnUiThread { DownloadService.hide() }
     }
 
     // ── Audio focus ──────────────────────────────────────────────────────────
@@ -219,11 +254,11 @@ class MusicActivity : RuneActivity() {
         runOnUiThread {
             if (Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
-                !getPreferences(MODE_PRIVATE).getBoolean(NOTIFY_ASKED, false)
+                !getPreferences(MODE_PRIVATE).getBoolean(ASKED_NOTIFICATIONS, false)
             ) {
                 // Without it the notification is hidden; playback goes on anyway.
-                getPreferences(MODE_PRIVATE).edit().putBoolean(NOTIFY_ASKED, true).apply()
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFY)
+                getPreferences(MODE_PRIVATE).edit().putBoolean(ASKED_NOTIFICATIONS, true).apply()
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
             }
             PlaybackService.show(this, title)
         }
@@ -267,8 +302,18 @@ class MusicActivity : RuneActivity() {
 
     private external fun nativeVolume(level: Float)
 
-    private companion object {
-        const val UPDATE_APK = "listening-unicorns-update.apk"
+    companion object {
+        private const val REQUEST = 0x4d50
+        private const val REQUEST_NOTIFICATIONS = 0x4d51
+        private const val ASKED = "storage_asked"
+        private const val ASKED_NOTIFICATIONS = "notifications_asked"
+        private const val NOISY = 100
+
+        /** Called by DownloadService's "Annuler tout" action. */
+        @JvmStatic
+        external fun nativeCancelAll()
+
+        private const val UPDATE_APK = "listening-unicorns-update.apk"
 
         /** Writes [apk] into a new install session and commits it. */
         fun commitInstall(context: Context, apk: File) {
@@ -309,11 +354,5 @@ class MusicActivity : RuneActivity() {
                 throw e
             }
         }
-
-        const val REQUEST = 0x4d50
-        const val ASKED = "storage_asked"
-        const val NOTIFY_ASKED = "notifications_asked"
-        const val REQUEST_NOTIFY = 0x4d51
-        const val NOISY = 100
     }
 }

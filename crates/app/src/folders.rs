@@ -51,7 +51,13 @@ impl Browser {
                 }
             }
         }
-        let mut b = Self { path, dirs: Vec::new(), songs: 0, error: None, roots };
+        let mut b = Self {
+            path,
+            dirs: Vec::new(),
+            songs: 0,
+            error: None,
+            roots,
+        };
         b.refresh();
         b
     }
@@ -91,12 +97,19 @@ impl Browser {
             let name = entry.file_name().to_string_lossy().into_owned();
             if path.is_dir() {
                 // Hidden folders, and Android's per-app data.
-                if name.starts_with('.') || (cfg!(target_os = "android") && at_root && name == "Android") {
+                if name.starts_with('.')
+                    || (cfg!(target_os = "android") && at_root && name == "Android")
+                {
                     continue;
                 }
                 let mut budget = ENTRY_BUDGET;
                 let songs = count_songs(&path, 3, &mut budget);
-                self.dirs.push(Dir { name, path, songs, more: budget == 0 });
+                self.dirs.push(Dir {
+                    name,
+                    path,
+                    songs,
+                    more: budget == 0,
+                });
             } else if is_audio(&path) {
                 self.songs += 1;
             }
@@ -122,7 +135,9 @@ impl Browser {
 const ENTRY_BUDGET: usize = 1500;
 
 fn count_songs(dir: &Path, depth: u32, budget: &mut usize) -> usize {
-    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
     let mut n = 0;
     for entry in rd.flatten() {
         if *budget == 0 {
@@ -132,7 +147,10 @@ fn count_songs(dir: &Path, depth: u32, budget: &mut usize) -> usize {
         let path = entry.path();
         if is_audio(&path) {
             n += 1;
-        } else if depth > 0 && !entry.file_name().to_string_lossy().starts_with('.') && path.is_dir() {
+        } else if depth > 0
+            && !entry.file_name().to_string_lossy().starts_with('.')
+            && path.is_dir()
+        {
             n += count_songs(&path, depth - 1, budget);
         }
     }
