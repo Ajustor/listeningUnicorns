@@ -312,6 +312,7 @@ class MusicActivity : RuneActivity() {
         /** Called by DownloadService's "Annuler tout" action. */
         @JvmStatic
         external fun nativeCancelAll()
+
         private const val UPDATE_APK = "listening-unicorns-update.apk"
 
         /** Writes [apk] into a new install session and commits it. */
