@@ -270,6 +270,8 @@ impl Session {
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+/// Serializes the application of effects (see `with_session`).
+static PUBLISH: Mutex<()> = Mutex::new(());
 static STARTED: Once = Once::new();
 
 /// Runs `f` on the session, then applies the effects it asks for. Locks the
@@ -282,6 +284,9 @@ fn with_session<R>(f: impl FnOnce(&mut Session, &mut PlayerUseCase) -> R) -> R {
     let fx = session.sync(&*player);
     let track = player.get_state().current_track_id.clone();
     drop(player);
+    // Taken before the session is released so two threads publish in the order
+    // their effects were computed. Order: SESSION, then PUBLISH.
+    let _publish = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
     drop(guard);
     for e in fx {
         match e {
