@@ -366,7 +366,9 @@ fn queued_precedes_other_events_of_same_job() {
     }
 }
 
-struct HookGuard(Option<Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>>);
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+struct HookGuard(Option<PanicHook>);
 
 impl HookGuard {
     fn silence() -> Self {
@@ -391,8 +393,7 @@ fn panicking_source_fails_job_and_queue_keeps_working() {
     let (uc, events) = usecase();
     let mut bad = FakeSource::new(100);
     bad.panics = true;
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    let _hook = HookGuard::silence();
     uc.enqueue(
         Arc::new(bad),
         track(&id, "1", None),
