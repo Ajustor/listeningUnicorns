@@ -97,7 +97,9 @@ pub fn check() -> Result<Option<Release>, String> {
             ureq::Error::Status(code, _) => format!("serveur de mises à jour : erreur {code}"),
             other => format!("pas de connexion ({})", short(&other.to_string())),
         })?;
-    let rel: GhRelease = resp.into_json().map_err(|e| format!("réponse invalide : {e}"))?;
+    let rel: GhRelease = resp
+        .into_json()
+        .map_err(|e| format!("réponse invalide : {e}"))?;
     Ok(parse_release(rel, CURRENT_VERSION))
 }
 
@@ -109,16 +111,31 @@ fn parse_release(rel: GhRelease, current: &str) -> Option<Release> {
     if !is_newer(&version, current) {
         return None;
     }
-    let asset_url = asset_name().and_then(|n| rel.assets.iter().find(|a| a.name == n)).map(|a| a.browser_download_url.clone());
-    Some(Release { version, notes: rel.body.unwrap_or_default(), page_url: rel.html_url, asset_url })
+    let asset_url = asset_name()
+        .and_then(|n| rel.assets.iter().find(|a| a.name == n))
+        .map(|a| a.browser_download_url.clone());
+    Some(Release {
+        version,
+        notes: rel.body.unwrap_or_default(),
+        page_url: rel.html_url,
+        asset_url,
+    })
 }
 
 /// Downloads the new binary and swaps it in place of the running one.
 pub fn install(release: &Release) -> Result<(), String> {
-    let url = release.asset_url.as_deref().ok_or("pas de binaire pour cette plateforme")?;
-    let resp = agent().get(url).call().map_err(|e| format!("téléchargement impossible : {}", short(&e.to_string())))?;
+    let url = release
+        .asset_url
+        .as_deref()
+        .ok_or("pas de binaire pour cette plateforme")?;
+    let resp = agent()
+        .get(url)
+        .call()
+        .map_err(|e| format!("téléchargement impossible : {}", short(&e.to_string())))?;
     let mut bytes = Vec::new();
-    resp.into_reader().take(512 * 1024 * 1024).read_to_end(&mut bytes)
+    resp.into_reader()
+        .take(512 * 1024 * 1024)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("téléchargement interrompu : {e}"))?;
     if bytes.len() < 1024 {
         return Err("fichier téléchargé invalide".into());
@@ -131,13 +148,15 @@ fn replace_self(bytes: &[u8]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = exe.parent().ok_or("dossier de l'exécutable introuvable")?;
     let tmp = dir.join(".listening-unicorns-update.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| format!("écriture impossible ({e}) : droits sur {}", dir.display()))?;
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| format!("écriture impossible ({e}) : droits sur {}", dir.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
     }
-    let res = self_replace::self_replace(&tmp).map_err(|e| format!("remplacement impossible : {e}"));
+    let res =
+        self_replace::self_replace(&tmp).map_err(|e| format!("remplacement impossible : {e}"));
     let _ = std::fs::remove_file(&tmp);
     res
 }
@@ -150,7 +169,11 @@ fn replace_self(_: &[u8]) -> Result<(), String> {
 /// Starts the freshly installed binary; the caller then quits.
 pub fn relaunch() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn().map(|_| ()).map_err(|e| e.to_string())
+    std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 fn short(s: &str) -> String {
@@ -161,7 +184,12 @@ fn short(s: &str) -> String {
 /// "-beta" is ignored.
 pub fn is_newer(a: &str, b: &str) -> bool {
     fn parts(v: &str) -> Vec<u64> {
-        v.split(['-', '+']).next().unwrap_or("").split('.').map(|p| p.parse().unwrap_or(0)).collect()
+        v.split(['-', '+'])
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .map(|p| p.parse().unwrap_or(0))
+            .collect()
     }
     let (mut x, mut y) = (parts(a), parts(b));
     let n = x.len().max(y.len());
@@ -182,7 +210,12 @@ mod tests {
             draft: false,
             prerelease: false,
             assets: asset_name()
-                .map(|n| vec![GhAsset { name: n.into(), browser_download_url: "https://example.invalid/a".into() }])
+                .map(|n| {
+                    vec![GhAsset {
+                        name: n.into(),
+                        browser_download_url: "https://example.invalid/a".into(),
+                    }]
+                })
                 .unwrap_or_default(),
         }
     }

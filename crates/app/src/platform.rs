@@ -11,7 +11,11 @@ const UNKNOWN: u8 = 0;
 const DENIED: u8 = 1;
 const GRANTED: u8 = 2;
 
-static ACCESS: AtomicU8 = AtomicU8::new(if cfg!(target_os = "android") { UNKNOWN } else { GRANTED });
+static ACCESS: AtomicU8 = AtomicU8::new(if cfg!(target_os = "android") {
+    UNKNOWN
+} else {
+    GRANTED
+});
 static WAKER: Mutex<Option<Waker>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +126,11 @@ pub fn system_volume() -> Option<f32> {
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn report_volume(level: f32) {
-    let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+    let level = if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let old = SYSTEM_VOLUME.swap(level.to_bits(), Ordering::AcqRel);
     if old != level.to_bits()
         && let Some(w) = WAKER.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -163,7 +171,10 @@ pub fn open_app_settings() -> bool {
 pub fn roots() -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     if cfg!(target_os = "android") {
-        out.push(("Téléphone".to_string(), PathBuf::from("/storage/emulated/0")));
+        out.push((
+            "Téléphone".to_string(),
+            PathBuf::from("/storage/emulated/0"),
+        ));
         // Memory cards are mounted as /storage/XXXX-XXXX.
         if let Ok(rd) = std::fs::read_dir("/storage") {
             let mut cards: Vec<_> = rd
@@ -265,7 +276,9 @@ mod android {
         let Ok(mut env) = vm.attach_current_thread() else {
             return false;
         };
-        let ok = env.call_method(activity.as_obj(), method, sig, args).is_ok();
+        let ok = env
+            .call_method(activity.as_obj(), method, sig, args)
+            .is_ok();
         if !ok {
             let _ = env.exception_clear();
         }

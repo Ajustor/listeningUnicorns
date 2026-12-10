@@ -19,14 +19,23 @@ pub struct FolderNode {
 
 impl FolderNode {
     fn new(name: String, parent: Option<usize>) -> Self {
-        Self { name, parent, children: Vec::new(), tracks: Vec::new(), all: Vec::new() }
+        Self {
+            name,
+            parent,
+            children: Vec::new(),
+            tracks: Vec::new(),
+            all: Vec::new(),
+        }
     }
 }
 
 /// Builds the tree of the folders under `root` holding the given tracks
 /// (index, file path). Node 0 is `root` itself; a track outside `root`
 /// counts as directly inside it.
-pub fn build<'a>(root: &Path, tracks: impl IntoIterator<Item = (usize, &'a Path)>) -> Vec<FolderNode> {
+pub fn build<'a>(
+    root: &Path,
+    tracks: impl IntoIterator<Item = (usize, &'a Path)>,
+) -> Vec<FolderNode> {
     let root_name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -36,7 +45,10 @@ pub fn build<'a>(root: &Path, tracks: impl IntoIterator<Item = (usize, &'a Path)
     let mut file_names: HashMap<usize, String> = HashMap::new();
 
     for (t, path) in tracks {
-        file_names.insert(t, natural(&path.file_name().unwrap_or_default().to_string_lossy()));
+        file_names.insert(
+            t,
+            natural(&path.file_name().unwrap_or_default().to_string_lossy()),
+        );
         let dir = path.parent().unwrap_or(path);
         let mut node = 0;
         if let Ok(rel) = dir.strip_prefix(root) {
@@ -57,7 +69,9 @@ pub fn build<'a>(root: &Path, tracks: impl IntoIterator<Item = (usize, &'a Path)
         let mut children = std::mem::take(&mut nodes[i].children);
         children.sort_by_cached_key(|&c| natural(&nodes[c].name));
         nodes[i].children = children;
-        nodes[i].tracks.sort_by(|a, b| file_names[a].cmp(&file_names[b]));
+        nodes[i]
+            .tracks
+            .sort_by(|a, b| file_names[a].cmp(&file_names[b]));
     }
     fill_all(&mut nodes, 0);
     nodes
@@ -91,8 +105,15 @@ mod tests {
         .iter()
         .map(PathBuf::from)
         .collect();
-        let nodes = build(Path::new("/m"), paths.iter().enumerate().map(|(i, p)| (i, p.as_path())));
-        let names = |ids: &[usize]| ids.iter().map(|&i| nodes[i].name.clone()).collect::<Vec<_>>();
+        let nodes = build(
+            Path::new("/m"),
+            paths.iter().enumerate().map(|(i, p)| (i, p.as_path())),
+        );
+        let names = |ids: &[usize]| {
+            ids.iter()
+                .map(|&i| nodes[i].name.clone())
+                .collect::<Vec<_>>()
+        };
 
         let root = &nodes[0];
         assert_eq!(root.name, "m");

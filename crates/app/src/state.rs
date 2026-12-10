@@ -270,7 +270,9 @@ impl App {
             album_order: Vec::new(),
             folders: Vec::new(),
             artist_order: Vec::new(),
-            sort: load_setting("sort").and_then(|v| Sort::from_id(&v)).unwrap_or(Sort::Folders),
+            sort: load_setting("sort")
+                .and_then(|v| Sort::from_id(&v))
+                .unwrap_or(Sort::Folders),
             lib_root: dir.clone(),
             search: TextEdit::new(""),
             filter_cache: RefCell::new(None),
@@ -361,7 +363,10 @@ impl App {
             .filter(|&f| {
                 q.is_empty()
                     || normalize(&self.folders[f].name).contains(&q)
-                    || self.folders[f].all.iter().any(|&t| self.haystack[t].contains(&q))
+                    || self.folders[f]
+                        .all
+                        .iter()
+                        .any(|&t| self.haystack[t].contains(&q))
             })
             .collect()
     }
@@ -633,7 +638,10 @@ impl App {
     /// Looks for a newer release in the background. `manual` reports the
     /// outcome even when there is nothing new.
     pub fn check_updates(&mut self, manual: bool) {
-        if matches!(self.update, UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Installed(_)) {
+        if matches!(
+            self.update,
+            UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Installed(_)
+        ) {
             return;
         }
         self.update = UpdateState::Checking;
@@ -657,9 +665,14 @@ impl App {
     /// Installs the available release: in place on desktop, through the
     /// system installer (download link) on mobile.
     pub fn install_update(&mut self, tx: &mut Tx) {
-        let UpdateState::Available(rel) = self.update.clone() else { return };
+        let UpdateState::Available(rel) = self.update.clone() else {
+            return;
+        };
         if !update::SELF_REPLACE {
-            let url = rel.asset_url.clone().unwrap_or_else(|| rel.page_url.clone());
+            let url = rel
+                .asset_url
+                .clone()
+                .unwrap_or_else(|| rel.page_url.clone());
             if tx.open_url(&url).is_err() {
                 self.toast("Impossible d'ouvrir le lien de téléchargement");
             }
@@ -716,11 +729,22 @@ impl App {
             Sort::Title => order.sort_by_cached_key(|&i| natural(&tracks[i].title)),
             Sort::Artist => order.sort_by_cached_key(|&i| {
                 let t = &tracks[i];
-                (natural(&t.artist), t.year, natural(&t.album), t.track_number.unwrap_or(u32::MAX), natural(&t.title))
+                (
+                    natural(&t.artist),
+                    t.year,
+                    natural(&t.album),
+                    t.track_number.unwrap_or(u32::MAX),
+                    natural(&t.title),
+                )
             }),
             Sort::Album => order.sort_by_cached_key(|&i| {
                 let t = &tracks[i];
-                (natural(&t.album), natural(&t.artist), t.track_number.unwrap_or(u32::MAX), natural(&t.title))
+                (
+                    natural(&t.album),
+                    natural(&t.artist),
+                    t.track_number.unwrap_or(u32::MAX),
+                    natural(&t.title),
+                )
             }),
         }
         // Rank of each track in that order: albums and artists follow it.
@@ -728,18 +752,32 @@ impl App {
         for (r, &i) in order.iter().enumerate() {
             rank[i] = r;
         }
-        let first = |a: &Album| a.tracks.iter().map(|&t| rank[t]).min().unwrap_or(usize::MAX);
+        let first = |a: &Album| {
+            a.tracks
+                .iter()
+                .map(|&t| rank[t])
+                .min()
+                .unwrap_or(usize::MAX)
+        };
         let mut album_order: Vec<usize> = (0..self.albums.len()).collect();
         match self.sort {
             Sort::Folders | Sort::Artist => album_order.sort_by_key(|&a| first(&self.albums[a])),
-            Sort::Title | Sort::Album => {
-                album_order.sort_by_cached_key(|&a| (natural(&self.albums[a].title), natural(&self.albums[a].artist)))
-            }
+            Sort::Title | Sort::Album => album_order.sort_by_cached_key(|&a| {
+                (
+                    natural(&self.albums[a].title),
+                    natural(&self.albums[a].artist),
+                )
+            }),
         }
         let mut artist_order: Vec<usize> = (0..self.artists.len()).collect();
         if self.sort == Sort::Folders {
             artist_order.sort_by_key(|&ar| {
-                self.artists[ar].albums.iter().map(|&a| first(&self.albums[a])).min().unwrap_or(usize::MAX)
+                self.artists[ar]
+                    .albums
+                    .iter()
+                    .map(|&a| first(&self.albums[a]))
+                    .min()
+                    .unwrap_or(usize::MAX)
             });
         }
         self.order = order;
@@ -838,7 +876,10 @@ impl App {
         self.albums = albums;
         self.folders = folder_tree::build(
             &self.lib_root,
-            self.tracks.iter().enumerate().map(|(i, t)| (i, t.path.as_path())),
+            self.tracks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (i, t.path.as_path())),
         );
 
         let mut artists: Vec<Artist> = Vec::new();
@@ -1011,7 +1052,10 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             }
             Msg::Update(state) => {
                 match &state {
-                    UpdateState::Installed(r) => s.toast(format!("Version {} installée : redémarre pour l'utiliser", r.version)),
+                    UpdateState::Installed(r) => s.toast(format!(
+                        "Version {} installée : redémarre pour l'utiliser",
+                        r.version
+                    )),
                     UpdateState::Failed(e) => s.toast(format!("Mise à jour : {e}")),
                     _ => {}
                 }
@@ -1154,7 +1198,10 @@ pub fn natural(s: &str) -> String {
     let flush = |digits: &mut String, out: &mut String| {
         if !digits.is_empty() {
             let trimmed = digits.trim_start_matches('0');
-            out.push_str(&format!("{:0>12}", if trimmed.is_empty() { "0" } else { trimmed }));
+            out.push_str(&format!(
+                "{:0>12}",
+                if trimmed.is_empty() { "0" } else { trimmed }
+            ));
             digits.clear();
         }
     };

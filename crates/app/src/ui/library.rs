@@ -211,13 +211,28 @@ pub fn sort_bar(s: &App, p: &Palette, pad: f32) -> El {
                 .h(30.0)
                 .center()
                 .radius(15.0)
-                .fill(if on { p.accent.alpha(0.2) } else { Color::WHITE.alpha(0.05) })
-                .border(1.0, if on { p.accent.alpha(0.5) } else { Color::TRANSPARENT })
+                .fill(if on {
+                    p.accent.alpha(0.2)
+                } else {
+                    Color::WHITE.alpha(0.05)
+                })
+                .border(
+                    1.0,
+                    if on {
+                        p.accent.alpha(0.5)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
                 .hover_brightness(1.15)
                 .press_scale(0.95)
                 .motion(SNAPPY)
                 .on_press(move |s: &mut App| s.set_sort(sort))
-                .child(text(sort.label()).font(font::SMALL).color(if on { p.accent } else { p.dim })),
+                .child(text(sort.label()).font(font::SMALL).color(if on {
+                    p.accent
+                } else {
+                    p.dim
+                })),
         );
     }
     bar
@@ -269,7 +284,11 @@ fn folder_rows(s: &App, list: Rc<Vec<usize>>, pad: f32, p: &Palette) -> El {
 }
 
 fn folder_header(name: &str, start: usize, list: &Rc<Vec<usize>>, p: &Palette) -> El {
-    let label = if name.is_empty() { "Dossier principal".to_string() } else { name.to_string() };
+    let label = if name.is_empty() {
+        "Dossier principal".to_string()
+    } else {
+        name.to_string()
+    };
     let list = list.clone();
     row()
         .key(format!("dir-{name}"))
@@ -563,9 +582,14 @@ fn folder_albums_page(s: &App, p: &Palette, pad: f32, width: f32) -> El {
             p,
         ));
     }
-    page = page
-        .child(sort_bar(s, p, pad))
-        .child(folder_grid(s, "folder-grid", &folders, p, pad, width));
+    page = page.child(sort_bar(s, p, pad)).child(folder_grid(
+        s,
+        "folder-grid",
+        &folders,
+        p,
+        pad,
+        width,
+    ));
     if !loose.is_empty() {
         page = page
             .child(section_title("loose-title", "Hors album", p, pad))
@@ -614,7 +638,10 @@ fn folder_info(s: &App, f: usize) -> String {
     if node.children.is_empty() {
         titles
     } else {
-        format!("{} · {titles}", plural(node.children.len(), "sous-album", "sous-albums"))
+        format!(
+            "{} · {titles}",
+            plural(node.children.len(), "sous-album", "sous-albums")
+        )
     }
 }
 
@@ -647,8 +674,18 @@ fn folder_card(s: &App, f: usize, n: usize, p: &Palette) -> El {
             col()
                 .gap(2.0)
                 .min_w(0.0)
-                .child(text(node.name.clone()).font(font::BODY).color(p.text).truncate())
-                .child(text(folder_info(s, f)).font(font::SMALL).color(p.dim).truncate()),
+                .child(
+                    text(node.name.clone())
+                        .font(font::BODY)
+                        .color(p.text)
+                        .truncate(),
+                )
+                .child(
+                    text(folder_info(s, f))
+                        .font(font::SMALL)
+                        .color(p.dim)
+                        .truncate(),
+                ),
         )
 }
 
@@ -664,7 +701,11 @@ fn folder_page(s: &App, f: usize, p: &Palette, pad: f32, wide: bool, width: f32)
         .filter_map(|&t| s.tracks[t].duration)
         .map(|d| d.as_secs_f64())
         .sum();
-    let label = if node.parent == Some(0) { "ALBUM" } else { "SOUS-ALBUM" };
+    let label = if node.parent == Some(0) {
+        "ALBUM"
+    } else {
+        "SOUS-ALBUM"
+    };
     let mut titles = col()
         .gap(6.0)
         .min_w(0.0)
@@ -681,26 +722,56 @@ fn folder_page(s: &App, f: usize, p: &Palette, pad: f32, wide: bool, width: f32)
         );
     }
     titles = titles
-        .child(text(format!("{} · {}", folder_info(s, f), fmt_time(total))).font(font::SMALL).color(p.faint))
+        .child(
+            text(format!("{} · {}", folder_info(s, f), fmt_time(total)))
+                .font(font::SMALL)
+                .color(p.faint),
+        )
         .child(
             row()
                 .pt(10.0)
                 .gap(10.0)
-                .child(pill("folder-play", Some(&icons::PLAY), "Lecture", true, p, {
-                    let all = all.clone();
-                    move |s: &mut App| s.play_list(&all, 0)
-                }))
-                .child(pill("folder-shuffle", Some(&icons::SHUFFLE), "Aléatoire", false, p, {
-                    let all = all.clone();
-                    move |s: &mut App| s.shuffle_list(&all)
-                })),
+                .child(pill(
+                    "folder-play",
+                    Some(&icons::PLAY),
+                    "Lecture",
+                    true,
+                    p,
+                    {
+                        let all = all.clone();
+                        move |s: &mut App| s.play_list(&all, 0)
+                    },
+                ))
+                .child(pill(
+                    "folder-shuffle",
+                    Some(&icons::SHUFFLE),
+                    "Aléatoire",
+                    false,
+                    p,
+                    {
+                        let all = all.clone();
+                        move |s: &mut App| s.shuffle_list(&all)
+                    },
+                )),
         );
     let cover_size = if wide { 220.0 } else { 200.0 };
     let cover_album = node.all.first().and_then(|&t| s.album_of.get(t).copied());
-    let cover = artwork(s, format!("folder-hero-{f}"), cover_album, Some(cover_size), 18.0, p)
-        .shadow(14.0, 40.0, Color::BLACK.alpha(0.5));
+    let cover = artwork(
+        s,
+        format!("folder-hero-{f}"),
+        cover_album,
+        Some(cover_size),
+        18.0,
+        p,
+    )
+    .shadow(14.0, 40.0, Color::BLACK.alpha(0.5));
     let hero = if wide {
-        row().w_full().gap(28.0).items_end().child(cover).child(titles)
+        row()
+            .w_full()
+            .gap(28.0)
+            .items_end()
+            .child(cover)
+            .child(titles)
     } else {
         col()
             .w_full()
@@ -725,7 +796,13 @@ fn folder_page(s: &App, f: usize, p: &Palette, pad: f32, wide: bool, width: f32)
         if !node.children.is_empty() {
             page = page.child(section_title("own-title", "Titres", p, pad));
         }
-        page = page.child(track_rows("folder-rows", Rc::new(node.tracks.clone()), pad, false, p));
+        page = page.child(track_rows(
+            "folder-rows",
+            Rc::new(node.tracks.clone()),
+            pad,
+            false,
+            p,
+        ));
     }
     page
 }

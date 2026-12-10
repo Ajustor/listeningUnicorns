@@ -128,7 +128,12 @@ pub fn spec() -> AppSpec<state::App> {
                 s.loaded = true;
             }),
         ],
-        ..AppSpec::new("listeningUnicorns", (1120.0, 760.0), state::App::new, ui::view)
+        ..AppSpec::new(
+            "listeningUnicorns",
+            (1120.0, 760.0),
+            state::App::new,
+            ui::view,
+        )
     }
 }
 

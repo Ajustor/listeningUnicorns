@@ -41,13 +41,21 @@ impl Palette {
             faint: rgb(0x7d, 0x73, 0xa3),
             line: rgb(0x2f, 0x23, 0x50),
             accent: accent(),
-            gradient: [rgb(0x3a, 0x24, 0x6e), rgb(0x5b, 0x3f, 0xa6), rgb(0x2d, 0x8f, 0xb3)],
+            gradient: [
+                rgb(0x3a, 0x24, 0x6e),
+                rgb(0x5b, 0x3f, 0xa6),
+                rgb(0x2d, 0x8f, 0xb3),
+            ],
         }
     }
 
     /// The gradient as `linear_gradient` stops.
     pub fn gradient_stops(&self) -> [(f32, Color); 3] {
-        [(0.0, self.gradient[0]), (0.5, self.gradient[1]), (1.0, self.gradient[2])]
+        [
+            (0.0, self.gradient[0]),
+            (0.5, self.gradient[1]),
+            (1.0, self.gradient[2]),
+        ]
     }
 }
 

@@ -131,10 +131,16 @@ fn folder_browser_picks_a_folder() {
     assert_eq!(b.dirs[0].songs, 1);
 
     tap(&mut rt, "fb/d-Musique");
-    assert_eq!(rt.state.browser.as_ref().unwrap().path, root.join("Musique"));
+    assert_eq!(
+        rt.state.browser.as_ref().unwrap().path,
+        root.join("Musique")
+    );
     tap(&mut rt, "fb/pick");
     assert!(rt.state.browser.is_none());
-    assert_eq!(rt.state.music_dir.text, root.join("Musique").to_string_lossy());
+    assert_eq!(
+        rt.state.music_dir.text,
+        root.join("Musique").to_string_lossy()
+    );
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -148,16 +154,31 @@ fn sorting_follows_the_folder_tree_and_can_be_changed() {
     s.lib_root = PathBuf::from("/m");
     s.set_sort(Sort::Title);
     s.set_sort(Sort::Folders);
-    let titles = |s: &App| s.filtered().iter().map(|&i| s.tracks[i].title.clone()).collect::<Vec<_>>();
+    let titles = |s: &App| {
+        s.filtered()
+            .iter()
+            .map(|&i| s.tracks[i].title.clone())
+            .collect::<Vec<_>>()
+    };
     // /m/Marées/{Écume,Phare,Sel}.mp3 then /m/Soleil/…, file names in natural order.
-    assert_eq!(titles(&s), ["Écume", "Phare", "Sel", "Chaleur", "Oasis", "Sable"]);
+    assert_eq!(
+        titles(&s),
+        ["Écume", "Phare", "Sel", "Chaleur", "Oasis", "Sable"]
+    );
     assert_eq!(s.folder_of(s.filtered()[0]), "Marées");
 
     s.set_sort(Sort::Title);
-    assert_eq!(titles(&s), ["Chaleur", "Écume", "Oasis", "Phare", "Sable", "Sel"]);
+    assert_eq!(
+        titles(&s),
+        ["Chaleur", "Écume", "Oasis", "Phare", "Sable", "Sel"]
+    );
     s.set_sort(Sort::Artist);
     assert_eq!(titles(&s)[0], "Chaleur"); // Kaïo before Nova Lune, disc order inside
-    let albums: Vec<_> = s.filtered_albums().iter().map(|&a| s.albums[a].title.clone()).collect();
+    let albums: Vec<_> = s
+        .filtered_albums()
+        .iter()
+        .map(|&a| s.albums[a].title.clone())
+        .collect();
     assert_eq!(albums, ["Soleil", "Marées"]);
     s.set_sort(Sort::Folders);
 }
@@ -176,10 +197,19 @@ fn albums_tab_lists_folders_and_opens_sub_albums() {
     let mut s = app();
     // A sub-folder inside "Marées": a sub-album.
     let mut tracks: Vec<Track> = s.tracks.clone();
-    tracks.push(Track::new("Bonus", "Nova Lune", "Marées", PathBuf::from("/m/Marées/Live/Bonus.mp3")));
+    tracks.push(Track::new(
+        "Bonus",
+        "Nova Lune",
+        "Marées",
+        PathBuf::from("/m/Marées/Live/Bonus.mp3"),
+    ));
     s.set_library(tracks);
     s.set_sort(crate::state::Sort::Folders);
-    let names = |s: &App, ids: Vec<usize>| ids.iter().map(|&f| s.folders[f].name.clone()).collect::<Vec<_>>();
+    let names = |s: &App, ids: Vec<usize>| {
+        ids.iter()
+            .map(|&f| s.folders[f].name.clone())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(names(&s, s.filtered_folders(0)), ["Marées", "Soleil"]);
     let marees = s.filtered_folders(0)[0];
     assert_eq!(names(&s, s.filtered_folders(marees)), ["Live"]);
@@ -197,7 +227,11 @@ fn albums_tab_lists_folders_and_opens_sub_albums() {
     tap(&mut rt, &format!("folder-{soleil}"));
     assert_eq!(rt.state.view, View::Folder(soleil));
     assert!(rt.find("folder-play").is_some());
-    let order: Vec<_> = rt.state.folders[soleil].all.iter().map(|&t| rt.state.tracks[t].title.as_str()).collect();
+    let order: Vec<_> = rt.state.folders[soleil]
+        .all
+        .iter()
+        .map(|&t| rt.state.tracks[t].title.as_str())
+        .collect();
     assert_eq!(order, ["Chaleur", "Oasis", "Sable"]);
     tap(&mut rt, "back");
     assert_eq!(rt.state.view, View::Albums);

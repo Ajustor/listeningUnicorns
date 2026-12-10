@@ -40,11 +40,14 @@ pub fn page(s: &App, p: &Palette, pad: f32) -> El {
                     return;
                 }
                 // System dialog on desktop; the in-app browser if there is none.
-                tx.open_folder(FileDialogOptions::default(), |s: &mut App, res, _| match res {
-                    Ok(Some(path)) => s.set_dir_and_scan(path),
-                    Ok(None) => {}
-                    Err(_) => s.open_browser(),
-                });
+                tx.open_folder(
+                    FileDialogOptions::default(),
+                    |s: &mut App, res, _| match res {
+                        Ok(Some(path)) => s.set_dir_and_scan(path),
+                        Ok(None) => {}
+                        Err(_) => s.open_browser(),
+                    },
+                );
             },
         ),
     );
@@ -112,7 +115,11 @@ pub fn page(s: &App, p: &Palette, pad: f32) -> El {
         .child(if s.access == Access::Granted {
             el()
         } else {
-            card("card-access", "Autorisation", super::folders::access_card(s, p))
+            card(
+                "card-access",
+                "Autorisation",
+                super::folders::access_card(s, p),
+            )
         })
         .child(card(
             "card-dir",

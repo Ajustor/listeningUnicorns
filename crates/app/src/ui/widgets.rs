@@ -79,7 +79,9 @@ pub fn artwork(
     };
     // Placeholder: a night gradient whose hue stays in the suite's
     // teal-to-violet range (215°-305°).
-    let hue = album.map(|a| 215.0 + (a as f32 * 47.0) % 90.0).unwrap_or(290.0);
+    let hue = album
+        .map(|a| 215.0 + (a as f32 * 47.0) % 90.0)
+        .unwrap_or(290.0);
     base = base.linear_gradient(
         2.4,
         [
