@@ -246,3 +246,15 @@ fn offline_root_is_under_data_dir() {
         crate::platform::offline_root()
     );
 }
+
+#[test]
+fn offline_root_if_resolved_follows_offline_root() {
+    let root = crate::platform::offline_root();
+    #[cfg(not(target_os = "android"))]
+    assert_eq!(
+        crate::platform::offline_root_if_resolved(),
+        Some(root.as_path())
+    );
+    #[cfg(target_os = "android")]
+    let _ = root;
+}

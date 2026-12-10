@@ -61,7 +61,6 @@ pub fn install_services() {
         player: Mutex::new(PlayerUseCase::new(audio, repository.clone())),
         library: Arc::new(LibraryUseCase::new(scanner, repository)),
         default_dir: default_music_dir(),
-        offline_dir: platform::offline_root(),
     });
 }
 

@@ -63,26 +63,44 @@ pub fn request_storage() -> bool {
     }
 }
 
+#[cfg(target_os = "android")]
+const ANDROID_OFFLINE_FALLBACK: &str =
+    "/storage/emulated/0/Android/data/com.ajustor.listeningunicorns/files/Music";
+
+static OFFLINE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// The managed folder downloaded tracks land in: never the user's music
-/// folder. Android: the app's own external music directory.
+/// folder. Resolved on first use (may do JNI and disk work: call it from a
+/// background thread) and cached once it is the real path. Android: the
+/// app's own external music directory; until the activity is attached the
+/// fallback is returned but not cached, so a later call can resolve it.
 pub fn offline_root() -> PathBuf {
+    if let Some(p) = OFFLINE.get() {
+        return p.clone();
+    }
     #[cfg(target_os = "android")]
     {
-        android::call_string("offlineDir")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(
-                    "/storage/emulated/0/Android/data/com.ajustor.listeningunicorns/files/Music",
-                )
-            })
+        match android::call_string("offlineDir") {
+            Some(p) => OFFLINE.get_or_init(|| PathBuf::from(p)).clone(),
+            None => PathBuf::from(ANDROID_OFFLINE_FALLBACK),
+        }
     }
     #[cfg(not(target_os = "android"))]
     {
-        dirs::data_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("listening-unicorns")
-            .join("Hors ligne")
+        OFFLINE
+            .get_or_init(|| {
+                dirs::data_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("listening-unicorns")
+                    .join("Hors ligne")
+            })
+            .clone()
     }
+}
+
+/// The managed folder if it was already resolved; never does any work.
+pub fn offline_root_if_resolved() -> Option<&'static std::path::Path> {
+    OFFLINE.get().map(PathBuf::as_path)
 }
 
 /// Audio focus changes reported by Android, oldest first.
