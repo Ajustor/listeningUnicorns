@@ -167,3 +167,13 @@ fn shuffle_keeps_current_track_and_visits_all() {
     all.sort_by_key(|t| t.0);
     assert_eq!(seen, all);
 }
+
+#[test]
+fn current_track_follows_the_queue() {
+    let (mut p, _, ids) = setup(2);
+    assert!(p.current_track().is_none());
+    p.play_queue(ids.clone(), 0).unwrap();
+    assert_eq!(p.current_track().unwrap().title, "t0");
+    p.skip_to_next().unwrap();
+    assert_eq!(p.current_track().unwrap().title, "t1");
+}

@@ -4,8 +4,12 @@
 //! background. When its version is newer than this build:
 //! - on desktop the matching binary is downloaded and swapped in place of the
 //!   running executable, then the app offers to restart;
-//! - on Android/iOS the APK/package link is opened (the system installer takes
-//!   over, as for any sideloaded app).
+//! - on Android the APK is downloaded too, then handed to the system's package
+//!   installer (same signing key: an update, confirmed once at most);
+//! - on iOS the release page is opened.
+//!
+//! The download's SHA-256 is checked against the digest GitHub publishes for
+//! the asset, when it gives one.
 
 use std::io::Read as _;
 
@@ -38,12 +42,17 @@ pub fn asset_name() -> Option<&'static str> {
 /// Whether this platform installs by replacing its own executable.
 pub const SELF_REPLACE: bool = cfg!(not(any(target_os = "android", target_os = "ios")));
 
+/// Whether the app downloads and installs updates itself.
+pub const IN_APP: bool = cfg!(not(target_os = "ios"));
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
     pub version: String,
     pub notes: String,
     pub page_url: String,
     pub asset_url: Option<String>,
+    /// The asset's SHA-256 (lowercase hex), when GitHub gives it.
+    pub sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +63,7 @@ pub enum UpdateState {
     Available(Release),
     Downloading(Release),
     /// Desktop: the new binary is in place, a restart finishes the update.
+    /// Android: the APK went to the system installer (which may ask).
     Installed(Release),
     Failed(String),
 }
@@ -76,6 +86,9 @@ struct GhRelease {
 struct GhAsset {
     name: String,
     browser_download_url: String,
+    /// `sha256:<hex>`, on assets uploaded since mid-2025.
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 fn agent() -> ureq::Agent {
@@ -109,12 +122,23 @@ fn parse_release(rel: GhRelease, current: &str) -> Option<Release> {
     if !is_newer(&version, current) {
         return None;
     }
-    let asset_url = asset_name().and_then(|n| rel.assets.iter().find(|a| a.name == n)).map(|a| a.browser_download_url.clone());
-    Some(Release { version, notes: rel.body.unwrap_or_default(), page_url: rel.html_url, asset_url })
+    let asset = asset_name().and_then(|n| rel.assets.iter().find(|a| a.name == n));
+    let asset_url = asset.map(|a| a.browser_download_url.clone());
+    let sha256 = asset
+        .and_then(|a| a.digest.as_deref())
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .map(str::to_ascii_lowercase);
+    Some(Release { version, notes: rel.body.unwrap_or_default(), page_url: rel.html_url, asset_url, sha256 })
 }
 
-/// Downloads the new binary and swaps it in place of the running one.
+/// Downloads the new version and installs it: swapped in place of the running
+/// binary on desktop, handed to the system installer on Android.
 pub fn install(release: &Release) -> Result<(), String> {
+    let bytes = download(release)?;
+    apply(&bytes)
+}
+
+fn download(release: &Release) -> Result<Vec<u8>, String> {
     let url = release.asset_url.as_deref().ok_or("pas de binaire pour cette plateforme")?;
     let resp = agent().get(url).call().map_err(|e| format!("téléchargement impossible : {}", short(&e.to_string())))?;
     let mut bytes = Vec::new();
@@ -123,7 +147,44 @@ pub fn install(release: &Release) -> Result<(), String> {
     if bytes.len() < 1024 {
         return Err("fichier téléchargé invalide".into());
     }
-    replace_self(&bytes)
+    if let Some(expected) = &release.sha256
+        && sha256_hex(&bytes) != *expected
+    {
+        return Err("fichier téléchargé corrompu".into());
+    }
+    Ok(bytes)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(target_os = "android")]
+fn apply(bytes: &[u8]) -> Result<(), String> {
+    let path = crate::platform::update_apk_path().ok_or("dossier de mise à jour introuvable")?;
+    std::fs::write(&path, bytes).map_err(|e| format!("écriture impossible : {e}"))?;
+    reinstall()
+}
+
+/// Android: hands the downloaded APK to the system installer (again, after
+/// the user allowed installs or dismissed the confirmation).
+pub fn reinstall() -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let path = crate::platform::update_apk_path().ok_or("dossier de mise à jour introuvable")?;
+        if !std::path::Path::new(&path).is_file() {
+            return Err("mise à jour introuvable : télécharge-la de nouveau".into());
+        }
+        if !crate::platform::install_apk(&path) {
+            return Err("installateur indisponible".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+fn apply(bytes: &[u8]) -> Result<(), String> {
+    replace_self(bytes)
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -142,7 +203,7 @@ fn replace_self(bytes: &[u8]) -> Result<(), String> {
     res
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(target_os = "ios")]
 fn replace_self(_: &[u8]) -> Result<(), String> {
     Err("installation gérée par le système".into())
 }
@@ -182,7 +243,13 @@ mod tests {
             draft: false,
             prerelease: false,
             assets: asset_name()
-                .map(|n| vec![GhAsset { name: n.into(), browser_download_url: "https://example.invalid/a".into() }])
+                .map(|n| {
+                    vec![GhAsset {
+                        name: n.into(),
+                        browser_download_url: "https://example.invalid/a".into(),
+                        digest: Some("sha256:ABCDEF01".into()),
+                    }]
+                })
                 .unwrap_or_default(),
         }
     }
@@ -203,9 +270,17 @@ mod tests {
         let r = parse_release(rel("v0.3.0"), "0.2.0").expect("newer");
         assert_eq!(r.version, "0.3.0");
         assert_eq!(r.asset_url.is_some(), asset_name().is_some());
+        if asset_name().is_some() {
+            assert_eq!(r.sha256.as_deref(), Some("abcdef01"));
+        }
         assert!(parse_release(rel("v0.2.0"), "0.2.0").is_none());
         let mut pre = rel("v9.0.0");
         pre.prerelease = true;
         assert!(parse_release(pre, "0.2.0").is_none());
+    }
+
+    #[test]
+    fn sha256_is_lowercase_hex() {
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 }

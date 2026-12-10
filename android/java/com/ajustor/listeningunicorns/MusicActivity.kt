@@ -1,10 +1,12 @@
 package com.ajustor.listeningunicorns
 
 import android.Manifest
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.media.AudioAttributes
@@ -16,7 +18,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.widget.Toast
 import dev.rune.RuneActivity
+import java.io.File
 
 /**
  * Rune's activity plus the storage permission: asks for "Music and audio"
@@ -151,6 +155,69 @@ class MusicActivity : RuneActivity() {
         }
     }
 
+    // ── Now playing ──────────────────────────────────────────────────────────
+
+    // ── Self-update ──────────────────────────────────────────────────────────
+
+    /** Called from Rust: where to write a downloaded update's APK. */
+    fun updateApkPath(): String {
+        val dir = File(cacheDir, "updates").apply { mkdirs() }
+        return File(dir, UPDATE_APK).absolutePath
+    }
+
+    /**
+     * Called from Rust, on any thread: hands the APK to Android's package
+     * installer (same signing key: an update). Android asks once to allow
+     * installs from this app; from Android 12 on, later updates install
+     * without asking. The outcome comes back to [UpdateInstallReceiver].
+     */
+    fun installApk(path: String) {
+        runOnUiThread {
+            if (!packageManager.canRequestPackageInstalls()) {
+                Toast.makeText(
+                    this,
+                    "Autorise l'installation pour listeningUnicorns, puis touche « Installer ».",
+                    Toast.LENGTH_LONG,
+                ).show()
+                try {
+                    startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                } catch (_: RuntimeException) {
+                }
+                return@runOnUiThread
+            }
+            val context = applicationContext
+            Thread {
+                try {
+                    commitInstall(context, File(path))
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        Toast.makeText(context, "Mise à jour : installation impossible (${e.javaClass.simpleName})", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }.start()
+        }
+    }
+
+    /** Called from Rust, on any thread, while music plays (or a call paused it). */
+    fun showPlayback(title: String) {
+        runOnUiThread {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+                !getPreferences(MODE_PRIVATE).getBoolean(NOTIFY_ASKED, false)
+            ) {
+                // Without it the notification is hidden; playback goes on anyway.
+                getPreferences(MODE_PRIVATE).edit().putBoolean(NOTIFY_ASKED, true).apply()
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFY)
+            }
+            PlaybackService.show(this, title)
+        }
+    }
+
+    /** Called from Rust, on any thread, once playback stopped. */
+    fun hidePlayback() {
+        runOnUiThread { PlaybackService.hide() }
+    }
+
     /** Called from Rust when the user pauses or playback ends. */
     fun abandonAudioFocus() {
         runOnUiThread { releaseAudio() }
@@ -185,8 +252,52 @@ class MusicActivity : RuneActivity() {
     private external fun nativeVolume(level: Float)
 
     private companion object {
+        const val UPDATE_APK = "listening-unicorns-update.apk"
+
+        /** Writes [apk] into a new install session and commits it. */
+        fun commitInstall(context: Context, apk: File) {
+            val installer = context.packageManager.packageInstaller
+            // A session left over from an attempt that never finished.
+            installer.mySessions.forEach { runCatching { installer.abandonSession(it.sessionId) } }
+            val size = apk.length()
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                setAppPackageName(context.packageName)
+                setSize(size)
+                if (Build.VERSION.SDK_INT >= 31) {
+                    // Honoured once this app installed itself the last time.
+                    setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+                }
+            }
+            val id = installer.createSession(params)
+            try {
+                installer.openSession(id).use { session ->
+                    apk.inputStream().use { input ->
+                        session.openWrite("base.apk", 0, size).use { output ->
+                            input.copyTo(output, 64 * 1024)
+                            session.fsync(output)
+                        }
+                    }
+                    var flags = PendingIntent.FLAG_UPDATE_CURRENT
+                    // The system fills in the status extras.
+                    if (Build.VERSION.SDK_INT >= 31) flags = flags or PendingIntent.FLAG_MUTABLE
+                    val status = PendingIntent.getBroadcast(
+                        context,
+                        id,
+                        Intent(context, UpdateInstallReceiver::class.java).setPackage(context.packageName),
+                        flags,
+                    )
+                    session.commit(status.intentSender)
+                }
+            } catch (e: Exception) {
+                runCatching { installer.abandonSession(id) }
+                throw e
+            }
+        }
+
         const val REQUEST = 0x4d50
         const val ASKED = "storage_asked"
+        const val NOTIFY_ASKED = "notifications_asked"
+        const val REQUEST_NOTIFY = 0x4d51
         const val NOISY = 100
     }
 }

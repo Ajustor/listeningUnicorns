@@ -108,6 +108,33 @@ pub fn abandon_audio_focus() {
     android::call("abandonAudioFocus");
 }
 
+/// Shows (or updates) the "now playing" notification. On Android its
+/// foreground service keeps the app running while it plays in the
+/// background; elsewhere there is nothing to do.
+pub fn show_playback(title: &str) {
+    #[cfg(target_os = "android")]
+    android::call_str("showPlayback", title);
+    #[cfg(not(target_os = "android"))]
+    let _ = title;
+}
+
+pub fn hide_playback() {
+    #[cfg(target_os = "android")]
+    android::call("hidePlayback");
+}
+
+/// Android: where a downloaded update's APK goes (the app's cache).
+#[cfg(target_os = "android")]
+pub fn update_apk_path() -> Option<String> {
+    android::call_string("updateApkPath")
+}
+
+/// Android: hands the APK at `path` to the system's package installer.
+#[cfg(target_os = "android")]
+pub fn install_apk(path: &str) -> bool {
+    android::call_str("installApk", path)
+}
+
 /// Android's media volume (0..=1), as last reported; `u32::MAX` until then.
 static SYSTEM_VOLUME: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -253,22 +280,61 @@ mod android {
         call_with(method, "(F)V", &[jni::objects::JValue::Float(value)])
     }
 
+    /// Calls a `(Ljava/lang/String;)V` method of the running MusicActivity.
+    pub fn call_str(method: &str, value: &str) -> bool {
+        with_activity(|env, activity| {
+            let Ok(text) = env.new_string(value) else {
+                let _ = env.exception_clear();
+                return false;
+            };
+            let ok = env
+                .call_method(activity, method, "(Ljava/lang/String;)V", &[jni::objects::JValue::Object(&text)])
+                .is_ok();
+            if !ok {
+                let _ = env.exception_clear();
+            }
+            let _ = env.delete_local_ref(text);
+            ok
+        })
+        .unwrap_or(false)
+    }
+
+    /// Calls a `()Ljava/lang/String;` method of the running MusicActivity.
+    pub fn call_string(method: &str) -> Option<String> {
+        with_activity(|env, activity| {
+            let value = env
+                .call_method(activity, method, "()Ljava/lang/String;", &[])
+                .and_then(|v| v.l());
+            let result = match value {
+                Ok(obj) if !obj.is_null() => env.get_string(&obj.into()).ok().map(String::from),
+                _ => None,
+            };
+            if result.is_none() {
+                let _ = env.exception_clear();
+            }
+            result
+        })
+        .flatten()
+    }
+
     fn call_with(method: &str, sig: &str, args: &[jni::objects::JValue]) -> bool {
-        let Some(activity) = ACTIVITY.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-            return false;
-        };
+        with_activity(|env, activity| {
+            let ok = env.call_method(activity, method, sig, args).is_ok();
+            if !ok {
+                let _ = env.exception_clear();
+            }
+            ok
+        })
+        .unwrap_or(false)
+    }
+
+    /// Runs `f` on a thread attached to the JVM, with the running activity.
+    fn with_activity<R>(f: impl FnOnce(&mut JNIEnv, &JObject) -> R) -> Option<R> {
+        let activity = ACTIVITY.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
         let ctx = ndk_context::android_context();
         // SAFETY: JNI_OnLoad stored the process's JavaVM*, valid for its lifetime.
-        let Ok(vm) = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }) else {
-            return false;
-        };
-        let Ok(mut env) = vm.attach_current_thread() else {
-            return false;
-        };
-        let ok = env.call_method(activity.as_obj(), method, sig, args).is_ok();
-        if !ok {
-            let _ = env.exception_clear();
-        }
-        ok
+        let vm = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }).ok()?;
+        let mut env = vm.attach_current_thread().ok()?;
+        Some(f(&mut env, activity.as_obj()))
     }
 }
