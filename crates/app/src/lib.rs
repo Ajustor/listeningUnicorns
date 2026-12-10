@@ -6,6 +6,7 @@ pub mod folders;
 mod icons;
 mod null_audio;
 pub mod platform;
+mod session;
 pub mod state;
 pub mod ui;
 pub mod update;
@@ -122,6 +123,7 @@ pub fn spec() -> AppSpec<state::App> {
                     notes: String::new(),
                     page_url: String::new(),
                     asset_url: None,
+                    sha256: None,
                 });
             }),
             ("folders", |s| {

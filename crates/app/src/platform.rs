@@ -152,6 +152,33 @@ pub fn abandon_audio_focus() {
     android::call("abandonAudioFocus");
 }
 
+/// Shows (or updates) the "now playing" notification. On Android its
+/// foreground service keeps the app running while it plays in the
+/// background; elsewhere there is nothing to do.
+pub fn show_playback(title: &str) {
+    #[cfg(target_os = "android")]
+    android::call_str("showPlayback", title);
+    #[cfg(not(target_os = "android"))]
+    let _ = title;
+}
+
+pub fn hide_playback() {
+    #[cfg(target_os = "android")]
+    android::call("hidePlayback");
+}
+
+/// Android: where a downloaded update's APK goes (the app's cache).
+#[cfg(target_os = "android")]
+pub fn update_apk_path() -> Option<String> {
+    android::call_string("updateApkPath")
+}
+
+/// Android: hands the APK at `path` to the system's package installer.
+#[cfg(target_os = "android")]
+pub fn install_apk(path: &str) -> bool {
+    android::call_str("installApk", path)
+}
+
 /// Android's media volume (0..=1), as last reported; `u32::MAX` until then.
 static SYSTEM_VOLUME: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -360,6 +387,25 @@ mod android {
     /// Calls a `(F)V` method of the running MusicActivity.
     pub fn call_float(method: &str, value: f32) -> bool {
         call_with(method, "(F)V", &[jni::objects::JValue::Float(value)])
+    }
+
+    /// Calls a `(Ljava/lang/String;)V` method of the running MusicActivity.
+    pub fn call_str(method: &str, value: &str) -> bool {
+        with_activity(|env, activity| {
+            let Ok(text) = env.new_string(value) else {
+                let _ = env.exception_clear();
+                return false;
+            };
+            let ok = env
+                .call_method(activity, method, "(Ljava/lang/String;)V", &[jni::objects::JValue::Object(&text)])
+                .is_ok();
+            if !ok {
+                let _ = env.exception_clear();
+            }
+            let _ = env.delete_local_ref(text);
+            ok
+        })
+        .unwrap_or(false)
     }
 
     /// Calls a `()Ljava/lang/String;` method of the running MusicActivity.

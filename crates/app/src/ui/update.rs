@@ -6,23 +6,20 @@ use super::theme::{BOUNCY, Palette, SNAPPY, font};
 use super::widgets::pill_base;
 use crate::icons;
 use crate::state::App;
-use crate::update::{CURRENT_VERSION, SELF_REPLACE, UpdateState};
+use crate::update::{CURRENT_VERSION, IN_APP, SELF_REPLACE, UpdateState};
 
 fn action(s: &App, p: &Palette) -> Option<El> {
     Some(match &s.update {
         UpdateState::Available(_) => {
-            let label = if SELF_REPLACE {
-                "Mettre à jour"
-            } else {
-                "Télécharger"
-            };
+            let label = if IN_APP { "Mettre à jour" } else { "Télécharger" };
             pill_base("update-go", Some(&icons::REFRESH), label, true, p)
                 .on_press(|s: &mut App, tx: &mut Tx| s.install_update(tx))
         }
         UpdateState::Downloading(_) => pill_base("update-go", None, "Téléchargement…", false, p),
+        UpdateState::Installed(_) if !SELF_REPLACE => pill_base("update-go", Some(&icons::REFRESH), "Installer", true, p)
+            .on_press(|s: &mut App, tx: &mut Tx| s.install_update(tx)),
         UpdateState::Installed(_) => {
-            pill_base("update-go", Some(&icons::REFRESH), "Redémarrer", true, p)
-                .on_press(|s: &mut App, tx: &mut Tx| s.restart(tx))
+            pill_base("update-go", Some(&icons::REFRESH), "Redémarrer", true, p).on_press(|s: &mut App, tx: &mut Tx| s.restart(tx))
         }
         _ => return None,
     })
@@ -34,16 +31,10 @@ pub fn banner(s: &App, p: &Palette, width: f32, top: f32, wide: bool) -> Option<
         return None;
     }
     let version = match &s.update {
-        UpdateState::Available(r) | UpdateState::Downloading(r) | UpdateState::Installed(r) => {
-            r.version.clone()
-        }
+        UpdateState::Available(r) | UpdateState::Downloading(r) | UpdateState::Installed(r) => r.version.clone(),
         _ => return None,
     };
-    let card_w = if wide {
-        380.0
-    } else {
-        (width - 24.0).max(200.0)
-    };
+    let card_w = if wide { 380.0 } else { (width - 24.0).max(200.0) };
     let x = if wide { width - card_w - 24.0 } else { 12.0 };
     let card = row()
         .key("update-banner")
@@ -74,11 +65,7 @@ pub fn banner(s: &App, p: &Palette, width: f32, top: f32, wide: bool) -> Option<
                 .min_w(0.0)
                 .gap(2.0)
                 .child(text("Nouvelle version").font(font::BODY).color(p.text))
-                .child(
-                    text(format!("{CURRENT_VERSION} → {version}"))
-                        .font(font::SMALL)
-                        .color(p.dim),
-                ),
+                .child(text(format!("{CURRENT_VERSION} → {version}")).font(font::SMALL).color(p.dim)),
         )
         .child(action(s, p)?)
         .child(
@@ -103,10 +90,10 @@ pub fn about(s: &App, p: &Palette) -> El {
         UpdateState::UpToDate => "L'application est à jour.".to_string(),
         UpdateState::Available(r) => format!("Version {} disponible.", r.version),
         UpdateState::Downloading(r) => format!("Téléchargement de la version {}…", r.version),
-        UpdateState::Installed(r) => format!(
-            "Version {} installée : redémarre pour l'utiliser.",
-            r.version
-        ),
+        UpdateState::Installed(r) if !SELF_REPLACE => {
+            format!("Version {} téléchargée : confirme son installation (ou touche « Installer »).", r.version)
+        }
+        UpdateState::Installed(r) => format!("Version {} installée : redémarre pour l'utiliser.", r.version),
         UpdateState::Failed(e) => format!("Échec : {e}"),
     };
     let mut buttons = row().gap(10.0).flex_wrap();
@@ -115,18 +102,8 @@ pub fn about(s: &App, p: &Palette) -> El {
     } else {
         let busy = matches!(s.update, UpdateState::Checking);
         buttons = buttons.child(
-            pill_base(
-                "update-check",
-                Some(&icons::REFRESH),
-                if busy {
-                    "Recherche…"
-                } else {
-                    "Rechercher une mise à jour"
-                },
-                false,
-                p,
-            )
-            .on_press(|s: &mut App| s.check_updates(true)),
+            pill_base("update-check", Some(&icons::REFRESH), if busy { "Recherche…" } else { "Rechercher une mise à jour" }, false, p)
+                .on_press(|s: &mut App| s.check_updates(true)),
         );
     }
     col()
