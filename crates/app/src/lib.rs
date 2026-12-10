@@ -1,6 +1,7 @@
 //! listeningUnicorns: Rune interface over the clean-architecture core
 //! (`domain`, `application`, `infrastructure`).
 
+pub mod folder_tree;
 pub mod folders;
 mod icons;
 mod null_audio;

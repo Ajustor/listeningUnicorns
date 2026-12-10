@@ -16,6 +16,7 @@ use domain::entities::player_state::{PlaybackStatus, RepeatMode};
 use domain::entities::track::{Track, TrackId};
 use rune::{Image, ImageCache, TextEdit, Tx, Waker};
 
+use crate::folder_tree::{self, FolderNode};
 use crate::folders::Browser;
 use crate::platform::{self, Access, Focus};
 use crate::update::{self, UpdateState};
@@ -102,6 +103,8 @@ pub enum View {
     Settings,
     Album(usize),
     Artist(usize),
+    /// A folder of the library, shown as an album of sub-albums.
+    Folder(usize),
 }
 
 impl View {
@@ -144,6 +147,15 @@ impl PlayerSnap {
         }
     }
 
+    /// The volume the slider shows: the system's where the app follows it
+    /// (Android), else the user's even while ducked.
+    fn shown(mut self, ducked: Option<f32>) -> Self {
+        if let Some(v) = platform::system_volume().or(ducked) {
+            self.volume = v;
+        }
+        self
+    }
+
     pub fn playing(&self) -> bool {
         self.status == PlaybackStatus::Playing
     }
@@ -173,11 +185,13 @@ enum Msg {
 pub struct App {
     pub tracks: Vec<Track>,
     /// Lower-cased "title artist album" per track, for search.
-    haystack: Vec<String>,
+    pub(crate) haystack: Vec<String>,
     pub by_id: HashMap<TrackId, usize>,
     /// Track index → album index.
     pub album_of: Vec<usize>,
     pub albums: Vec<Album>,
+    /// The folder tree under `lib_root` (node 0 is `lib_root` itself).
+    pub folders: Vec<FolderNode>,
     pub artists: Vec<Artist>,
     /// Track indices in the chosen `sort` order.
     pub order: Vec<usize>,
@@ -254,6 +268,7 @@ impl App {
             artists: Vec::new(),
             order: Vec::new(),
             album_order: Vec::new(),
+            folders: Vec::new(),
             artist_order: Vec::new(),
             sort: load_setting("sort").and_then(|v| Sort::from_id(&v)).unwrap_or(Sort::Folders),
             lib_root: dir.clone(),
@@ -330,6 +345,23 @@ impl App {
                         self.albums[i].title, self.albums[i].artist
                     ))
                     .contains(&q)
+            })
+            .collect()
+    }
+
+    /// Sub-folders of `parent` matching the search (by name or by a track).
+    pub fn filtered_folders(&self, parent: usize) -> Vec<usize> {
+        let q = self.query();
+        let Some(node) = self.folders.get(parent) else {
+            return Vec::new();
+        };
+        node.children
+            .iter()
+            .copied()
+            .filter(|&f| {
+                q.is_empty()
+                    || normalize(&self.folders[f].name).contains(&q)
+                    || self.folders[f].all.iter().any(|&t| self.haystack[t].contains(&q))
             })
             .collect()
     }
@@ -472,6 +504,12 @@ impl App {
     }
 
     pub fn set_volume(&mut self, v: f32) {
+        // Android: the slider is the system media volume (the player
+        // itself stays at full volume, see `setup`).
+        if platform::set_system_volume(v) {
+            self.refresh();
+            return;
+        }
         self.ducked = None;
         let res = services().player.lock().unwrap().set_volume(v);
         self.after(res);
@@ -532,7 +570,8 @@ impl App {
             }
             Focus::Duck => {
                 if playing && self.ducked.is_none() {
-                    let v = self.player.volume;
+                    // The player's own volume, not the system one shown.
+                    let v = PlayerSnap::read().volume;
                     self.ducked = Some(v);
                     let _ = services().player.lock().unwrap().set_volume(v * 0.25);
                 }
@@ -552,10 +591,7 @@ impl App {
     }
 
     fn refresh(&mut self) {
-        self.player = PlayerSnap::read();
-        if let Some(v) = self.ducked {
-            self.player.volume = v; // the slider keeps showing the user's volume
-        }
+        self.player = PlayerSnap::read().shown(self.ducked);
         self.request_current_cover();
     }
 
@@ -800,6 +836,10 @@ impl App {
             }
         }
         self.albums = albums;
+        self.folders = folder_tree::build(
+            &self.lib_root,
+            self.tracks.iter().enumerate().map(|(i, t)| (i, t.path.as_path())),
+        );
 
         let mut artists: Vec<Artist> = Vec::new();
         let mut aidx: HashMap<String, usize> = HashMap::new();
@@ -895,6 +935,10 @@ pub fn setup(s: &mut App, waker: Waker) {
     }
     platform::set_waker(waker.clone());
     s.waker = Some(waker);
+    if cfg!(target_os = "android") && !s.demo {
+        // The system media volume does the attenuation (see `set_volume`).
+        let _ = services().player.lock().unwrap().set_volume(1.0);
+    }
     if !s.demo {
         s.access = platform::storage_access();
         // Without the permission the scan would find nothing: it starts
@@ -1011,10 +1055,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         let mut p = services().player.lock().unwrap();
         p.tick();
     }
-    let mut snap = PlayerSnap::read();
-    if let Some(v) = s.ducked {
-        snap.volume = v;
-    }
+    let snap = PlayerSnap::read().shown(s.ducked);
     if snap != was {
         let track_changed = snap.current != was.current;
         s.player = snap;
@@ -1162,10 +1203,10 @@ pub fn demo_scene(s: &mut App) {
         .unwrap_or_else(|_| services().default_dir.clone());
     let lib = services().library.clone();
     let _ = lib.scan_and_index(&dir);
+    s.lib_root = dir.clone();
     s.set_library(lib.get_all_tracks().unwrap_or_default());
     s.loaded = true;
     s.music_dir = TextEdit::new(dir.to_string_lossy().into_owned());
-    s.lib_root = dir.clone();
     s.resort();
     let images = ImageCache::new(Arc::new(|| {}));
     for a in 0..s.albums.len() {

@@ -30,6 +30,7 @@ fn app() -> App {
             tracks.push(tr);
         }
     }
+    s.lib_root = PathBuf::from("/m");
     s.set_library(tracks);
     s.loaded = true;
     s
@@ -84,6 +85,7 @@ fn phone_tabs_navigate_and_album_opens() {
     assert!(rt.find("sidebar").is_none());
     tap(&mut rt, "tab/1");
     assert_eq!(rt.state.view, View::Albums);
+    tap(&mut rt, "sort-Album"); // tag albums (folders have their own test)
     let key = format!("album-{}", rt.state.albums[0].key);
     tap(&mut rt, &key);
     assert_eq!(rt.state.view, View::Album(0));
@@ -167,4 +169,36 @@ fn sort_bar_changes_the_order() {
     assert_eq!(rt.state.sort, crate::state::Sort::Title);
     tap(&mut rt, "sort-Dossiers");
     assert_eq!(rt.state.sort, crate::state::Sort::Folders);
+}
+
+#[test]
+fn albums_tab_lists_folders_and_opens_sub_albums() {
+    let mut s = app();
+    // A sub-folder inside "Marées": a sub-album.
+    let mut tracks: Vec<Track> = s.tracks.clone();
+    tracks.push(Track::new("Bonus", "Nova Lune", "Marées", PathBuf::from("/m/Marées/Live/Bonus.mp3")));
+    s.set_library(tracks);
+    s.set_sort(crate::state::Sort::Folders);
+    let names = |s: &App, ids: Vec<usize>| ids.iter().map(|&f| s.folders[f].name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&s, s.filtered_folders(0)), ["Marées", "Soleil"]);
+    let marees = s.filtered_folders(0)[0];
+    assert_eq!(names(&s, s.filtered_folders(marees)), ["Live"]);
+    assert_eq!(s.folders[marees].all.len(), 4);
+    s.search = rune::TextEdit::new("bonus");
+    assert_eq!(names(&s, s.filtered_folders(0)), ["Marées"]);
+
+    let mut rt = Runtime::new(app(), crate::ui::view, (390.0, 844.0), Env::new(true, 1.0));
+    rt.state.set_sort(crate::state::Sort::Folders);
+    rt.state.go(View::Albums);
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let soleil = rt.state.filtered_folders(0)[1];
+    tap(&mut rt, &format!("folder-{soleil}"));
+    assert_eq!(rt.state.view, View::Folder(soleil));
+    assert!(rt.find("folder-play").is_some());
+    let order: Vec<_> = rt.state.folders[soleil].all.iter().map(|&t| rt.state.tracks[t].title.as_str()).collect();
+    assert_eq!(order, ["Chaleur", "Oasis", "Sable"]);
+    tap(&mut rt, "back");
+    assert_eq!(rt.state.view, View::Albums);
 }

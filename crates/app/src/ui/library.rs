@@ -27,6 +27,7 @@ pub fn content(s: &App, cx: &mut Cx<App>, p: &Palette, wide: bool) -> El {
         View::Settings => super::settings::page(s, p, pad),
         View::Album(a) => album_page(s, *a, p, pad, wide),
         View::Artist(a) => artist_page(s, *a, p, pad, width),
+        View::Folder(f) => folder_page(s, *f, p, pad, wide, width),
     };
 
     // Soft halo of the current artwork's colour behind the header.
@@ -455,6 +456,9 @@ fn library_empty(s: &App, p: &Palette) -> El {
 // ── Albums ───────────────────────────────────────────────────────────────────
 
 fn albums_page(s: &App, p: &Palette, pad: f32, width: f32) -> El {
+    if s.sort == Sort::Folders && !s.folders.is_empty() {
+        return folder_albums_page(s, p, pad, width);
+    }
     let albums = s.filtered_albums();
     let sub = (!s.albums.is_empty()).then(|| plural(s.albums.len(), "album", "albums"));
     let page = col()
@@ -532,6 +536,198 @@ fn album_card(s: &App, a: usize, n: usize, p: &Palette) -> El {
                 )
                 .child(text(sub).font(font::SMALL).color(p.dim).truncate()),
         )
+}
+
+// ── Folders as albums ────────────────────────────────────────────────────────
+
+/// "Dossiers" order: each folder of the music folder is an album.
+fn folder_albums_page(s: &App, p: &Palette, pad: f32, width: f32) -> El {
+    let root = &s.folders[0];
+    let folders = s.filtered_folders(0);
+    let sub = (!root.children.is_empty()).then(|| plural(root.children.len(), "album", "albums"));
+    let mut page = col()
+        .key("albums-page")
+        .w_full()
+        .pb(24.0)
+        .child(header(s, "Albums", sub, p, pad, true));
+    if s.tracks.is_empty() {
+        return page.child(library_empty(s, p));
+    }
+    let loose = loose_tracks(s, 0);
+    if folders.is_empty() && loose.is_empty() {
+        return page.child(empty(
+            "no-match",
+            &icons::SEARCH,
+            "Aucun album",
+            "Rien ne correspond à ta recherche.",
+            p,
+        ));
+    }
+    page = page
+        .child(sort_bar(s, p, pad))
+        .child(folder_grid(s, "folder-grid", &folders, p, pad, width));
+    if !loose.is_empty() {
+        page = page
+            .child(section_title("loose-title", "Hors album", p, pad))
+            .child(track_rows("loose-rows", Rc::new(loose), pad, true, p));
+    }
+    page
+}
+
+/// Tracks directly inside folder `f` matching the search.
+fn loose_tracks(s: &App, f: usize) -> Vec<usize> {
+    let q = s.query();
+    s.folders[f]
+        .tracks
+        .iter()
+        .copied()
+        .filter(|&t| q.is_empty() || s.haystack[t].contains(&q))
+        .collect()
+}
+
+fn section_title(key: &str, label: &str, p: &Palette, pad: f32) -> El {
+    el().key(key.to_string())
+        .px(pad)
+        .pt(22.0)
+        .pb(8.0)
+        .child(text(label.to_string()).font(font::H2).color(p.text))
+}
+
+fn folder_grid(s: &App, key: &str, folders: &[usize], p: &Palette, pad: f32, width: f32) -> El {
+    let min = if width < 500.0 { 140.0 } else { 170.0 };
+    let mut grid = el()
+        .key(key.to_string())
+        .w_full()
+        .px(pad)
+        .gap(18.0)
+        .auto_fill_columns(min);
+    for (n, &f) in folders.iter().enumerate() {
+        grid = grid.child(folder_card(s, f, n, p));
+    }
+    grid
+}
+
+/// "3 sous-albums · 24 titres".
+fn folder_info(s: &App, f: usize) -> String {
+    let node = &s.folders[f];
+    let titles = plural(node.all.len(), "titre", "titres");
+    if node.children.is_empty() {
+        titles
+    } else {
+        format!("{} · {titles}", plural(node.children.len(), "sous-album", "sous-albums"))
+    }
+}
+
+fn folder_card(s: &App, f: usize, n: usize, p: &Palette) -> El {
+    let node = &s.folders[f];
+    let cover = node.all.first().and_then(|&t| s.album_of.get(t).copied());
+    col()
+        .key(format!("folder-{f}"))
+        .role("button")
+        .label(node.name.clone())
+        .gap(8.0)
+        .min_w(0.0)
+        .hover_scale(1.03)
+        .press_scale(0.96)
+        .motion(SNAPPY)
+        .transition(Transition::opacity().combined(Transition::offset(0.0, 16.0)))
+        .transition_motion(
+            rune::Spring::new(0.4 + (n.min(12) as f32) * 0.03, 0.1),
+            SNAPPY,
+        )
+        .on_press(move |s: &mut App| s.go(View::Folder(f)))
+        .child(
+            artwork(s, format!("fcover-{f}"), cover, None, 14.0, p).shadow(
+                8.0,
+                24.0,
+                Color::BLACK.alpha(0.35),
+            ),
+        )
+        .child(
+            col()
+                .gap(2.0)
+                .min_w(0.0)
+                .child(text(node.name.clone()).font(font::BODY).color(p.text).truncate())
+                .child(text(folder_info(s, f)).font(font::SMALL).color(p.dim).truncate()),
+        )
+}
+
+/// A folder: its sub-albums, then the tracks directly inside it.
+fn folder_page(s: &App, f: usize, p: &Palette, pad: f32, wide: bool, width: f32) -> El {
+    let Some(node) = s.folders.get(f) else {
+        return col().key("folder-gone").child(back_bar(p, pad));
+    };
+    let all: Rc<Vec<usize>> = Rc::new(node.all.clone());
+    let total: f64 = node
+        .all
+        .iter()
+        .filter_map(|&t| s.tracks[t].duration)
+        .map(|d| d.as_secs_f64())
+        .sum();
+    let label = if node.parent == Some(0) { "ALBUM" } else { "SOUS-ALBUM" };
+    let mut titles = col()
+        .gap(6.0)
+        .min_w(0.0)
+        .shrink()
+        .child(text(label).font(font::NAV).color(p.accent))
+        .child(text(node.name.clone()).font(font::H1).color(p.text).wrap());
+    if let Some(parent) = node.parent.filter(|&pa| pa != 0) {
+        titles = titles.child(
+            text(s.folders[parent].name.clone())
+                .font(font::BODY)
+                .color(p.dim)
+                .role("link")
+                .on_press(move |s: &mut App| s.go(View::Folder(parent))),
+        );
+    }
+    titles = titles
+        .child(text(format!("{} · {}", folder_info(s, f), fmt_time(total))).font(font::SMALL).color(p.faint))
+        .child(
+            row()
+                .pt(10.0)
+                .gap(10.0)
+                .child(pill("folder-play", Some(&icons::PLAY), "Lecture", true, p, {
+                    let all = all.clone();
+                    move |s: &mut App| s.play_list(&all, 0)
+                }))
+                .child(pill("folder-shuffle", Some(&icons::SHUFFLE), "Aléatoire", false, p, {
+                    let all = all.clone();
+                    move |s: &mut App| s.shuffle_list(&all)
+                })),
+        );
+    let cover_size = if wide { 220.0 } else { 200.0 };
+    let cover_album = node.all.first().and_then(|&t| s.album_of.get(t).copied());
+    let cover = artwork(s, format!("folder-hero-{f}"), cover_album, Some(cover_size), 18.0, p)
+        .shadow(14.0, 40.0, Color::BLACK.alpha(0.5));
+    let hero = if wide {
+        row().w_full().gap(28.0).items_end().child(cover).child(titles)
+    } else {
+        col()
+            .w_full()
+            .gap(18.0)
+            .items_center()
+            .child(cover)
+            .child(titles.items_center())
+    };
+    let mut page = col()
+        .key(format!("folder-page-{f}"))
+        .w_full()
+        .pb(24.0)
+        .transition(Transition::opacity().combined(Transition::offset(24.0, 0.0)))
+        .child(back_bar(p, pad))
+        .child(col().w_full().px(pad).pb(20.0).child(hero));
+    if !node.children.is_empty() {
+        page = page
+            .child(section_title("sub-title", "Sous-albums", p, pad))
+            .child(folder_grid(s, "sub-grid", &node.children, p, pad, width));
+    }
+    if !node.tracks.is_empty() {
+        if !node.children.is_empty() {
+            page = page.child(section_title("own-title", "Titres", p, pad));
+        }
+        page = page.child(track_rows("folder-rows", Rc::new(node.tracks.clone()), pad, false, p));
+    }
+    page
 }
 
 fn album_page(s: &App, a: usize, p: &Palette, pad: f32, wide: bool) -> El {
