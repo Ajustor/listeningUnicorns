@@ -494,6 +494,8 @@ mod downloads {
         s.on_download(DownloadEvent::Cancelled { id: 1 });
         s.on_download(DownloadEvent::Idle);
         assert!(s.scanning, "the deferred scan runs once idle");
+        // The scan runs on its own thread: let it end before the library is released.
+        wait_for(&mut s, |s| !s.scanning);
     }
 
     #[test]
