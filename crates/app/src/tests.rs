@@ -1,7 +1,7 @@
 //! Headless UI tests: real layout and input, no window or sound card needed.
 
 use std::path::PathBuf;
-use std::sync::Once;
+use std::sync::{Mutex, MutexGuard, Once};
 
 use domain::entities::track::Track;
 use rune::{Env, Runtime};
@@ -9,6 +9,31 @@ use rune::{Env, Runtime};
 use crate::state::{App, View, fmt_time, normalize};
 
 static INIT: Once = Once::new();
+
+/// Every test shares one process-wide library (`services().library`); scans
+/// clear it, so tests that index into it or read it must not overlap.
+static LIBRARY: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// Held from the test's first app until its thread ends.
+    static HELD: std::cell::RefCell<Option<MutexGuard<'static, ()>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn library_lock() -> MutexGuard<'static, ()> {
+    LIBRARY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Installs the services and takes the library for the rest of this test
+/// (re-entrant on the test's own thread).
+fn init_services() {
+    HELD.with(|h| {
+        let mut h = h.borrow_mut();
+        if h.is_none() {
+            *h = Some(library_lock());
+        }
+    });
+    INIT.call_once(crate::install_services);
+}
 
 /// A fresh configuration folder per app, so tests never touch the real one.
 fn config_dir() -> PathBuf {
@@ -26,7 +51,7 @@ fn app() -> App {
 /// A test app on this configuration folder; its offline folder is next to
 /// it, so scans never touch the real one.
 fn app_in(config: PathBuf) -> App {
-    INIT.call_once(crate::install_services);
+    init_services();
     let mut s = App::new_with_config_dir(config.clone());
     s.set_offline_dir(config.join("offline"));
     s.demo = true;
@@ -631,7 +656,7 @@ mod downloads {
 #[test]
 fn without_a_config_folder_settings_stay_in_memory_and_the_user_is_told_once() {
     use domain::entities::source::{Source, SourceId, SourceKind};
-    INIT.call_once(crate::install_services);
+    init_services();
     let mut s = App::new_with_config(None);
     let id = SourceId::new();
     s.sources
