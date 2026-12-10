@@ -250,7 +250,15 @@ class MusicActivity : RuneActivity() {
     }
 
     /** Called from Rust, on any thread, while music plays (or a call paused it). */
-    fun showPlayback(title: String) {
+    fun showPlayback(
+        title: String,
+        artist: String,
+        album: String,
+        durationMs: Long,
+        positionMs: Long,
+        playing: Boolean,
+        cover: ByteArray?,
+    ) {
         runOnUiThread {
             if (Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
@@ -260,7 +268,7 @@ class MusicActivity : RuneActivity() {
                 getPreferences(MODE_PRIVATE).edit().putBoolean(ASKED_NOTIFICATIONS, true).apply()
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
             }
-            PlaybackService.show(this, title)
+            PlaybackService.show(this, "$title · $artist")
         }
     }
 

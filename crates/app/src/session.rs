@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use application::usecases::player_usecase::PlayerUseCase;
 use domain::entities::player_state::PlaybackStatus;
+use domain::entities::track::TrackId;
 use rune::Waker;
 
-use crate::platform::{self, Focus};
+use crate::platform::{self, Focus, MediaCommand};
 use crate::state::services;
 
 /// What the player looks like from here.
@@ -24,8 +25,12 @@ pub trait Playback {
     fn volume(&self) -> f32;
     fn set_volume(&mut self, v: f32);
     fn tick(&mut self);
-    /// What the media notification shows for the current track.
-    fn title(&self) -> Option<String>;
+    fn next(&mut self);
+    fn previous(&mut self);
+    fn seek(&mut self, to: Duration);
+    fn stop(&mut self);
+    /// What the media notification shows for the current track (no cover).
+    fn now_playing(&self) -> Option<NowPlaying>;
     /// Changes worth waking the UI for.
     fn key(&self) -> (PlaybackStatus, Option<String>);
 }
@@ -46,12 +51,62 @@ impl Playback for PlayerUseCase {
     fn tick(&mut self) {
         PlayerUseCase::tick(self);
     }
-    fn title(&self) -> Option<String> {
-        self.current_track().map(|t| format!("{} · {}", t.title, t.artist))
+    fn next(&mut self) {
+        let _ = self.skip_to_next();
+    }
+    fn previous(&mut self) {
+        let _ = PlayerUseCase::previous(self);
+    }
+    fn seek(&mut self, to: Duration) {
+        let _ = PlayerUseCase::seek(self, to);
+    }
+    fn stop(&mut self) {
+        let _ = PlayerUseCase::stop(self);
+    }
+    fn now_playing(&self) -> Option<NowPlaying> {
+        let t = self.current_track()?;
+        let s = self.get_state();
+        let duration = t.duration.unwrap_or(s.duration);
+        Some(NowPlaying {
+            title: t.title,
+            artist: t.artist,
+            album: t.album,
+            duration_ms: duration.as_millis() as u64,
+            position_ms: s.position.as_millis() as u64,
+            playing: s.status == PlaybackStatus::Playing,
+            cover: None,
+        })
     }
     fn key(&self) -> (PlaybackStatus, Option<String>) {
         let s = self.get_state();
-        (s.status, s.current_track_id.as_ref().map(|id| id.to_string()))
+        (
+            s.status,
+            s.current_track_id.as_ref().map(|id| id.to_string()),
+        )
+    }
+}
+
+/// What the media notification and the lock screen show.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NowPlaying {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: u64,
+    pub position_ms: u64,
+    pub playing: bool,
+    /// Raw embedded picture; joined by `with_session`, never compared.
+    pub cover: Option<Vec<u8>>,
+}
+
+impl NowPlaying {
+    /// Same display, whatever the position and the cover.
+    fn same_display(&self, other: &NowPlaying) -> bool {
+        self.title == other.title
+            && self.artist == other.artist
+            && self.album == other.album
+            && self.duration_ms == other.duration_ms
+            && self.playing == other.playing
     }
 }
 
@@ -61,7 +116,7 @@ pub enum Effect {
     RequestFocus,
     AbandonFocus,
     /// Shows (or updates) the media notification and its service.
-    Show(String),
+    Show(NowPlaying),
     Hide,
 }
 
@@ -74,7 +129,9 @@ pub struct Session {
     /// The player's volume before a notification lowered it.
     ducked: Option<f32>,
     /// What the media notification shows, when it is up.
-    shown: Option<String>,
+    shown: Option<NowPlaying>,
+    /// A seek happened: publish the new position even if nothing else changed.
+    republish: bool,
 }
 
 impl Session {
@@ -116,13 +173,45 @@ impl Session {
         }
     }
 
+    /// A media button, the lock screen or the notification asked for something.
+    pub fn on_command(&mut self, p: &mut impl Playback, cmd: MediaCommand) {
+        let Some(now) = p.now_playing() else { return };
+        self.user_acted();
+        match cmd {
+            MediaCommand::Play => {
+                if !p.playing() {
+                    p.toggle();
+                }
+            }
+            MediaCommand::Pause => {
+                if p.playing() {
+                    p.toggle();
+                }
+            }
+            MediaCommand::Toggle => p.toggle(),
+            MediaCommand::Next => p.next(),
+            MediaCommand::Previous => p.previous(),
+            MediaCommand::SeekTo(to) => {
+                let to = if now.duration_ms > 0 {
+                    to.min(Duration::from_millis(now.duration_ms))
+                } else {
+                    to
+                };
+                p.seek(to);
+                self.republish = true;
+            }
+            MediaCommand::Stop => p.stop(),
+        }
+    }
+
     /// The user acted: an earlier interruption no longer resumes playback.
     pub fn user_acted(&mut self) {
         self.resume_on_gain = false;
     }
 
-    /// Holds audio focus and the media notification exactly while playing
-    /// (or paused by an interruption that will resume).
+    /// Holds audio focus exactly while playing (or paused by an interruption
+    /// that will resume); keeps the media notification up while a track is
+    /// current, playing or paused.
     pub fn sync(&mut self, p: &impl Playback) -> Vec<Effect> {
         let mut fx = Vec::new();
         let active = p.playing() || self.resume_on_gain;
@@ -133,13 +222,26 @@ impl Session {
             self.focus = false;
             fx.push(Effect::AbandonFocus);
         }
-        let shown = if active { Some(p.title().unwrap_or_default()) } else { None };
-        if shown != self.shown {
-            fx.push(match &shown {
-                Some(t) => Effect::Show(t.clone()),
-                None => Effect::Hide,
-            });
-            self.shown = shown;
+        let republish = std::mem::take(&mut self.republish);
+        match p.now_playing() {
+            Some(now) => {
+                let changed = self
+                    .shown
+                    .as_ref()
+                    .is_none_or(|old| !old.same_display(&now));
+                if changed || republish {
+                    fx.push(Effect::Show(now.clone()));
+                }
+                // The position is only kept for the next comparison's sake.
+                if changed {
+                    self.shown = Some(now);
+                }
+            }
+            None => {
+                if self.shown.take().is_some() {
+                    fx.push(Effect::Hide);
+                }
+            }
         }
         fx
     }
@@ -156,17 +258,43 @@ fn with_session<R>(f: impl FnOnce(&mut Session, &mut PlayerUseCase) -> R) -> R {
     let mut player = services().player.lock().unwrap_or_else(|e| e.into_inner());
     let out = f(session, &mut player);
     let fx = session.sync(&*player);
+    let track = player.get_state().current_track_id.clone();
     drop(player);
     drop(guard);
     for e in fx {
         match e {
             Effect::RequestFocus => platform::request_audio_focus(),
             Effect::AbandonFocus => platform::abandon_audio_focus(),
-            Effect::Show(title) => platform::show_playback(&title),
+            Effect::Show(mut now) => {
+                now.cover = cover_of(track.as_ref());
+                platform::show_playback(&now);
+            }
             Effect::Hide => platform::hide_playback(),
         }
     }
     out
+}
+
+/// The track whose picture is cached, and that picture.
+static COVER: Mutex<Option<(TrackId, Option<Vec<u8>>)>> = Mutex::new(None);
+
+/// The embedded picture of the track, looked up only when the track changes.
+/// Called with no lock held.
+fn cover_of(track: Option<&TrackId>) -> Option<Vec<u8>> {
+    let id = track?;
+    if let Some((cached, cover)) = COVER.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && cached == id
+    {
+        return cover.clone();
+    }
+    let cover = services()
+        .library
+        .artwork(id)
+        .ok()
+        .flatten()
+        .map(|a| a.data);
+    *COVER.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.clone(), cover.clone()));
+    cover
 }
 
 /// The user played, paused, skipped…: follow the new state right away.
@@ -176,7 +304,11 @@ pub fn user_acted() {
 
 /// Volume of the player before a notification lowered it, if it did.
 pub fn ducked() -> Option<f32> {
-    SESSION.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.ducked)
+    SESSION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|s| s.ducked)
 }
 
 /// The user set the volume: a lowered volume is no longer restored.
@@ -197,6 +329,9 @@ pub fn start(waker: Waker) {
                     std::thread::sleep(Duration::from_millis(250));
                     let changed = with_session(|s, p| {
                         let before = p.key();
+                        for cmd in platform::take_media_commands() {
+                            s.on_command(p, cmd);
+                        }
                         for change in platform::take_focus_events() {
                             s.on_focus(p, change);
                         }
@@ -215,12 +350,17 @@ pub fn start(waker: Waker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::MediaCommand;
 
     #[derive(Default)]
     struct Fake {
         playing: bool,
         volume: f32,
         title: Option<String>,
+        position_ms: u64,
+        duration_ms: u64,
+        upcoming: Vec<String>,
+        seeked: Option<Duration>,
     }
 
     impl Playback for Fake {
@@ -237,29 +377,84 @@ mod tests {
             self.volume = v;
         }
         fn tick(&mut self) {}
-        fn title(&self) -> Option<String> {
-            self.title.clone()
+        fn next(&mut self) {
+            if self.upcoming.is_empty() {
+                self.stop();
+            } else {
+                self.title = Some(self.upcoming.remove(0));
+                self.position_ms = 0;
+            }
+        }
+        fn previous(&mut self) {
+            self.position_ms = 0;
+        }
+        fn seek(&mut self, to: Duration) {
+            self.seeked = Some(to);
+            self.position_ms = to.as_millis() as u64;
+        }
+        fn stop(&mut self) {
+            self.title = None;
+            self.playing = false;
+        }
+        fn now_playing(&self) -> Option<NowPlaying> {
+            self.title.clone().map(|title| NowPlaying {
+                title,
+                artist: "Nova".into(),
+                album: "Aube".into(),
+                duration_ms: self.duration_ms,
+                position_ms: self.position_ms,
+                playing: self.playing,
+                cover: None,
+            })
         }
         fn key(&self) -> (PlaybackStatus, Option<String>) {
-            let status = if self.playing { PlaybackStatus::Playing } else { PlaybackStatus::Paused };
+            let status = if self.playing {
+                PlaybackStatus::Playing
+            } else {
+                PlaybackStatus::Paused
+            };
             (status, self.title.clone())
         }
     }
 
     fn playing(title: &str) -> Fake {
-        Fake { playing: true, volume: 1.0, title: Some(title.into()) }
+        Fake {
+            playing: true,
+            volume: 1.0,
+            title: Some(title.into()),
+            ..Fake::default()
+        }
+    }
+
+    fn show_of(fx: &[Effect]) -> &NowPlaying {
+        fx.iter()
+            .find_map(|e| {
+                if let Effect::Show(n) = e {
+                    Some(n)
+                } else {
+                    None
+                }
+            })
+            .expect("a Show effect")
     }
 
     #[test]
-    fn playing_holds_focus_and_notification_until_paused() {
+    fn playing_holds_focus_and_notification_until_the_track_ends() {
         let mut s = Session::default();
-        let mut p = playing("Sel · Nova");
-        assert_eq!(s.sync(&p), [Effect::RequestFocus, Effect::Show("Sel · Nova".into())]);
+        let mut p = playing("Sel");
+        let fx = s.sync(&p);
+        assert_eq!(fx[0], Effect::RequestFocus);
+        assert_eq!(show_of(&fx).title, "Sel");
         assert_eq!(s.sync(&p), []);
-        p.title = Some("Phare · Nova".into());
-        assert_eq!(s.sync(&p), [Effect::Show("Phare · Nova".into())], "next track updates it");
+        p.title = Some("Phare".into());
+        let fx = s.sync(&p);
+        assert_eq!(show_of(&fx).title, "Phare", "next track updates it");
         p.playing = false;
-        assert_eq!(s.sync(&p), [Effect::AbandonFocus, Effect::Hide]);
+        let fx = s.sync(&p);
+        assert_eq!(fx[0], Effect::AbandonFocus);
+        assert!(!show_of(&fx).playing, "paused keeps the notification");
+        p.title = None;
+        assert_eq!(s.sync(&p), [Effect::Hide], "no current track: gone");
     }
 
     #[test]
@@ -269,7 +464,9 @@ mod tests {
         s.sync(&p);
         s.on_focus(&mut p, Focus::LossTransient);
         assert!(!p.playing);
-        assert_eq!(s.sync(&p), [], "still ours while the call lasts");
+        let fx = s.sync(&p);
+        assert_eq!(fx.len(), 1, "focus kept while the call lasts");
+        assert!(!show_of(&fx).playing);
         s.on_focus(&mut p, Focus::Gain);
         assert!(p.playing);
     }
@@ -280,8 +477,9 @@ mod tests {
         let mut p = playing("Sel");
         s.sync(&p);
         s.on_focus(&mut p, Focus::LossTransient);
+        s.sync(&p);
         s.user_acted();
-        assert_eq!(s.sync(&p), [Effect::AbandonFocus, Effect::Hide]);
+        assert_eq!(s.sync(&p), [Effect::AbandonFocus]);
         s.on_focus(&mut p, Focus::Gain);
         assert!(!p.playing);
     }
@@ -306,6 +504,91 @@ mod tests {
         let mut p = playing("Sel");
         s.sync(&p);
         s.on_focus(&mut p, Focus::Loss);
-        assert_eq!(s.sync(&p), [Effect::Hide]);
+        let fx = s.sync(&p);
+        assert_eq!(fx.len(), 1);
+        assert!(!show_of(&fx).playing);
+    }
+
+    #[test]
+    fn media_command_codes_map_to_commands() {
+        assert_eq!(
+            MediaCommand::from_code(5, -40),
+            Some(MediaCommand::SeekTo(Duration::ZERO))
+        );
+        assert_eq!(
+            MediaCommand::from_code(5, 1500),
+            Some(MediaCommand::SeekTo(Duration::from_millis(1500)))
+        );
+        assert_eq!(MediaCommand::from_code(3, 0), Some(MediaCommand::Next));
+        assert_eq!(MediaCommand::from_code(9, 0), None);
+    }
+
+    #[test]
+    fn media_command_without_track_is_ignored() {
+        let mut s = Session::default();
+        let mut p = Fake::default();
+        s.on_command(&mut p, MediaCommand::Toggle);
+        assert_eq!(s.sync(&p), []);
+    }
+
+    #[test]
+    fn next_from_media_button_updates_now_playing() {
+        let mut s = Session::default();
+        let mut p = playing("Sel");
+        p.upcoming = vec!["Phare".into()];
+        s.sync(&p);
+        s.on_command(&mut p, MediaCommand::Next);
+        let fx = s.sync(&p);
+        assert_eq!(fx.len(), 1);
+        let n = show_of(&fx);
+        assert_eq!(n.title, "Phare");
+        assert!(n.playing);
+    }
+
+    #[test]
+    fn seek_command_is_clamped() {
+        let mut s = Session::default();
+        let mut p = playing("Sel");
+        p.duration_ms = 180_000;
+        s.sync(&p);
+        s.on_command(&mut p, MediaCommand::SeekTo(Duration::from_secs(600)));
+        assert_eq!(p.seeked, Some(Duration::from_secs(180)));
+        let fx = s.sync(&p);
+        assert_eq!(
+            show_of(&fx).position_ms,
+            180_000,
+            "a seek republishes the position"
+        );
+    }
+
+    #[test]
+    fn user_pause_keeps_the_notification_paused() {
+        let mut s = Session::default();
+        let mut p = playing("Sel");
+        s.sync(&p);
+        s.on_command(&mut p, MediaCommand::Pause);
+        let fx = s.sync(&p);
+        assert_eq!(fx.len(), 2);
+        assert_eq!(fx[0], Effect::AbandonFocus);
+        assert!(!show_of(&fx).playing);
+        assert!(!fx.contains(&Effect::Hide));
+    }
+
+    #[test]
+    fn stop_hides_the_notification() {
+        let mut s = Session::default();
+        let mut p = playing("Sel");
+        s.sync(&p);
+        s.on_command(&mut p, MediaCommand::Stop);
+        assert!(s.sync(&p).contains(&Effect::Hide));
+    }
+
+    #[test]
+    fn position_alone_does_not_republish() {
+        let mut s = Session::default();
+        let mut p = playing("Sel");
+        s.sync(&p);
+        p.position_ms = 42_000;
+        assert_eq!(s.sync(&p), []);
     }
 }

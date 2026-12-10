@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use rune::Waker;
 
+use crate::session::NowPlaying;
+
 const UNKNOWN: u8 = 0;
 const DENIED: u8 = 1;
 const GRANTED: u8 = 2;
@@ -118,6 +120,51 @@ pub enum Focus {
     Noisy,
 }
 
+/// What a media button, the lock screen or the notification asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaCommand {
+    Play,
+    Pause,
+    Toggle,
+    Next,
+    Previous,
+    SeekTo(std::time::Duration),
+    Stop,
+}
+
+impl MediaCommand {
+    /// Codes of the Kotlin side; `arg` is the position in ms for `SeekTo`.
+    pub fn from_code(code: i32, arg: i64) -> Option<MediaCommand> {
+        Some(match code {
+            0 => MediaCommand::Play,
+            1 => MediaCommand::Pause,
+            2 => MediaCommand::Toggle,
+            3 => MediaCommand::Next,
+            4 => MediaCommand::Previous,
+            5 => MediaCommand::SeekTo(std::time::Duration::from_millis(arg.max(0) as u64)),
+            6 => MediaCommand::Stop,
+            _ => return None,
+        })
+    }
+}
+
+static MEDIA: Mutex<Vec<MediaCommand>> = Mutex::new(Vec::new());
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn push_media_command(code: i32, arg: i64) {
+    let Some(cmd) = MediaCommand::from_code(code, arg) else {
+        return;
+    };
+    MEDIA.lock().unwrap_or_else(|e| e.into_inner()).push(cmd);
+    if let Some(w) = WAKER.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        w();
+    }
+}
+
+pub fn take_media_commands() -> Vec<MediaCommand> {
+    std::mem::take(&mut *MEDIA.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 static FOCUS: Mutex<Vec<Focus>> = Mutex::new(Vec::new());
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -155,11 +202,11 @@ pub fn abandon_audio_focus() {
 /// Shows (or updates) the "now playing" notification. On Android its
 /// foreground service keeps the app running while it plays in the
 /// background; elsewhere there is nothing to do.
-pub fn show_playback(title: &str) {
+pub fn show_playback(now: &NowPlaying) {
     #[cfg(target_os = "android")]
-    android::call_str("showPlayback", title);
+    android::call_show(now);
     #[cfg(not(target_os = "android"))]
-    let _ = title;
+    let _ = now;
 }
 
 pub fn hide_playback() {
@@ -334,6 +381,16 @@ mod android {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_ajustor_listeningunicorns_PlaybackService_nativeMediaCommand(
+        _env: JNIEnv,
+        _class: jni::objects::JClass,
+        code: jni::sys::jint,
+        arg: jni::sys::jlong,
+    ) {
+        super::push_media_command(code, arg);
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_ajustor_listeningunicorns_MusicActivity_nativeVolume(
         _env: JNIEnv,
         _this: JObject,
@@ -379,6 +436,47 @@ mod android {
         .unwrap_or(false)
     }
 
+    /// Calls `showPlayback(String, String, String, long, long, boolean, byte[])`
+    /// of the running MusicActivity.
+    pub fn call_show(now: &super::NowPlaying) -> bool {
+        with_activity(|env, activity| {
+            let ok = (|| -> jni::errors::Result<()> {
+                let title = env.new_string(&now.title)?;
+                let artist = env.new_string(&now.artist)?;
+                let album = env.new_string(&now.album)?;
+                let cover: JObject = match &now.cover {
+                    Some(bytes) => env.byte_array_from_slice(bytes)?.into(),
+                    None => JObject::null(),
+                };
+                let ms = |v: u64| JValue::Long(v.min(i64::MAX as u64) as i64);
+                env.call_method(
+                    activity,
+                    "showPlayback",
+                    "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JJZ[B)V",
+                    &[
+                        JValue::Object(&title),
+                        JValue::Object(&artist),
+                        JValue::Object(&album),
+                        ms(now.duration_ms),
+                        ms(now.position_ms),
+                        JValue::Bool(now.playing as jboolean),
+                        JValue::Object(&cover),
+                    ],
+                )?;
+                for o in [title.into(), artist.into(), album.into(), cover] {
+                    let _ = env.delete_local_ref(o);
+                }
+                Ok(())
+            })()
+            .is_ok();
+            if !ok {
+                let _ = env.exception_clear();
+            }
+            ok
+        })
+        .unwrap_or(false)
+    }
+
     /// Calls a `()V` method of the running MusicActivity.
     pub fn call(method: &str) -> bool {
         call_with(method, "()V", &[])
@@ -397,7 +495,12 @@ mod android {
                 return false;
             };
             let ok = env
-                .call_method(activity, method, "(Ljava/lang/String;)V", &[jni::objects::JValue::Object(&text)])
+                .call_method(
+                    activity,
+                    method,
+                    "(Ljava/lang/String;)V",
+                    &[jni::objects::JValue::Object(&text)],
+                )
                 .is_ok();
             if !ok {
                 let _ = env.exception_clear();
@@ -445,5 +548,33 @@ mod android {
         let vm = (unsafe { JavaVM::from_raw(ctx.vm().cast()) }).ok()?;
         let mut env = vm.attach_current_thread().ok()?;
         Some(f(&mut env, activity.as_obj()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn media_command_codes_map_to_commands() {
+        assert_eq!(
+            MediaCommand::from_code(5, -40),
+            Some(MediaCommand::SeekTo(Duration::ZERO))
+        );
+        assert_eq!(MediaCommand::from_code(3, 0), Some(MediaCommand::Next));
+        assert_eq!(MediaCommand::from_code(9, 0), None);
+    }
+
+    #[test]
+    fn media_commands_are_taken_in_order() {
+        push_media_command(1, 0);
+        push_media_command(42, 0);
+        push_media_command(3, 0);
+        assert_eq!(
+            take_media_commands(),
+            [MediaCommand::Pause, MediaCommand::Next]
+        );
+        assert!(take_media_commands().is_empty());
     }
 }
