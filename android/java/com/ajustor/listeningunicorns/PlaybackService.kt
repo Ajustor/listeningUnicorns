@@ -8,94 +8,268 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 
 /**
  * "Now playing" foreground service: while music plays, Android keeps the
  * app running in the background instead of freezing it (which stopped the
- * music). Driven from the main thread by [show] and [hide]; holds no
- * reference to the activity.
+ * music). It also owns the MediaSession and the MediaStyle notification, so
+ * the shade, the lock screen, headsets and cars can drive playback.
+ * Driven from the main thread by [show] and [hide]; holds no reference to
+ * the activity.
  */
 class PlaybackService : Service() {
+
+    private var session: MediaSession? = null
+    private var foreground = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         instance = this
+        session = MediaSession(this, "listeningUnicorns").apply {
+            setCallback(object : MediaSession.Callback() {
+                override fun onPlay() = command(CMD_PLAY, 0)
+                override fun onPause() = command(CMD_PAUSE, 0)
+                override fun onSkipToNext() = command(CMD_NEXT, 0)
+                override fun onSkipToPrevious() = command(CMD_PREVIOUS, 0)
+                override fun onSeekTo(pos: Long) = command(CMD_SEEK, pos)
+                override fun onStop() = command(CMD_STOP, 0)
+            })
+            isActive = true
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Started with startForegroundService: startForeground comes first,
-        // whatever was asked meanwhile.
-        post(desired ?: "")
-        if (desired == null) stop()
+        val code = when (intent?.action) {
+            ACTION_PREVIOUS -> CMD_PREVIOUS
+            ACTION_TOGGLE -> CMD_TOGGLE
+            ACTION_NEXT -> CMD_NEXT
+            ACTION_STOP -> CMD_STOP
+            else -> null
+        }
+        // Nothing to drive once playback is gone (e.g. a stale notification
+        // button after the process died): the native side may not be loaded.
+        if (code != null && desired != null) command(code, 0)
+        // Started with startForegroundService (no action): startForeground
+        // comes first, whatever was asked meanwhile. A button tap is a plain
+        // startService and follows the current state instead.
+        val state = desired
+        if (state == null) {
+            post(State("", "", "", 0, 0, false, null), true)
+            stop()
+        } else {
+            post(state, code == null)
+        }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        session?.release()
+        session = null
         super.onDestroy()
     }
 
-    private fun post(title: String) {
+    /** Pushes a state to the session and the notification. */
+    private fun render(state: State) = post(state, false)
+
+    private fun post(state: State, forceForeground: Boolean) {
+        publish(state)
         val manager = getSystemService(NotificationManager::class.java)
         if (manager.getNotificationChannel(CHANNEL) == null) {
             manager.createNotificationChannel(
                 NotificationChannel(CHANNEL, "Lecture", NotificationManager.IMPORTANCE_LOW),
             )
         }
+        val notification = build(state)
+        if (state.playing || forceForeground) {
+            try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                } else {
+                    startForeground(ID, notification)
+                }
+                foreground = true
+            } catch (e: RuntimeException) {
+                // Refused (background start rules, e.g. resuming from a
+                // headset after the app was backgrounded without an
+                // exemption): keep the notification as a plain one.
+                Log.w(TAG, "startForeground refused", e)
+                if (forceForeground && !foreground) {
+                    stop()
+                    return
+                }
+                manager.notify(ID, notification)
+            }
+        } else {
+            manager.notify(ID, notification)
+        }
+        if (!state.playing && foreground) {
+            // Paused: the notification stays, but can be swiped away.
+            stopForeground(STOP_FOREGROUND_DETACH)
+            foreground = false
+            manager.notify(ID, notification)
+        }
+    }
+
+    private fun publish(state: State) {
+        val s = session ?: return
+        val metadata = MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, state.title)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, state.artist)
+            .putString(MediaMetadata.METADATA_KEY_ALBUM, state.album)
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, state.durationMs)
+        if (state.cover != null) {
+            metadata.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, state.cover)
+        }
+        s.setMetadata(metadata.build())
+        s.setPlaybackState(
+            PlaybackState.Builder()
+                .setActions(
+                    PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                        PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT or
+                        PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SEEK_TO or
+                        PlaybackState.ACTION_STOP,
+                )
+                .setState(
+                    if (state.playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
+                    state.positionMs,
+                    if (state.playing) 1f else 0f,
+                )
+                .build(),
+        )
+    }
+
+    private fun build(state: State): Notification {
         val open = PendingIntent.getActivity(
             this,
             0,
             Intent(this, MusicActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val notification = Notification.Builder(this, CHANNEL)
+        val builder = Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle(title.ifEmpty { "Lecture en cours" })
-            .setContentText("listeningUnicorns")
+            .setContentTitle(state.title.ifEmpty { "Lecture en cours" })
+            .setContentText(state.artist.ifEmpty { "listeningUnicorns" })
+            .setSubText(state.album.ifEmpty { null })
             .setContentIntent(open)
-            .setOngoing(true)
+            .setOngoing(state.playing)
             .setShowWhen(false)
-            .build()
-        try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-            } else {
-                startForeground(ID, notification)
-            }
-        } catch (_: RuntimeException) {
-            // Refused (background start rules): playback goes on without it.
-            stop()
-        }
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .addAction(action(android.R.drawable.ic_media_previous, "Précédent", ACTION_PREVIOUS, 1))
+            .addAction(
+                if (state.playing) {
+                    action(android.R.drawable.ic_media_pause, "Pause", ACTION_TOGGLE, 2)
+                } else {
+                    action(android.R.drawable.ic_media_play, "Lecture", ACTION_TOGGLE, 2)
+                },
+            )
+            .addAction(action(android.R.drawable.ic_media_next, "Suivant", ACTION_NEXT, 3))
+            .setStyle(
+                Notification.MediaStyle()
+                    .setMediaSession(session?.sessionToken)
+                    .setShowActionsInCompactView(0, 1, 2),
+            )
+        if (state.cover != null) builder.setLargeIcon(state.cover)
+        if (!state.playing) builder.setDeleteIntent(servicePending(ACTION_STOP, 4))
+        return builder.build()
     }
+
+    private fun servicePending(action: String, request: Int) = PendingIntent.getService(
+        this,
+        request,
+        Intent(this, PlaybackService::class.java).setAction(action),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
+    private fun action(icon: Int, label: String, action: String, request: Int) =
+        Notification.Action.Builder(
+            android.graphics.drawable.Icon.createWithResource(this, icon),
+            label,
+            servicePending(action, request),
+        ).build()
 
     private fun stop() {
         // Forgotten now, not at onDestroy: a show() right after starts a
         // fresh service instead of updating this stopping one.
         if (instance === this) instance = null
+        foreground = false
         stopForeground(STOP_FOREGROUND_REMOVE)
+        getSystemService(NotificationManager::class.java).cancel(ID)
         stopSelf()
     }
 
+    /** What the notification and the session display. */
+    private class State(
+        val title: String,
+        val artist: String,
+        val album: String,
+        val durationMs: Long,
+        val positionMs: Long,
+        val playing: Boolean,
+        val cover: Bitmap?,
+    )
+
     companion object {
+        private const val TAG = "PlaybackService"
         private const val CHANNEL = "playback"
         private const val ID = 0x4c55
+
+        const val ACTION_PREVIOUS = "com.ajustor.listeningunicorns.PREVIOUS"
+        const val ACTION_TOGGLE = "com.ajustor.listeningunicorns.TOGGLE"
+        const val ACTION_NEXT = "com.ajustor.listeningunicorns.NEXT"
+        const val ACTION_STOP = "com.ajustor.listeningunicorns.STOP"
+
+        // Codes of the native MediaCommand.
+        private const val CMD_PLAY = 0
+        private const val CMD_PAUSE = 1
+        private const val CMD_TOGGLE = 2
+        private const val CMD_NEXT = 3
+        private const val CMD_PREVIOUS = 4
+        private const val CMD_SEEK = 5
+        private const val CMD_STOP = 6
 
         /** Main thread only. */
         private var instance: PlaybackService? = null
 
         /** What should be shown; null once playback stopped. Main thread only. */
-        private var desired: String? = null
+        private var desired: State? = null
 
-        /** Shows or updates the notification. Main thread only. */
-        fun show(context: Context, title: String) {
-            desired = title
+        @JvmStatic
+        external fun nativeMediaCommand(code: Int, arg: Long)
+
+        private fun command(code: Int, arg: Long) {
+            try {
+                nativeMediaCommand(code, arg)
+            } catch (e: UnsatisfiedLinkError) {
+                Log.w(TAG, "native library not loaded", e)
+            }
+        }
+
+        /** Shows or updates the notification and session. Main thread only. */
+        fun show(
+            context: Context,
+            title: String,
+            artist: String,
+            album: String,
+            durationMs: Long,
+            positionMs: Long,
+            playing: Boolean,
+            cover: Bitmap?,
+        ) {
+            val state = State(title, artist, album, durationMs, positionMs, playing, cover)
+            desired = state
             val running = instance
             if (running != null) {
-                running.post(title)
+                running.render(state)
             } else {
                 try {
                     context.startForegroundService(Intent(context, PlaybackService::class.java))

@@ -259,6 +259,9 @@ class MusicActivity : RuneActivity() {
         playing: Boolean,
         cover: ByteArray?,
     ) {
+        // Rust resends the cover on every update: decode it only when it
+        // changed, here on the caller's thread rather than the main one.
+        val bitmap = coverBitmap(cover)
         runOnUiThread {
             if (Build.VERSION.SDK_INT >= 33 &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
@@ -268,8 +271,39 @@ class MusicActivity : RuneActivity() {
                 getPreferences(MODE_PRIVATE).edit().putBoolean(ASKED_NOTIFICATIONS, true).apply()
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
             }
-            PlaybackService.show(this, "$title · $artist")
+            PlaybackService.show(this, title, artist, album, durationMs, positionMs, playing, bitmap)
         }
+    }
+
+    private var coverKey: Pair<Int, Int>? = null
+    private var coverDecoded: android.graphics.Bitmap? = null
+
+    /** Decoded cover (long side <= 512 px), cached while the bytes are the same. */
+    @Synchronized
+    private fun coverBitmap(cover: ByteArray?): android.graphics.Bitmap? {
+        if (cover == null || cover.isEmpty()) {
+            coverKey = null
+            coverDecoded = null
+            return null
+        }
+        val key = Pair(cover.size, cover.contentHashCode())
+        if (key == coverKey) return coverDecoded
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(cover, 0, cover.size, bounds)
+        var sample = 1
+        var side = maxOf(bounds.outWidth, bounds.outHeight)
+        while (side > 512) {
+            side /= 2
+            sample *= 2
+        }
+        val options = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        coverDecoded = try {
+            android.graphics.BitmapFactory.decodeByteArray(cover, 0, cover.size, options)
+        } catch (_: RuntimeException) {
+            null
+        }
+        coverKey = key
+        return coverDecoded
     }
 
     /** Called from Rust, on any thread, once playback stopped. */
