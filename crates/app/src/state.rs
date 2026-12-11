@@ -606,6 +606,8 @@ pub(crate) enum Msg {
     CastTakenOver(String),
     /// This title's file is not on this device: not cast, skipped.
     CastSkipped(String),
+    /// Casting ended by itself (nothing left to cast): back here, paused.
+    CastStopped(String),
     /// A device asks to cast here; the answer goes to `reply`.
     PairAsked {
         id: String,
@@ -2662,6 +2664,11 @@ fn drain_messages(s: &mut App) -> bool {
                 s.refresh();
             }
             Msg::CastSkipped(title) => s.toast(crate::cast::skipped_message(&title)),
+            Msg::CastStopped(reason) => {
+                s.casting_to = None;
+                s.toast(reason);
+                s.refresh();
+            }
             Msg::PairAsked { id, name, reply } => {
                 // One question at a time: a second request is refused.
                 if s.pair_ask.is_some() {

@@ -45,8 +45,15 @@ impl PairAsk {
 
 /// What this device receives.
 pub(crate) struct Receiving {
+    /// The device casting here: the only one whose commands count.
+    sender_id: String,
     url: String,
+    /// Where to start; a seek during the download moves it.
     start_ms: u64,
+    /// Play or pause once loaded; follows play/pause during the download.
+    playing: bool,
+    /// Volume asked for during the download.
+    volume: Option<f32>,
     /// Being downloaded: not playing yet.
     loading: bool,
     error: Option<String>,
@@ -57,9 +64,10 @@ pub(crate) struct Receiving {
 }
 
 thread_local! {
-    /// Name of the sender whose token the current request carries (the
-    /// server checks the token then serves the request on the same thread).
-    static SENDER: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Id and name of the sender whose token the current request carries
+    /// (the server checks the token then serves the request on the same
+    /// thread).
+    static SENDER: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
 }
 
 fn random_token() -> String {
@@ -110,21 +118,24 @@ impl CastReceiverPort for Inner {
             .list()
             .into_iter()
             .find(|d| !d.token.is_empty() && d.token == token)
-            .map(|d| d.name);
+            .map(|d| (d.id, d.name));
         let ok = sender.is_some();
         SENDER.with(|s| *s.borrow_mut() = sender);
         ok
     }
 
     fn cast(&self, media: CastMedia) {
-        let sender = SENDER.with(|s| s.borrow().clone()).unwrap_or_default();
+        let (sender_id, sender) = SENDER.with(|s| s.borrow().clone()).unwrap_or_default();
         let generation = self.receive_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let prefetched = {
             let mut r = lock(&self.receiving);
             let next = r.as_mut().and_then(|r| r.next.take());
             *r = Some(Receiving {
+                sender_id,
                 url: media.url.clone(),
                 start_ms: media.position_ms,
+                playing: media.playing,
+                volume: None,
                 loading: true,
                 error: None,
                 last_seen: Instant::now(),
@@ -144,8 +155,28 @@ impl CastReceiverPort for Inner {
     }
 
     fn control(&self, c: CastControl) {
-        if !self.seen() {
-            return;
+        let sender_id = SENDER.with(|s| s.borrow().as_ref().map(|(id, _)| id.clone()));
+        {
+            let mut r = lock(&self.receiving);
+            // Nothing received, or cast by another device: not its business.
+            let Some(r) = r
+                .as_mut()
+                .filter(|r| Some(&r.sender_id) == sender_id.as_ref())
+            else {
+                return;
+            };
+            r.last_seen = Instant::now();
+            // Still downloading: kept for when the track starts.
+            if r.loading && c.action != ControlAction::Stop {
+                match c.action {
+                    ControlAction::Play => r.playing = true,
+                    ControlAction::Pause => r.playing = false,
+                    ControlAction::Seek => r.start_ms = seek_ms(c.value),
+                    ControlAction::Volume => r.volume = Some(volume(c.value)),
+                    ControlAction::Stop => {}
+                }
+                return;
+            }
         }
         if c.action == ControlAction::Stop {
             self.stop_receiving();
@@ -159,11 +190,8 @@ impl CastReceiverPort for Inner {
         let _ = match c.action {
             ControlAction::Play if status != PlaybackStatus::Playing => p.toggle_play_pause(),
             ControlAction::Pause if status == PlaybackStatus::Playing => p.toggle_play_pause(),
-            ControlAction::Seek => {
-                let ms = c.value.unwrap_or(0.0).max(0.0) as u64;
-                p.seek(Duration::from_millis(ms))
-            }
-            ControlAction::Volume => p.set_volume(c.value.unwrap_or(1.0) as f32),
+            ControlAction::Seek => p.seek(Duration::from_millis(seek_ms(c.value))),
+            ControlAction::Volume => p.set_volume(volume(c.value)),
             _ => Ok(()),
         };
     }
@@ -217,27 +245,11 @@ impl Inner {
         self.this.clone()
     }
 
-    /// The sender spoke: the cast is still wanted. False when nothing is received.
-    fn seen(&self) -> bool {
-        match lock(&self.receiving).as_mut() {
-            Some(r) => {
-                r.last_seen = Instant::now();
-                true
-            }
-            None => false,
-        }
-    }
-
     /// Downloads the track (unless fetched ahead) and plays it.
     fn receive(&self, media: CastMedia, sender: String, generation: u64, file: Option<PathBuf>) {
         let fetched = match file {
             Some(path) => Ok(path),
             None => download(&media.url, &self.cache),
-        };
-        let current = |inner: &Inner| {
-            lock(&inner.receiving)
-                .as_ref()
-                .is_some_and(|r| r.generation == generation)
         };
         let path = match fetched {
             Ok(path) => path,
@@ -258,28 +270,35 @@ impl Inner {
         }
         let played = {
             let mut p = lock(self.ctx.player);
+            // What the sender asked for during the download; from here on its
+            // commands wait for the player and act on it directly.
+            let wanted = {
+                let mut r = lock(&self.receiving);
+                r.as_mut().filter(|r| r.generation == generation).map(|r| {
+                    r.loading = false;
+                    (r.start_ms, r.playing, r.volume)
+                })
+            };
             // A newer cast came meanwhile: this one is dropped.
-            if !current(self) {
+            let Some((start_ms, playing, volume)) = wanted else {
                 drop(p);
                 let _ = fs::remove_file(&path);
                 return;
-            }
-            p.play_external(
-                track,
-                Duration::from_millis(media.position_ms),
-                media.playing,
-            )
-        };
-        {
-            let mut r = lock(&self.receiving);
-            let Some(r) = r.as_mut().filter(|r| r.generation == generation) else {
-                return;
             };
-            r.loading = false;
-            if let Err(e) = played {
-                r.error = Some(e.to_string());
-                return;
+            let played = p.play_external(track, Duration::from_millis(start_ms), playing);
+            if let Some(v) = volume {
+                let _ = p.set_volume(v);
             }
+            played
+        };
+        if let Err(e) = played {
+            if let Some(r) = lock(&self.receiving)
+                .as_mut()
+                .filter(|r| r.generation == generation)
+            {
+                r.error = Some(e.to_string());
+            }
+            return;
         }
         self.clean_cache(&[path]);
         self.send(Msg::Receiving(sender));
@@ -367,6 +386,16 @@ impl Inner {
     }
 }
 
+/// `/control` seek value: milliseconds.
+fn seek_ms(value: Option<f64>) -> u64 {
+    value.unwrap_or(0.0).max(0.0) as u64
+}
+
+/// `/control` volume value: 0 to 1.
+fn volume(value: Option<f64>) -> f32 {
+    value.unwrap_or(1.0).clamp(0.0, 1.0) as f32
+}
+
 /// Looks for the end of the received tracks while the hub lives.
 pub(super) fn spawn_janitor(hub: Weak<Inner>) {
     std::thread::spawn(move || {
@@ -391,7 +420,11 @@ fn download(url: &str, dir: &Path) -> Result<PathBuf, String> {
         .build()
         .get(url)
         .call()
-        .map_err(|e| format!("téléchargement impossible : {e}"))?;
+        .map_err(|e| match e {
+            // Never the URL: it carries the media's secret token.
+            ureq::Error::Status(code, _) => format!("téléchargement impossible (HTTP {code})"),
+            ureq::Error::Transport(t) => format!("téléchargement impossible ({:?})", t.kind()),
+        })?;
     let ext = match resp.content_type() {
         "audio/mpeg" => "mp3",
         "audio/flac" => "flac",
@@ -416,7 +449,7 @@ fn download(url: &str, dir: &Path) -> Result<PathBuf, String> {
     });
     if let Err(e) = written {
         let _ = fs::remove_file(&path);
-        return Err(format!("téléchargement impossible : {e}"));
+        return Err(format!("téléchargement impossible ({:?})", e.kind()));
     }
     Ok(path)
 }

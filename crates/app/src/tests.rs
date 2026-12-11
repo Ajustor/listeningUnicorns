@@ -2151,6 +2151,11 @@ mod cast {
 
     /// Sender `a` with the given tracks, receiver `b`, paired and casting.
     fn casting(tracks: Vec<Track>, start: Duration) -> (Device, Device) {
+        casting_from(tracks, start, false)
+    }
+
+    /// `casting`, from a player that is paused if `paused`.
+    fn casting_from(tracks: Vec<Track>, start: Duration, paused: bool) -> (Device, Device) {
         let a = Device::new("Pixel 8", tracks.clone());
         let b = Device::new("Salon", Vec::new());
         {
@@ -2158,6 +2163,9 @@ mod cast {
             p.play_queue(tracks.iter().map(|t| t.id.clone()).collect(), 0)
                 .unwrap();
             p.seek(start).unwrap();
+            if paused {
+                p.toggle_play_pause().unwrap();
+            }
         }
         a.hub.cast_to(b.device());
         assert_eq!(b.answer_pair(true), "Pixel 8");
@@ -2318,5 +2326,112 @@ mod cast {
             a.player.lock().unwrap().current_track().map(|t| t.id),
             Some(tracks[2].id.clone())
         );
+    }
+
+    #[test]
+    fn cast_to_from_paused_player_stays_paused_on_receiver() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true)];
+        let (_a, b) = casting_from(tracks, Duration::from_secs(42), true);
+        until("the receiver loads the track", || {
+            b.player.lock().unwrap().external().is_some()
+        });
+        let (_, start) = b.local.plays()[0].clone();
+        assert!(start.abs_diff(Duration::from_secs(42)) <= Duration::from_secs(1));
+        // Whatever the timing of the pause, it ends paused.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            b.player.lock().unwrap().get_state().status,
+            PlaybackStatus::Paused
+        );
+        assert!(b.local.is_paused());
+    }
+
+    #[test]
+    fn recast_right_after_cast_back_keeps_playing() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true)];
+        let (a, b) = casting(tracks, Duration::from_secs(10));
+        until("the receiver plays", || b.local.plays().len() == 1);
+        a.hub.cast_back();
+        a.hub.cast_to(b.device());
+        assert_eq!(a.started(), "Salon");
+        until("the receiver plays again", || b.local.plays().len() == 2);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            b.player.lock().unwrap().external().is_some(),
+            "the stop of the first cast does not end the second"
+        );
+    }
+
+    #[test]
+    fn controls_from_another_device_are_ignored() {
+        use application::ports::cast_port::CastClientPort;
+        use domain::entities::cast::{CastControl, ControlAction, PairRequest};
+        use infrastructure::cast::client::{HttpCastClient, pair};
+
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true)];
+        let (_a, b) = casting(tracks, Duration::ZERO);
+        until("the receiver plays", || b.local.plays().len() == 1);
+        // A third device, trusted too, tries to pause.
+        let target = b.device();
+        let asking = std::thread::spawn(move || {
+            pair(
+                &target,
+                PairRequest {
+                    id: "autre".into(),
+                    name: "Tablette".into(),
+                },
+            )
+        });
+        assert_eq!(b.answer_pair(true), "Tablette");
+        let token = asking.join().unwrap().unwrap();
+        let other = HttpCastClient::new(&b.device(), token);
+        other
+            .control(&CastControl {
+                action: ControlAction::Pause,
+                value: None,
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            b.player.lock().unwrap().get_state().status,
+            PlaybackStatus::Playing
+        );
+    }
+
+    #[test]
+    fn repeat_one_on_a_missing_file_stops_casting_once() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true), song(&dir, "Phare", false)];
+        let (a, b) = casting(tracks, Duration::ZERO);
+        until("the receiver plays", || b.local.plays().len() == 1);
+        {
+            let mut p = a.player.lock().unwrap();
+            p.cycle_repeat(); // all
+            p.cycle_repeat(); // one
+            p.skip_to_next().unwrap();
+        }
+        for _ in 0..5 {
+            a.player.lock().unwrap().tick();
+        }
+        let reason = a.wait(|m| match m {
+            Msg::CastStopped(reason) => Some(reason),
+            _ => None,
+        });
+        assert!(!reason.is_empty());
+        until("back on this device", || !a.audio.is_remote());
+        assert_eq!(
+            a.player.lock().unwrap().get_state().status,
+            PlaybackStatus::Paused
+        );
+        for _ in 0..5 {
+            a.player.lock().unwrap().tick();
+        }
+        assert!(!a.sees(Duration::from_millis(300), |m| matches!(
+            m,
+            Msg::CastSkipped(_)
+        )));
     }
 }

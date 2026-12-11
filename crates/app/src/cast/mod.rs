@@ -8,12 +8,14 @@
 
 mod receiver;
 
+use std::collections::HashSet;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use application::cast::{MediaPublisher, RemoteAudio, RemoteEvent, SwitchableAudio, TrackInfo};
@@ -110,6 +112,9 @@ pub(crate) struct Inner {
     next_cast: AtomicU64,
     receiving: Mutex<Option<receiver::Receiving>>,
     receive_gen: AtomicU64,
+    /// The `stop` sent by `cast_back`: a new cast waits for it, so that it
+    /// cannot end the new reception.
+    stopping: Mutex<Option<JoinHandle<()>>>,
 }
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -171,6 +176,7 @@ impl CastHub {
             next_cast: AtomicU64::new(0),
             receiving: Mutex::new(None),
             receive_gen: AtomicU64::new(0),
+            stopping: Mutex::new(None),
             ctx,
         });
         let port_side: Arc<dyn CastReceiverPort> = inner.clone();
@@ -236,10 +242,11 @@ impl CastHub {
         let position = c.out.position();
         let paused = c.out.is_paused();
         self.inner.back_to_local(position, paused);
-        std::thread::spawn(move || {
+        let stop = std::thread::spawn(move || {
             let _ = c.out.stop();
             c.out.remote.shutdown();
         });
+        *lock(&self.inner.stopping) = Some(stop);
     }
 
     /// The device being cast to, if any.
@@ -285,6 +292,10 @@ impl Inner {
     }
 
     fn cast_to(self: &Arc<Self>, device: CastDevice) {
+        let stopping = lock(&self.stopping).take();
+        if let Some(stop) = stopping {
+            let _ = stop.join();
+        }
         if device.proto != CAST_PROTO {
             self.send(Msg::CastFailed(format!(
                 "{} : mise à jour nécessaire",
@@ -363,9 +374,15 @@ impl Inner {
             remote,
             info: self.info.clone(),
             skipped: AtomicBool::new(false),
-            notify: Box::new(move |title| {
-                if let Some(inner) = weak.upgrade() {
-                    inner.send(Msg::CastSkipped(title));
+            skipped_paths: Mutex::new(HashSet::new()),
+            notify: Box::new(move |event| {
+                let Some(inner) = weak.upgrade() else { return };
+                match event {
+                    OutputEvent::Skipped(title) => inner.send(Msg::CastSkipped(title)),
+                    // Called under the player's lock: going back locks it.
+                    OutputEvent::Stuck => {
+                        std::thread::spawn(move || inner.on_stuck(id));
+                    }
                 }
             }),
         });
@@ -427,6 +444,33 @@ impl Inner {
         });
     }
 
+    /// Only missing files are left to cast: the remote stops, and this device
+    /// takes over, paused (the current file is not here to play).
+    fn on_stuck(&self, id: u64) {
+        let c = {
+            let mut g = lock(&self.casting);
+            match g.as_ref() {
+                Some(c) if c.id == id => g.take(),
+                _ => None,
+            }
+        };
+        let Some(c) = c else { return };
+        let _ = c.out.stop();
+        c.out.remote.shutdown();
+        {
+            let audio = &self.ctx.audio;
+            let mut p = lock(self.ctx.player);
+            audio.set_output(audio.local());
+            if p.get_state().status == PlaybackStatus::Playing {
+                let _ = p.toggle_play_pause();
+            }
+        }
+        self.send(Msg::CastStopped(format!(
+            "Diffusion sur {} arrêtée : les titres à suivre ne sont pas sur cet appareil",
+            c.device.name
+        )));
+    }
+
     /// Makes the local output the player's again and plays the current track
     /// from `position`, paused if asked or if the player was.
     fn back_to_local(&self, position: Duration, paused: bool) {
@@ -464,13 +508,30 @@ struct CastOutput {
     /// The last `play` was skipped: the track counts as finished, so the
     /// player's next tick moves on.
     skipped: AtomicBool,
-    notify: Box<dyn Fn(String) + Send + Sync>,
+    /// Files skipped since the last track that played: one asked again
+    /// means the queue loops over missing files only.
+    skipped_paths: Mutex<HashSet<PathBuf>>,
+    notify: Box<dyn Fn(OutputEvent) + Send + Sync>,
+}
+
+enum OutputEvent {
+    /// This title is not on this device: skipped.
+    Skipped(String),
+    /// Only missing files are left to play: the cast cannot go on.
+    Stuck,
 }
 
 impl AudioPort for CastOutput {
     fn play(&self, path: &Path, start: Duration) -> Result<(), DomainError> {
         match self.remote.play(path, start) {
-            Err(DomainError::NotFound(_)) => {
+            Err(DomainError::NotFound(e)) => {
+                if !lock(&self.skipped_paths).insert(path.to_path_buf()) {
+                    // Skipped already (repeat one, or a loop of missing
+                    // files): stop here instead of skipping forever.
+                    self.skipped.store(false, Ordering::SeqCst);
+                    (self.notify)(OutputEvent::Stuck);
+                    return Err(DomainError::NotFound(e));
+                }
                 self.skipped.store(true, Ordering::SeqCst);
                 let title = self
                     .info
@@ -478,11 +539,14 @@ impl AudioPort for CastOutput {
                     .map(|t| t.title)
                     .filter(|t| !t.is_empty())
                     .unwrap_or_else(|| file_stem(path));
-                (self.notify)(title);
+                (self.notify)(OutputEvent::Skipped(title));
                 Ok(())
             }
             other => {
                 self.skipped.store(false, Ordering::SeqCst);
+                if other.is_ok() {
+                    lock(&self.skipped_paths).clear();
+                }
                 other
             }
         }
