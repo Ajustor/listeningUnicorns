@@ -119,7 +119,7 @@ class PlaybackService : Service() {
 
     /** Swiped away from the recent apps: closing the app stops the music. */
     override fun onTaskRemoved(rootIntent: Intent?) {
-        closeApp()
+        closeApp(this)
         super.onTaskRemoved(rootIntent)
     }
 
@@ -169,6 +169,7 @@ class PlaybackService : Service() {
 
     private fun post(state: State, forceForeground: Boolean) {
         publish(state)
+        refreshWidget(this)
         val manager = getSystemService(NotificationManager::class.java)
         if (manager.getNotificationChannel(CHANNEL) == null) {
             manager.createNotificationChannel(
@@ -290,6 +291,7 @@ class PlaybackService : Service() {
         foreground = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         getSystemService(NotificationManager::class.java).cancel(ID)
+        refreshWidget(this)
         stopSelf()
     }
 
@@ -370,10 +372,34 @@ class PlaybackService : Service() {
          * The user closed the app: the music stops, and with no download left
          * the process ends, audio engine included. Main thread only.
          */
-        fun closeApp() {
+        fun closeApp(context: Context) {
             command(CMD_STOP, 0)
             hide()
+            PlayerWidget.update(context, null, "", false, null)
             if (!DownloadService.busy) android.os.Process.killProcess(android.os.Process.myPid())
+        }
+
+        /** Shows the known state on the home-screen widgets. Main thread only. */
+        fun refreshWidget(context: Context) {
+            val d = desired
+            PlayerWidget.update(context, d?.title, d?.artist ?: "", d?.playing ?: false, d?.cover)
+        }
+
+        /**
+         * A widget button: forwarded like the notification's. With nothing
+         * known (the process was restarted for it) the widget shows nothing
+         * playing again. Main thread only.
+         */
+        fun widgetCommand(context: Context, action: String) {
+            if (desired == null) {
+                refreshWidget(context)
+                return
+            }
+            when (action) {
+                PlayerWidget.ACTION_PREVIOUS -> command(CMD_PREVIOUS, 0)
+                PlayerWidget.ACTION_TOGGLE -> command(CMD_TOGGLE, 0)
+                PlayerWidget.ACTION_NEXT -> command(CMD_NEXT, 0)
+            }
         }
 
         /** Main thread only. */
