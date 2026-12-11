@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-const SERVICE_TYPE: &str = "_listeningunicorns._tcp.local.";
+/// Type de service mDNS. Limité à 15 octets (RFC 6763) : `_listeningunicorns` en fait 18
+/// et mdns-sd refuse alors de l'annoncer, en silence.
+pub const SERVICE_TYPE: &str = "_lunicorns._tcp.local.";
 
 /// Construit un appareil à partir des propriétés TXT ; `None` sans `id` ni `name`.
 pub fn device_from_txt(host: &str, port: u16, txt: &HashMap<String, String>) -> Option<CastDevice> {
