@@ -17,11 +17,17 @@ struct FakeClient {
     statuses: Mutex<VecDeque<Result<CastStatus, String>>>,
     fail_cast: std::sync::atomic::AtomicBool,
     status_calls: AtomicUsize,
+    /// Appelé au milieu de `cast()`.
+    cast_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Appelé au milieu de `status()`, après avoir pris la réponse.
     hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl CastClientPort for FakeClient {
     fn cast(&self, m: &CastMedia) -> Result<(), String> {
+        let hook = self.cast_hook.lock().unwrap().take();
+        if let Some(h) = hook {
+            h();
+        }
         if self.fail_cast.load(Ordering::SeqCst) {
             return Err("refused".into());
         }
@@ -385,4 +391,46 @@ fn switchable_delegates_to_current_output() {
     assert_eq!(remote.0.load(Ordering::SeqCst), 1);
     sw.set_output(sw.local());
     assert!(!sw.is_remote());
+}
+
+#[test]
+fn poll_during_cast_of_next_track_does_not_emit_taken_over() {
+    let client = Arc::new(FakeClient::default());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let e = events.clone();
+    let audio = RemoteAudio::without_thread(
+        client.clone(),
+        Arc::new(SeqPublisher(AtomicUsize::new(0))),
+        Arc::new(FakeInfo),
+        Box::new(move |ev| e.lock().unwrap().push(ev)),
+        Arc::new(Instant::now),
+    );
+    audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    // Pendant l'envoi de B, le récepteur répond encore avec A.
+    client.statuses.lock().unwrap().push_back(Ok(status(
+        CastState::Playing,
+        5_000,
+        "http://a/media/1",
+    )));
+    let a2 = audio.clone();
+    *client.cast_hook.lock().unwrap() = Some(Box::new(move || a2.poll_once()));
+    audio.play(Path::new("/m/b.mp3"), Duration::ZERO).unwrap();
+    assert!(events.lock().unwrap().is_empty(), "no false TakenOver");
+    assert!(audio.is_playing());
+}
+
+#[test]
+fn volume_and_pause_do_not_suppress_lost_detection() {
+    let r = rig();
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    for _ in 0..3 {
+        let a2 = r.audio.clone();
+        *r.client.hook.lock().unwrap() = Some(Box::new(move || {
+            a2.set_volume(0.3).unwrap();
+            a2.pause().unwrap();
+            a2.resume().unwrap();
+        }));
+        r.audio.poll_once();
+    }
+    assert_eq!(*r.events.lock().unwrap(), vec![RemoteEvent::Lost]);
 }

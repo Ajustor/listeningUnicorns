@@ -46,6 +46,8 @@ struct State {
     /// Incrémenté à chaque commande ou changement de morceau : un statut
     /// demandé avant est périmé et ignoré.
     generation: u64,
+    /// Un envoi de média est en cours : aucun statut n'est appliqué.
+    casting: bool,
     /// Perdu ou repris : plus aucune commande, plus d'interrogation.
     dead: bool,
 }
@@ -99,6 +101,7 @@ impl RemoteAudio {
                 failed_polls: 0,
                 duration_ms: 0,
                 generation: 0,
+                casting: false,
                 dead: false,
             }),
             stop_flag: AtomicBool::new(false),
@@ -122,13 +125,23 @@ impl RemoteAudio {
         }
     }
 
-    fn send(&self, action: ControlAction, value: Option<f64>) -> Result<(), DomainError> {
+    /// `invalidate` : la commande change le morceau ou la position, un statut
+    /// déjà demandé est périmé. Pause, reprise et volume n'invalident pas, pour
+    /// qu'un geste répété ne masque pas la perte de l'appareil.
+    fn send(
+        &self,
+        action: ControlAction,
+        value: Option<f64>,
+        invalidate: bool,
+    ) -> Result<(), DomainError> {
         {
             let mut s = self.lock();
             if s.dead {
                 return Err(DomainError::Audio("appareil distant indisponible".into()));
             }
-            s.generation += 1;
+            if invalidate {
+                s.generation += 1;
+            }
         }
         self.client
             .control(&CastControl { action, value })
@@ -148,7 +161,7 @@ impl RemoteAudio {
         let result = self.client.status();
         let event = {
             let mut s = self.lock();
-            if s.dead || s.generation != generation {
+            if s.dead || s.casting || s.generation != generation {
                 // Une commande ou un changement de morceau a eu lieu pendant
                 // la requête : cette réponse est périmée.
                 return;
@@ -253,17 +266,20 @@ impl AudioPort for RemoteAudio {
             // Avant d'envoyer : le récepteur peut déjà répondre avec la nouvelle URL.
             let mut s = self.lock();
             s.generation += 1;
+            s.casting = true;
             s.last_url = Some(url);
         }
         if let Err(e) = self.client.cast(&media) {
             self.publisher.clear();
             let mut s = self.lock();
             s.generation += 1;
+            s.casting = false;
             s.last_url = None;
             return Err(DomainError::Audio(e));
         }
         let mut s = self.lock();
         s.generation += 1;
+        s.casting = false;
         s.state = CastState::Playing;
         s.position_ms = start_ms;
         s.duration_ms = media.duration_ms;
@@ -272,9 +288,8 @@ impl AudioPort for RemoteAudio {
     }
 
     fn pause(&self) -> Result<(), DomainError> {
-        self.send(ControlAction::Pause, None)?;
+        self.send(ControlAction::Pause, None, false)?;
         let mut s = self.lock();
-        s.generation += 1;
         s.position_ms = self.extrapolated_ms(&s);
         s.state = CastState::Paused;
         s.at = (self.clock)();
@@ -282,9 +297,8 @@ impl AudioPort for RemoteAudio {
     }
 
     fn resume(&self) -> Result<(), DomainError> {
-        self.send(ControlAction::Play, None)?;
+        self.send(ControlAction::Play, None, false)?;
         let mut s = self.lock();
-        s.generation += 1;
         s.position_ms = self.extrapolated_ms(&s);
         s.state = CastState::Playing;
         s.at = (self.clock)();
@@ -293,7 +307,7 @@ impl AudioPort for RemoteAudio {
 
     fn stop(&self) -> Result<(), DomainError> {
         self.publisher.clear();
-        let result = self.send(ControlAction::Stop, None);
+        let result = self.send(ControlAction::Stop, None, true);
         let mut s = self.lock();
         s.generation += 1;
         s.state = CastState::Stopped;
@@ -304,7 +318,7 @@ impl AudioPort for RemoteAudio {
     }
 
     fn seek(&self, position: Duration) -> Result<(), DomainError> {
-        self.send(ControlAction::Seek, Some(position.as_millis() as f64))?;
+        self.send(ControlAction::Seek, Some(position.as_millis() as f64), true)?;
         let mut s = self.lock();
         s.generation += 1;
         s.position_ms = position.as_millis() as u64;
@@ -313,7 +327,7 @@ impl AudioPort for RemoteAudio {
     }
 
     fn set_volume(&self, volume: f32) -> Result<(), DomainError> {
-        self.send(ControlAction::Volume, Some(volume as f64))
+        self.send(ControlAction::Volume, Some(volume as f64), false)
     }
 
     fn position(&self) -> Duration {
