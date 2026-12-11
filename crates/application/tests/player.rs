@@ -15,6 +15,7 @@ use domain::repositories::track_repository::TrackRepository;
 #[derive(Default)]
 struct FakeAudio {
     finished: Mutex<bool>,
+    heals: Mutex<usize>,
     played: Mutex<Vec<PathBuf>>,
 }
 
@@ -50,6 +51,9 @@ impl AudioPort for FakeAudio {
     }
     fn is_finished(&self) -> bool {
         *self.finished.lock().unwrap()
+    }
+    fn heal(&self) {
+        *self.heals.lock().unwrap() += 1;
     }
 }
 
@@ -176,4 +180,19 @@ fn current_track_follows_the_queue() {
     assert_eq!(p.current_track().unwrap().title, "t0");
     p.skip_to_next().unwrap();
     assert_eq!(p.current_track().unwrap().title, "t1");
+}
+
+#[test]
+fn tick_lets_the_output_heal_only_while_playing() {
+    let (mut p, audio, ids) = setup(2);
+    p.play_queue(ids.clone(), 0).unwrap();
+    p.tick();
+    assert_eq!(*audio.heals.lock().unwrap(), 1);
+    p.toggle_play_pause().unwrap(); // paused
+    p.tick();
+    assert_eq!(
+        *audio.heals.lock().unwrap(),
+        1,
+        "a paused output is left alone"
+    );
 }

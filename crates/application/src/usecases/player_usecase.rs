@@ -148,6 +148,7 @@ impl PlayerUseCase {
     /// Sync position from audio engine and handle end-of-track.
     pub fn tick(&mut self) {
         if self.state.status == PlaybackStatus::Playing {
+            self.audio.heal();
             self.state.position = self.audio.position();
 
             if self.audio.is_finished() {

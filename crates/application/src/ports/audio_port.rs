@@ -15,4 +15,9 @@ pub trait AudioPort: Send + Sync {
     fn is_playing(&self) -> bool;
     fn is_paused(&self) -> bool;
     fn is_finished(&self) -> bool;
+
+    /// Called regularly while playing: an output that stopped consuming
+    /// audio (device gone to sleep, route changed) reopens itself and goes
+    /// on where it was.
+    fn heal(&self) {}
 }

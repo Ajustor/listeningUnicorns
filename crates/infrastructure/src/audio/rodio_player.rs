@@ -3,20 +3,62 @@ use domain::errors::DomainError;
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink};
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// A position frozen this long while playing means the output died.
+const STALL: Duration = Duration::from_secs(2);
+
+/// After a pause (or a stop) this long the output is reopened before playing: a
+/// Bluetooth headset may have put its link to sleep, and Android then closes
+/// the stream without anything reopening it.
+const LONG_PAUSE: Duration = Duration::from_secs(10);
+
+/// Notices a playing position that stopped moving.
+#[derive(Default)]
+struct StallWatch {
+    last: Option<(Duration, Instant)>,
+}
+
+impl StallWatch {
+    /// Records the position seen at `now`; true once it has not moved for
+    /// `STALL` (then the watch starts over).
+    fn observe(&mut self, pos: Duration, now: Instant) -> bool {
+        match self.last {
+            Some((p, since)) if p == pos => {
+                if now.duration_since(since) >= STALL {
+                    self.last = None;
+                    return true;
+                }
+                false
+            }
+            _ => {
+                self.last = Some((pos, now));
+                false
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.last = None;
+    }
+}
 
 struct SinkState {
     sink: Sink,
+    /// The file playing, to start it again on a new output.
+    path: PathBuf,
 }
 
 /// The player wraps an OutputStreamHandle (Send+Sync).
 /// Caller is responsible for keeping the OutputStream alive.
 pub struct RodioPlayer {
-    stream_handle: OutputStreamHandle,
+    stream_handle: Mutex<OutputStreamHandle>,
     inner: Arc<Mutex<Option<SinkState>>>,
     volume: Arc<Mutex<f32>>,
+    idle_since: Mutex<Option<Instant>>,
+    watch: Mutex<StallWatch>,
 }
 
 impl RodioPlayer {
@@ -26,46 +68,113 @@ impl RodioPlayer {
         let (stream, stream_handle) =
             OutputStream::try_default().map_err(|e| DomainError::Audio(e.to_string()))?;
         let player = Self {
-            stream_handle,
+            stream_handle: Mutex::new(stream_handle),
             inner: Arc::new(Mutex::new(None)),
             volume: Arc::new(Mutex::new(0.8)),
+            idle_since: Mutex::new(None),
+            watch: Mutex::new(StallWatch::default()),
         };
         Ok((player, stream))
+    }
+
+    /// Opens a new output stream in place of the current one. The old one is
+    /// dead or about to be replaced; the new one must outlive the app, like
+    /// the first (an `OutputStream` cannot be shared across threads).
+    fn reopen_output(&self) -> bool {
+        match OutputStream::try_default() {
+            Ok((stream, handle)) => {
+                std::mem::forget(stream);
+                *self.stream_handle.lock().unwrap() = handle;
+                true
+            }
+            Err(e) => {
+                eprintln!("sortie audio impossible à rouvrir : {e}");
+                false
+            }
+        }
+    }
+
+    /// Whether nothing played for `LONG_PAUSE`; playing starts now either way.
+    fn idle_too_long(&self) -> bool {
+        self.idle_since
+            .lock()
+            .unwrap()
+            .take()
+            .is_some_and(|t| t.elapsed() >= LONG_PAUSE)
+    }
+
+    /// New sink for `path` at `start`, paused or not, on the current output.
+    fn open_sink(&self, path: &Path, start: Duration, paused: bool) -> Result<(), DomainError> {
+        let file = File::open(path).map_err(|e| DomainError::Io(e.to_string()))?;
+        let source =
+            Decoder::new(BufReader::new(file)).map_err(|e| DomainError::Audio(e.to_string()))?;
+
+        let sink = Sink::try_new(&self.stream_handle.lock().unwrap())
+            .map_err(|e| DomainError::Audio(e.to_string()))?;
+
+        let vol = *self.volume.lock().unwrap();
+        sink.set_volume(vol);
+        if paused {
+            sink.pause();
+        }
+        sink.append(source);
+
+        if start > Duration::ZERO {
+            let _ = sink.try_seek(start); // best-effort
+        }
+
+        let old = self.inner.lock().unwrap().replace(SinkState {
+            sink,
+            path: path.to_path_buf(),
+        });
+        if let Some(old) = old {
+            old.sink.stop();
+        }
+        self.watch.lock().unwrap().reset();
+        Ok(())
+    }
+
+    /// Reopens the output and starts the current file again where it was.
+    fn restart_on_new_output(&self, paused: bool) {
+        let current = self
+            .inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| (s.path.clone(), s.sink.get_pos()));
+        let Some((path, pos)) = current else {
+            return;
+        };
+        if self.reopen_output() {
+            let _ = self.open_sink(&path, pos, paused);
+        }
     }
 }
 
 impl AudioPort for RodioPlayer {
     fn play(&self, path: &Path, start_position: Duration) -> Result<(), DomainError> {
-        let file = File::open(path).map_err(|e| DomainError::Io(e.to_string()))?;
-        let source =
-            Decoder::new(BufReader::new(file)).map_err(|e| DomainError::Audio(e.to_string()))?;
-
-        let sink =
-            Sink::try_new(&self.stream_handle).map_err(|e| DomainError::Audio(e.to_string()))?;
-
-        let vol = *self.volume.lock().unwrap();
-        sink.set_volume(vol);
-        sink.append(source);
-
-        if start_position > Duration::ZERO {
-            let _ = sink.try_seek(start_position); // best-effort
+        if self.idle_too_long() {
+            self.reopen_output();
         }
-
-        *self.inner.lock().unwrap() = Some(SinkState { sink });
-        Ok(())
+        self.open_sink(path, start_position, false)
     }
 
     fn pause(&self) -> Result<(), DomainError> {
         if let Some(s) = self.inner.lock().unwrap().as_ref() {
             s.sink.pause();
         }
+        *self.idle_since.lock().unwrap() = Some(Instant::now());
         Ok(())
     }
 
     fn resume(&self) -> Result<(), DomainError> {
+        if self.idle_too_long() {
+            self.restart_on_new_output(false);
+        }
         if let Some(s) = self.inner.lock().unwrap().as_ref() {
             s.sink.play();
         }
+        self.watch.lock().unwrap().reset();
         Ok(())
     }
 
@@ -75,6 +184,7 @@ impl AudioPort for RodioPlayer {
             s.sink.stop();
         }
         *guard = None;
+        *self.idle_since.lock().unwrap() = Some(Instant::now());
         Ok(())
     }
 
@@ -84,6 +194,7 @@ impl AudioPort for RodioPlayer {
                 .try_seek(position)
                 .map_err(|e| DomainError::Audio(e.to_string()))?;
         }
+        self.watch.lock().unwrap().reset();
         Ok(())
     }
 
@@ -129,5 +240,60 @@ impl AudioPort for RodioPlayer {
             .as_ref()
             .map(|s| s.sink.empty())
             .unwrap_or(false)
+    }
+
+    fn heal(&self) {
+        let pos = {
+            let guard = self.inner.lock().unwrap();
+            match guard.as_ref() {
+                Some(s) if !s.sink.is_paused() && !s.sink.empty() => s.sink.get_pos(),
+                _ => {
+                    self.watch.lock().unwrap().reset();
+                    return;
+                }
+            }
+        };
+        let stalled = self.watch.lock().unwrap().observe(pos, Instant::now());
+        if stalled {
+            eprintln!("sortie audio bloquée : réouverture");
+            self.restart_on_new_output(false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_position_never_stalls() {
+        let mut w = StallWatch::default();
+        let t = Instant::now();
+        for i in 0..10u64 {
+            let pos = Duration::from_millis(250 * i);
+            assert!(!w.observe(pos, t + Duration::from_millis(250 * i)));
+        }
+    }
+
+    #[test]
+    fn frozen_position_stalls_after_two_seconds_then_starts_over() {
+        let mut w = StallWatch::default();
+        let t = Instant::now();
+        let pos = Duration::from_secs(42);
+        assert!(!w.observe(pos, t));
+        assert!(!w.observe(pos, t + Duration::from_millis(1900)));
+        assert!(w.observe(pos, t + Duration::from_millis(2000)));
+        // Starts over: a single sighting is not a stall.
+        assert!(!w.observe(pos, t + Duration::from_millis(2100)));
+    }
+
+    #[test]
+    fn reset_forgets_the_frozen_position() {
+        let mut w = StallWatch::default();
+        let t = Instant::now();
+        let pos = Duration::from_secs(1);
+        w.observe(pos, t);
+        w.reset();
+        assert!(!w.observe(pos, t + Duration::from_secs(5)));
     }
 }
