@@ -43,6 +43,18 @@ class PlaybackService : Service() {
                 override fun onSkipToPrevious() = command(CMD_PREVIOUS, 0)
                 override fun onSeekTo(pos: Long) = command(CMD_SEEK, pos)
                 override fun onStop() = command(CMD_STOP, 0)
+
+                // Headsets track the play state themselves, and some get it
+                // wrong (the audio output stays open while paused, so they
+                // keep seeing a stream): their play or pause key toggles.
+                override fun onMediaButtonEvent(intent: Intent): Boolean {
+                    val event = keyEvent(intent) ?: return super.onMediaButtonEvent(intent)
+                    if (!isPlayPauseKey(event.keyCode)) return super.onMediaButtonEvent(intent)
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                        command(CMD_TOGGLE, 0)
+                    }
+                    return true
+                }
             })
             // After the system stops this idle service, a media key restarts
             // it (plain startService) with a toggle.
@@ -120,22 +132,30 @@ class PlaybackService : Service() {
 
     /** Native command of a media key that restarted the service, if it counts. */
     private fun mediaKeyCode(intent: Intent): Int? {
-        val event = if (Build.VERSION.SDK_INT >= 33) {
+        val event = keyEvent(intent)
+        if (event == null || event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0) return null
+        return when {
+            isPlayPauseKey(event.keyCode) -> CMD_TOGGLE
+            event.keyCode == KeyEvent.KEYCODE_MEDIA_NEXT -> CMD_NEXT
+            event.keyCode == KeyEvent.KEYCODE_MEDIA_PREVIOUS -> CMD_PREVIOUS
+            event.keyCode == KeyEvent.KEYCODE_MEDIA_STOP -> CMD_STOP
+            else -> null
+        }
+    }
+
+    private fun keyEvent(intent: Intent): KeyEvent? =
+        if (Build.VERSION.SDK_INT >= 33) {
             intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
         } else {
             @Suppress("DEPRECATION")
             intent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
         }
-        if (event == null || event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0) return null
-        return when (event.keyCode) {
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> CMD_TOGGLE
-            KeyEvent.KEYCODE_MEDIA_PLAY -> CMD_PLAY
-            KeyEvent.KEYCODE_MEDIA_PAUSE -> CMD_PAUSE
-            KeyEvent.KEYCODE_MEDIA_NEXT -> CMD_NEXT
-            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> CMD_PREVIOUS
-            KeyEvent.KEYCODE_MEDIA_STOP -> CMD_STOP
-            else -> null
-        }
+
+    /** Play, pause, play/pause or the headset hook: all toggle. */
+    private fun isPlayPauseKey(code: Int) = when (code) {
+        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK,
+        KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE -> true
+        else -> false
     }
 
     /** Pushes a state to the session and the notification. */
