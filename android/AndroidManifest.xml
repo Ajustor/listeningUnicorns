@@ -72,6 +72,10 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_player_info" />
         </receiver>
+        <!-- Boutons du widget : privé, seul le widget de l'app l'atteint. -->
+        <receiver
+            android:name="com.ajustor.listeningunicorns.WidgetActionReceiver"
+            android:exported="false" />
         <provider
             android:name="dev.rune.RuneClipboardProvider"
             android:authorities="com.ajustor.listeningunicorns.rune.clipboard"

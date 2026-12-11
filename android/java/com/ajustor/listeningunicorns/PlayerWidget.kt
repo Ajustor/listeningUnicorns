@@ -24,14 +24,6 @@ class PlayerWidget : AppWidgetProvider() {
         PlaybackService.refreshWidget(context)
     }
 
-    override fun onReceive(context: Context, intent: Intent) {
-        when (intent.action) {
-            ACTION_PREVIOUS, ACTION_TOGGLE, ACTION_NEXT ->
-                PlaybackService.widgetCommand(context, intent.action!!)
-            else -> super.onReceive(context, intent)
-        }
-    }
-
     companion object {
         private const val TAG = "PlayerWidget"
         const val ACTION_PREVIOUS = "com.ajustor.listeningunicorns.WIDGET_PREVIOUS"
@@ -116,7 +108,7 @@ class PlayerWidget : AppWidgetProvider() {
             PendingIntent.getBroadcast(
                 context,
                 request,
-                Intent(context, PlayerWidget::class.java).setAction(action),
+                Intent(context, WidgetActionReceiver::class.java).setAction(action),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
 
