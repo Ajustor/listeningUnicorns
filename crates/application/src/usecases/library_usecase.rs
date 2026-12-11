@@ -1,6 +1,6 @@
 use crate::ports::library_port::{Artwork, LibraryIndexPort, LibraryScannerPort};
-use domain::entities::track::{IndexedTrack, Track};
 use domain::entities::track::TrackId;
+use domain::entities::track::{IndexedTrack, Track};
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
 use std::collections::{HashMap, HashSet};
@@ -118,7 +118,11 @@ impl LibraryUseCase {
             })
             .collect();
         let mut repo = self.repository.write().unwrap();
-        if repo.clear().and_then(|_| repo.save_many(tracks.clone())).is_err() {
+        if repo
+            .clear()
+            .and_then(|_| repo.save_many(tracks.clone()))
+            .is_err()
+        {
             return Vec::new();
         }
         tracks

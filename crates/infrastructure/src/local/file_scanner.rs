@@ -340,7 +340,9 @@ mod tests {
         untagged_wav(&wav);
 
         let known = known_with(&wav, "Connu", 0);
-        let found = LocalFileScanner::new().scan_directory_indexed(&dir, &known).unwrap();
+        let found = LocalFileScanner::new()
+            .scan_directory_indexed(&dir, &known)
+            .unwrap();
         std::fs::remove_dir_all(&dir).ok();
 
         assert_eq!(found.len(), 1);
@@ -356,7 +358,9 @@ mod tests {
         untagged_wav(&wav);
 
         let known = known_with(&wav, "Connu", 1);
-        let found = LocalFileScanner::new().scan_directory_indexed(&dir, &known).unwrap();
+        let found = LocalFileScanner::new()
+            .scan_directory_indexed(&dir, &known)
+            .unwrap();
         std::fs::remove_dir_all(&dir).ok();
 
         assert_eq!(found[0].track.title, "x");

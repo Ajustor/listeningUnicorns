@@ -1,6 +1,6 @@
 use domain::entities::track::{IndexedTrack, Track};
-use std::collections::HashMap;
 use domain::errors::DomainError;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Embedded or side-car artwork for a track.

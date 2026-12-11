@@ -610,6 +610,48 @@ mod downloads {
     }
 
     #[test]
+    fn scan_saves_the_library_index_next_to_the_configuration() {
+        let config = config_dir();
+        let music = temp("index-music");
+        wav(&music.join("Album").join("01 - Un.wav"));
+        let mut s = app_in(config.clone());
+        s.music_dir = rune::TextEdit::new(music.to_string_lossy());
+        s.scan();
+        wait_for(&mut s, |s| !s.scanning);
+        assert_eq!(s.tracks.len(), 1);
+        let index = std::fs::read_to_string(config.join("library-index.json")).unwrap();
+        assert!(index.contains("01 - Un.wav"), "{index}");
+        std::fs::remove_dir_all(&config).ok();
+        std::fs::remove_dir_all(&music).ok();
+    }
+
+    #[test]
+    fn cached_library_shows_until_the_first_scan_ends() {
+        let mut s = app();
+        s.loaded = false;
+        let cached = vec![Track::new("Indexé", "A", "B", PathBuf::from("/c/x.mp3"))];
+        s.tx.send(crate::state::Msg::Cached {
+            dir: PathBuf::from("/c"),
+            tracks: cached.clone(),
+        })
+        .unwrap();
+        s.drain();
+        assert_eq!(s.tracks.len(), 1);
+        assert_eq!(s.tracks[0].title, "Indexé");
+        assert_eq!(s.lib_root, PathBuf::from("/c"));
+
+        // Once a scan has ended, a late index is stale.
+        s.loaded = true;
+        s.tx.send(crate::state::Msg::Cached {
+            dir: PathBuf::from("/old"),
+            tracks: vec![Track::new("Vieux", "A", "B", PathBuf::from("/old/y.mp3"))],
+        })
+        .unwrap();
+        s.drain();
+        assert_eq!(s.tracks[0].title, "Indexé");
+    }
+
+    #[test]
     fn delete_download_refuses_files_outside_the_offline_folder() {
         let root = temp("s2-root");
         let outside = temp("s2-out").join("a.wav");

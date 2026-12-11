@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use application::offline_path;
+use application::ports::library_port::LibraryIndexPort;
 use application::ports::music_source_port::MusicSourcePort;
 use application::usecases::download_usecase::{DownloadEvent, DownloadUseCase, JobId};
 use application::usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase};
@@ -21,12 +22,16 @@ use domain::entities::source::{
 };
 use domain::entities::track::{Track, TrackId};
 use infrastructure::persistence::download_index::DownloadIndex;
+use infrastructure::persistence::library_index::JsonLibraryIndex;
 use infrastructure::persistence::source_store::SourceStore;
 use infrastructure::remote::subsonic::SubsonicClient;
 use rune::{Image, ImageCache, TextEdit, Tx, Waker};
 
 use crate::album_artists::{ALBUM_ARTISTS_FILE, AlbumArtists};
 use crate::folder_tree::{self, FolderNode};
+
+/// The library index, in the configuration folder.
+const LIBRARY_INDEX_FILE: &str = "library-index.json";
 use crate::folders::Browser;
 use crate::platform::{self, Access};
 use crate::session;
@@ -555,6 +560,12 @@ pub(crate) enum Msg {
         tracks: Option<Vec<Track>>,
         error: Option<String>,
     },
+    /// The library as indexed at the last scan, shown while the first scan
+    /// of the session runs.
+    Cached {
+        dir: PathBuf,
+        tracks: Vec<Track>,
+    },
     Artwork(usize, Option<Vec<u8>>),
     Update(UpdateState),
     Download(DownloadEvent),
@@ -639,6 +650,9 @@ pub struct App {
     /// Artist of whole albums, chosen by the user (`album_artists.json`).
     pub album_artists: AlbumArtists,
     album_artists_path: Option<PathBuf>,
+    /// The library index (tracks and file fingerprints), when there is a
+    /// configuration folder.
+    library_index: Option<PathBuf>,
     pub album_artist_sheet: Option<AlbumArtistSheet>,
     pub sources: SourceStore,
     pub source_form: Option<SourceForm>,
@@ -709,6 +723,7 @@ impl App {
             None => (DownloadIndex::in_memory(), SourceStore::in_memory()),
         };
         let album_artists_path = config.as_ref().map(|dir| dir.join(ALBUM_ARTISTS_FILE));
+        let library_index = config.as_ref().map(|dir| dir.join(LIBRARY_INDEX_FILE));
         let album_artists = album_artists_path
             .as_deref()
             .map(AlbumArtists::load)
@@ -756,6 +771,7 @@ impl App {
             warn_config: config.is_none(),
             album_artists,
             album_artists_path,
+            library_index,
             album_artist_sheet: None,
             sources,
             source_form: None,
@@ -1101,12 +1117,28 @@ impl App {
         let waker = self.waker.clone();
         let library = services().library.clone();
         let offline = self.offline_dir.clone();
+        let index = self.library_index.clone().map(JsonLibraryIndex::new);
+        let first = !self.loaded;
         std::thread::spawn(move || {
             // Resolved here, off the UI thread (JNI and disk on Android).
             let offline = offline.unwrap_or_else(crate::platform::offline_root);
+            let roots = [offline];
+            if first && let Some(index) = &index {
+                let tracks = library.cached_tracks(index, &dir, &roots);
+                if !tracks.is_empty() {
+                    let _ = tx.send(Msg::Cached {
+                        dir: dir.clone(),
+                        tracks,
+                    });
+                    if let Some(w) = &waker {
+                        w();
+                    }
+                }
+            }
             // The downloads are indexed even when the music folder cannot be read.
+            let index = index.as_ref().map(|i| i as &dyn LibraryIndexPort);
             let error = library
-                .scan_and_index_roots(&dir, &[offline])
+                .scan_and_index_roots_indexed(&dir, &roots, index)
                 .err()
                 .map(|e| e.to_string());
             let tracks = library.get_all_tracks().ok();
@@ -2432,6 +2464,13 @@ fn drain_messages(s: &mut App) -> bool {
                 }
                 s.flush_held();
                 s.run_deferred_scan();
+            }
+            Msg::Cached { dir, tracks } => {
+                // A scan that already ended is fresher.
+                if !s.loaded {
+                    s.lib_root = dir;
+                    s.set_library(tracks);
+                }
             }
             Msg::Artwork(album, Some(bytes)) => {
                 if let Some(images) = &s.images {
