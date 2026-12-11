@@ -1,14 +1,48 @@
 use application::ports::library_port::{Artwork, LibraryScannerPort};
-use domain::entities::track::Track;
+use domain::entities::track::{IndexedTrack, Track};
 use domain::errors::DomainError;
-use std::path::Path;
-use walkdir::WalkDir;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use walkdir::{DirEntry, WalkDir};
 
 pub struct LocalFileScanner;
 
 impl LocalFileScanner {
     pub fn new() -> Self {
         Self
+    }
+
+    /// The supported audio files under `root`, hidden ones (name starting
+    /// with a dot, such as the "._" files macOS leaves next to each song)
+    /// and those of hidden folders excepted.
+    fn audio_files(&self, root: &Path) -> impl Iterator<Item = DirEntry> + '_ {
+        let exts = self.supported_extensions();
+        WalkDir::new(root)
+            .into_iter()
+            .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .filter(move |e| {
+                e.path()
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| exts.contains(&x.to_lowercase().as_str()))
+            })
+    }
+
+    /// Modification time (ns since the epoch) and size of the file, 0 when
+    /// unknown.
+    fn fingerprint(entry: &DirEntry) -> (u64, u64) {
+        let Ok(meta) = entry.metadata() else {
+            return (0, 0);
+        };
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        (modified, meta.len())
     }
 
     /// Track from the file's tags, best effort: a file without tags (or
@@ -146,21 +180,38 @@ impl Default for LocalFileScanner {
 
 impl LibraryScannerPort for LocalFileScanner {
     fn scan_directory(&self, path: &Path) -> Result<Vec<Track>, DomainError> {
-        let exts = self.supported_extensions();
-        let tracks = WalkDir::new(path)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-            .filter(|e| {
-                e.path()
-                    .extension()
-                    .and_then(|x| x.to_str())
-                    .map(|x| exts.contains(&x.to_lowercase().as_str()))
-                    .unwrap_or(false)
-            })
+        Ok(self
+            .audio_files(path)
             .map(|e| Self::read_metadata(e.path()))
-            .collect();
-        Ok(tracks)
+            .collect())
+    }
+
+    fn scan_directory_indexed(
+        &self,
+        path: &Path,
+        known: &HashMap<PathBuf, IndexedTrack>,
+    ) -> Result<Vec<IndexedTrack>, DomainError> {
+        Ok(self
+            .audio_files(path)
+            .map(|e| {
+                let (modified_ns, size) = Self::fingerprint(&e);
+                match known.get(e.path()) {
+                    Some(k)
+                        if modified_ns != 0
+                            && size != 0
+                            && k.modified_ns == modified_ns
+                            && k.size == size =>
+                    {
+                        k.clone()
+                    }
+                    _ => IndexedTrack {
+                        track: Self::read_metadata(e.path()),
+                        modified_ns,
+                        size,
+                    },
+                }
+            })
+            .collect())
     }
 
     fn read_track(&self, path: &Path) -> Option<Track> {
@@ -189,6 +240,8 @@ impl LibraryScannerPort for LocalFileScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
 
     /// One second of 8 kHz mono 16-bit silence, without any tag.
     fn untagged_wav(path: &Path) {
@@ -242,5 +295,70 @@ mod tests {
         assert!(s.read_track(&dir.join("n.txt")).is_none());
         assert!(s.read_track(&dir.join("absent.wav")).is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn hidden_files_and_folders_are_skipped() {
+        let root = std::env::temp_dir().join(format!("lu-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".cache")).unwrap();
+        untagged_wav(&root.join("._a.wav"));
+        untagged_wav(&root.join(".cache").join("b.wav"));
+        untagged_wav(&root.join("c.wav"));
+
+        let s = LocalFileScanner::new();
+        let plain = s.scan_directory(&root).unwrap();
+        let indexed = s.scan_directory_indexed(&root, &HashMap::new()).unwrap();
+        std::fs::remove_dir_all(&root).ok();
+
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].title, "c");
+        assert_eq!(indexed.len(), 1);
+        assert_eq!(indexed[0].track.title, "c");
+    }
+
+    fn known_with(path: &Path, title: &str, bump_size: u64) -> HashMap<PathBuf, IndexedTrack> {
+        let fresh = &LocalFileScanner::new()
+            .scan_directory_indexed(path.parent().unwrap(), &HashMap::new())
+            .unwrap()[0];
+        assert!(fresh.modified_ns > 0 && fresh.size > 0);
+        let mut track = fresh.track.clone();
+        track.title = title.into();
+        let entry = IndexedTrack {
+            track,
+            modified_ns: fresh.modified_ns,
+            size: fresh.size + bump_size,
+        };
+        HashMap::from([(path.to_path_buf(), entry)])
+    }
+
+    #[test]
+    fn unchanged_file_is_taken_from_the_index() {
+        let dir = std::env::temp_dir().join(format!("lu-unchanged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("x.wav");
+        untagged_wav(&wav);
+
+        let known = known_with(&wav, "Connu", 0);
+        let found = LocalFileScanner::new().scan_directory_indexed(&dir, &known).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].track.title, "Connu");
+    }
+
+    #[test]
+    fn changed_file_is_read_again() {
+        let dir = std::env::temp_dir().join(format!("lu-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("x.wav");
+        untagged_wav(&wav);
+
+        let known = known_with(&wav, "Connu", 1);
+        let found = LocalFileScanner::new().scan_directory_indexed(&dir, &known).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(found[0].track.title, "x");
     }
 }
