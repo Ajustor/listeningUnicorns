@@ -188,6 +188,9 @@ class DownloadService : Service() {
             }
         }
 
+        /** Downloads are queued or running. Main thread only. */
+        val busy: Boolean get() = desired != null
+
         /** The queue is empty: the service stops. Main thread only. */
         fun hide() {
             desired = null

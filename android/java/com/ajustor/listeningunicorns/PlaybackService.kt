@@ -117,6 +117,12 @@ class PlaybackService : Service() {
         return START_NOT_STICKY
     }
 
+    /** Swiped away from the recent apps: closing the app stops the music. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        closeApp()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         if (instance === this && desired != null) {
             // Stopped by the system while paused (not by stop()): the session
@@ -358,6 +364,16 @@ class PlaybackService : Service() {
                     // Refused in the background: playback goes on without it.
                 }
             }
+        }
+
+        /**
+         * The user closed the app: the music stops, and with no download left
+         * the process ends, audio engine included. Main thread only.
+         */
+        fun closeApp() {
+            command(CMD_STOP, 0)
+            hide()
+            if (!DownloadService.busy) android.os.Process.killProcess(android.os.Process.myPid())
         }
 
         /** Main thread only. */

@@ -328,6 +328,8 @@ class MusicActivity : RuneActivity() {
         contentResolver.unregisterContentObserver(volumeObserver)
         releaseAudio()
         super.onDestroy()
+        // Closed (not rotated or recreated): stop everything.
+        if (isFinishing) PlaybackService.closeApp()
     }
 
     private fun hasStorage() = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
