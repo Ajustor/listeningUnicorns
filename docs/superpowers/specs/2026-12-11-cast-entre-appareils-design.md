@@ -78,7 +78,7 @@ ensuite au Chromecast.
   de l'appareil (`Settings.Global.DEVICE_NAME`, sinon `Build.MODEL`) ; sur
   ordinateur, le nom de la machine.
 - **Annonce mDNS :**
-  - service `_listeningunicorns._tcp.local.`, avec la crate `mdns-sd` (sans
+  - service `_lunicorns._tcp.local.`, avec la crate `mdns-sd` (sans
     runtime asynchrone) ;
   - TXT : `id`, `name`, `proto=1` ;
   - un appareil dont le `proto` diffère est listé grisé (« mise à jour

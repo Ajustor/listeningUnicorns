@@ -25,7 +25,7 @@ rodio, Rune ; Kotlin sans Gradle.
 
 ## Global Constraints
 
-- **Service mDNS :** `_listeningunicorns._tcp.local.`, TXT `id`, `name` et
+- **Service mDNS :** `_lunicorns._tcp.local.`, TXT `id`, `name` et
   `proto=1`. Un appareil dont le `proto` diffère est listé, grisé (« mise à
   jour nécessaire ») ; un appareil n'est jamais listé chez lui-même.
 - **Routes du récepteur :**
