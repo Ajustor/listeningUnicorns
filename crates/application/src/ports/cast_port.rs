@@ -1,0 +1,12 @@
+use domain::entities::cast::{CastControl, CastMedia, CastStatus, PairReply, PairRequest};
+
+/// Côté récepteur du cast : appelé par le serveur HTTP pour chaque requête.
+pub trait CastReceiverPort: Send + Sync {
+    /// Demande d'appairage ; peut bloquer jusqu'à 60 s. `Err(motif)` donne un `403`.
+    fn pair(&self, req: PairRequest) -> Result<PairReply, String>;
+    /// Le jeton présenté est-il celui d'un émetteur de confiance ?
+    fn authorized(&self, token: &str) -> bool;
+    fn cast(&self, media: CastMedia);
+    fn control(&self, c: CastControl);
+    fn status(&self) -> CastStatus;
+}

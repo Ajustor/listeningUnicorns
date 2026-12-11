@@ -18,6 +18,7 @@ log = "0.4"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 md-5 = "0.10"
 rand = "0.8"
+tiny_http = "0.12"
 
 [dev-dependencies]
 tempfile = "3"
