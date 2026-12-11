@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, "claude/**"]
+    branches: [master, "claude/**"]
   pull_request:
-    branches: [main]
+    branches: [master]
 
 env:
   CARGO_TERM_COLOR: always
@@ -43,11 +43,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            bin: music-player
+            bin: listening-unicorns
           - os: windows-latest
-            bin: music-player.exe
+            bin: listening-unicorns.exe
           - os: macos-latest
-            bin: music-player
+            bin: listening-unicorns
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -66,9 +66,9 @@ jobs:
           key: ${{ runner.os }}-release-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
 
       - name: Build release
-        run: cargo build --release -p music-player
+        run: cargo build --release -p listening-unicorns
 
       - uses: actions/upload-artifact@v4
         with:
-          name: music-player-${{ runner.os }}
+          name: listening-unicorns-${{ runner.os }}
           path: target/release/${{ matrix.bin }}

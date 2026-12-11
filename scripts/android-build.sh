@@ -5,8 +5,8 @@
 # Needs: ANDROID_HOME (platform + build-tools), an NDK, kotlinc and keytool.
 #
 # Signing: set ANDROID_KEYSTORE (path), ANDROID_KEYSTORE_PASSWORD and
-# optionally ANDROID_KEY_ALIAS (default "music-player"). Without them a local
-# key is created once in ~/.android/music-player.keystore. Android only
+# optionally ANDROID_KEY_ALIAS (default "listening-unicorns"). Without them a local
+# key is created once in ~/.android/listening-unicorns.keystore. Android only
 # installs an update over an app signed with the same key: keep it.
 set -euo pipefail
 
@@ -41,9 +41,9 @@ TARGET_ENV="${TARGET//-/_}"; TARGET_UPPER="$(printf '%s' "$TARGET_ENV" | tr '[:l
 export "CC_${TARGET_ENV}=$CC_PATH" "AR_${TARGET_ENV}=$NDK_BIN/llvm-ar" "CARGO_TARGET_${TARGET_UPPER}_LINKER=$CC_PATH"
 export "CXX_${TARGET_ENV}=${CC_PATH}++"
 
-echo "Building music-player for $TARGET ($PROFILE)…"
-cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p music-player --lib "${PROFILE_ARGS[@]}"
-SO="$ROOT/target/$TARGET/$PROFILE/libmusic_player.so"
+echo "Building listening-unicorns for $TARGET ($PROFILE)…"
+cargo build --manifest-path "$ROOT/Cargo.toml" --target "$TARGET" -p listening-unicorns --lib "${PROFILE_ARGS[@]}"
+SO="$ROOT/target/$TARGET/$PROFILE/liblistening_unicorns.so"
 
 # Rune's Kotlin host (dev.rune.RuneActivity) lives in the Rune checkout.
 RUNE_DIR="$(cargo metadata --manifest-path "$ROOT/Cargo.toml" --format-version 1 \
@@ -58,7 +58,7 @@ python3 "$RUNE_DIR/../../scripts/check_android_so.py" --so "$SO" --clang "$MIN_C
 OUT="$ROOT/target/android/$ABI"
 rm -rf "$OUT"; mkdir -p "$OUT/dex" "$OUT/apk/lib/$ABI"
 kotlinc -cp "$ANDROID_JAR" -jvm-target 11 -d "$OUT/classes.jar" "$RUNE_DIR"/android/src/main/java/dev/rune/*.kt \
-  "$ROOT"/android/java/com/ajustor/musicplayer/*.kt
+  "$ROOT"/android/java/com/ajustor/listeningunicorns/*.kt
 KOTLIN_HOME="$(cd "$(dirname "$(command -v kotlinc)")/.." && pwd)"
 STDLIB="$(ls "$KOTLIN_HOME"/lib/kotlin-stdlib.jar "$KOTLIN_HOME"/libexec/lib/kotlin-stdlib.jar 2>/dev/null | head -n 1 || true)"
 "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 26 --output "$OUT/dex" "$OUT/classes.jar" ${STDLIB:+"$STDLIB"}
@@ -70,27 +70,35 @@ VERSION_CODE=$(( V_MAJ * 10000 + V_MIN * 100 + V_PATCH ))
 sed -e "s/android:versionCode=\"[0-9]*\"/android:versionCode=\"$VERSION_CODE\"/" \
     -e "s/android:versionName=\"[^\"]*\"/android:versionName=\"$VERSION\"/" \
     "$ROOT/android/AndroidManifest.xml" > "$OUT/AndroidManifest.xml"
-"$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$OUT/AndroidManifest.xml" -o "$OUT/unaligned.apk"
+# Resources: the launcher icon (android/res, drawn by scripts/draw-icon.py).
+"$BUILD_TOOLS/aapt2" compile --dir "$ROOT/android/res" -o "$OUT/res.zip"
+"$BUILD_TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$OUT/AndroidManifest.xml" -R "$OUT/res.zip" --auto-add-overlay \
+  -o "$OUT/unaligned.apk"
 cp "$OUT/dex/classes.dex" "$OUT/apk/classes.dex"
-cp "$SO" "$OUT/apk/lib/$ABI/libmusic_player.so"
+cp "$SO" "$OUT/apk/lib/$ABI/liblistening_unicorns.so"
 (cd "$OUT/apk" && zip -q -r "$OUT/unaligned.apk" classes.dex lib)
 "$BUILD_TOOLS/zipalign" -f -p 4 "$OUT/unaligned.apk" "$OUT/aligned.apk"
-KEYSTORE="${ANDROID_KEYSTORE:-$HOME/.android/music-player.keystore}"
-KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-android}"
-KEY_ALIAS="${ANDROID_KEY_ALIAS:-music-player}"
+KEYSTORE="${ANDROID_KEYSTORE:-$HOME/.android/listening-unicorns.keystore}"
+# Password: $ANDROID_KEYSTORE_PASSWORD, else the file next to the keystore.
+if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -f "$KEYSTORE.password" ]; then
+  KS_PASS="$(cat "$KEYSTORE.password")"
+else
+  KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-android}"
+fi
+KEY_ALIAS="${ANDROID_KEY_ALIAS:-listening-unicorns}"
 if [ ! -f "$KEYSTORE" ]; then
   mkdir -p "$(dirname "$KEYSTORE")"
   keytool -genkeypair -noprompt -keystore "$KEYSTORE" -storepass "$KS_PASS" -keypass "$KS_PASS" \
-    -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Music Player,C=FR" >/dev/null 2>&1
+    -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=listeningUnicorns,C=FR" >/dev/null 2>&1
   echo "Nouvelle clé de signature : $KEYSTORE (garde-la pour les mises à jour)"
 fi
-APK="$OUT/music-player-$ABI.apk"
+APK="$OUT/listening-unicorns-$ABI.apk"
 "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
   --out "$APK" "$OUT/aligned.apk"
 echo "APK : $APK"
 
 if [ "$INSTALL" -eq 1 ]; then
   adb install -r "$APK"
-  adb shell pm grant com.ajustor.musicplayer android.permission.READ_MEDIA_AUDIO 2>/dev/null || true
-  adb shell am start -n com.ajustor.musicplayer/.MusicActivity
+  adb shell pm grant com.ajustor.listeningunicorns android.permission.READ_MEDIA_AUDIO 2>/dev/null || true
+  adb shell am start -n com.ajustor.listeningunicorns/.MusicActivity
 fi

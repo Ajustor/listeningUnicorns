@@ -1,8 +1,9 @@
-# Music Player
+# listeningUnicorns
 
-Lecteur de musique local, épuré, pour desktop et mobile. Cœur en Rust (clean
-architecture), interface en [Rune](https://github.com/anomalyco/rune) (UI native
-rendue par GPU).
+Lecteur de musique local, épuré, pour desktop et mobile : la première app hors
+tech de la suite Unicorns (browsingUnicorns, writingUnicorns…), avec la même
+palette et la même licorne. Cœur en Rust (clean architecture), interface en
+[Rune](https://github.com/anomalyco/rune) (UI native rendue par GPU).
 
 | Desktop | Mobile |
 |---|---|
@@ -15,7 +16,11 @@ rendue par GPU).
 - Bibliothèque : **Titres**, **Albums**, **Artistes**, recherche instantanée
   (insensible aux accents et à la casse).
 - Pochettes extraites des tags (ou `cover.jpg` / `folder.jpg`), chargées en
-  arrière-plan ; la couleur d'accent de l'interface suit la pochette en cours.
+  arrière-plan.
+- Thème de la suite Unicorns : fond nuit violet, texte lavande, accent cyan,
+  dégradé de l'icône (`crates/app/src/ui/theme.rs`). L'icône est dessinée par
+  `scripts/draw-icon.py` (`assets/icon.png`, `assets/icon.ico`,
+  `android/res/mipmap-*`).
 - Lecteur : lecture/pause, précédent/suivant, barre de progression déplaçable,
   volume, aléatoire, répétition (tout / un titre), file « À suivre ».
 - Interface adaptative :
@@ -83,12 +88,12 @@ plus récente :
   par-dessus (même clé de signature obligatoire).
 
 **Réglages › À propos** affiche la version et permet de vérifier à la main.
-`MUSIC_PLAYER_NO_UPDATE=1` désactive la vérification ;
-`MUSIC_PLAYER_RELEASES_API=<url>` (à la compilation) change la source.
+`LISTENING_UNICORNS_NO_UPDATE=1` désactive la vérification ;
+`LISTENING_UNICORNS_RELEASES_API=<url>` (à la compilation) change la source.
 
-> Le dépôt est privé : l'API GitHub refuse les requêtes anonymes, il faut donc
-> que les releases soient lisibles publiquement (dépôt public, ou releases
-> publiées dans un dépôt public dédié via `MUSIC_PLAYER_RELEASES_API`).
+> L'app interroge l'API GitHub sans authentification : les releases doivent être
+> lisibles publiquement (le dépôt est public pour cette raison). Pour publier
+> ailleurs, compiler avec `LISTENING_UNICORNS_RELEASES_API`.
 
 ### Publier une version
 
@@ -100,15 +105,25 @@ publie la release : les apps installées la proposent au lancement suivant.
 
 Secrets requis pour l'APK (Settings › Secrets and variables › Actions) :
 
-- `ANDROID_KEYSTORE_B64` : le keystore encodé en base64 (`base64 -w0 music-player-release.keystore`) ;
+- `ANDROID_KEYSTORE_B64` : le keystore encodé en base64 (voir ci-dessous) ;
 - `ANDROID_KEYSTORE_PASSWORD` : son mot de passe.
+
+La clé de release vit hors du dépôt, dans `~/.android/listening-unicorns.keystore`
+(alias `listening-unicorns`, mot de passe dans `~/.android/listening-unicorns.keystore.password`).
+Sauvegarde-la : si elle est perdue, les APK déjà installés ne pourront plus être
+mis à jour, et il faudra désinstaller puis réinstaller l'app.
+
+```sh
+base64 -w0 ~/.android/listening-unicorns.keystore | gh secret set ANDROID_KEYSTORE_B64
+gh secret set ANDROID_KEYSTORE_PASSWORD < ~/.android/listening-unicorns.keystore.password
+```
 
 ## Android
 
 ```sh
 rustup target add aarch64-linux-android
-ANDROID_KEYSTORE=… ANDROID_KEYSTORE_PASSWORD=… \
-  scripts/android-build.sh --release --abi arm64-v8a --install   # ANDROID_HOME, NDK, kotlinc, keytool
+# clé : ~/.android/listening-unicorns.keystore (+ .password) ou ANDROID_KEYSTORE / ANDROID_KEYSTORE_PASSWORD
+scripts/android-build.sh --release --abi arm64-v8a --install   # ANDROID_HOME, NDK, kotlinc, keytool
 ```
 
 Au premier lancement, l'app demande l'autorisation « Musique et audio »

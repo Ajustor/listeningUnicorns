@@ -14,11 +14,10 @@ use std::time::Duration;
 use application::usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase};
 use domain::entities::player_state::{PlaybackStatus, RepeatMode};
 use domain::entities::track::{Track, TrackId};
-use rune::{Color, Image, ImageCache, TextEdit, Tx, Waker};
+use rune::{Image, ImageCache, TextEdit, Tx, Waker};
 
 use crate::folders::Browser;
 use crate::platform::{self, Access, Focus};
-use crate::ui::theme;
 use crate::update::{self, UpdateState};
 
 // ── Services (shared with background threads) ────────────────────────────────
@@ -154,7 +153,7 @@ pub enum Cover {
     Loading,
     Missing,
     Decoding(Image),
-    Ready { image: Image, accent: Color },
+    Ready(Image),
 }
 
 pub struct Toast {
@@ -204,7 +203,6 @@ pub struct App {
 
     pub covers: HashMap<usize, Cover>,
     requested: Vec<bool>,
-    pub accent: Color,
 
     pub music_dir: TextEdit,
     /// Folder browser sheet, when open.
@@ -232,6 +230,8 @@ pub struct App {
     art_tx: Option<Sender<(usize, TrackId)>>,
     waker: Option<Waker>,
     images: Option<ImageCache>,
+    /// The app icon, shown in the sidebar header.
+    pub logo: Option<Image>,
     now: f64,
 }
 
@@ -270,7 +270,6 @@ impl App {
             eq_phase: 0,
             covers: HashMap::new(),
             requested: Vec::new(),
-            accent: theme::default_accent(),
             music_dir: TextEdit::new(dir.to_string_lossy().into_owned()),
             browser: None,
             access: platform::storage_access(),
@@ -289,6 +288,7 @@ impl App {
             art_tx: None,
             waker: None,
             images: None,
+            logo: None,
             now: 0.0,
         }
     }
@@ -386,7 +386,7 @@ impl App {
 
     pub fn cover(&self, album: usize) -> Option<&Image> {
         match self.covers.get(&album) {
-            Some(Cover::Ready { image, .. }) => Some(image),
+            Some(Cover::Ready(image)) => Some(image),
             _ => None,
         }
     }
@@ -558,7 +558,7 @@ impl App {
         if let Some(v) = self.ducked {
             self.player.volume = v; // the slider keeps showing the user's volume
         }
-        self.update_accent();
+        self.request_current_cover();
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
@@ -864,7 +864,7 @@ impl App {
             self.history.clear();
         }
         if current.is_some() {
-            self.update_accent();
+            self.request_current_cover();
         }
     }
 
@@ -885,17 +885,11 @@ impl App {
             .send((album, self.tracks[first].id.clone()));
     }
 
-    fn update_accent(&mut self) {
-        let accent = self
-            .current()
-            .and_then(|t| match self.covers.get(&self.album_of[t]) {
-                Some(Cover::Ready { accent, .. }) => Some(*accent),
-                _ => None,
-            });
+    /// The playing track's artwork is always wanted (player bar, full screen).
+    fn request_current_cover(&mut self) {
         if let Some(t) = self.current() {
             self.request_cover(self.album_of[t]);
         }
-        self.accent = accent.unwrap_or_else(theme::default_accent);
     }
 }
 
@@ -920,11 +914,19 @@ fn spawn_artwork_worker(tx: Sender<Msg>, waker: Option<Waker>) -> Sender<(usize,
     req_tx
 }
 
+/// The app icon (`scripts/draw-icon.py`).
+const LOGO_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
+
 // ── Runtime hooks ────────────────────────────────────────────────────────────
 
 pub fn setup(s: &mut App, waker: Waker) {
     if s.images.is_none() {
         s.images = Some(ImageCache::new(waker.clone()));
+    }
+    if s.logo.is_none()
+        && let Some(images) = &s.images
+    {
+        s.logo = Some(images.load_scaled(LOGO_PNG, 30.0, 3.0));
     }
     platform::set_waker(waker.clone());
     s.waker = Some(waker);
@@ -935,7 +937,7 @@ pub fn setup(s: &mut App, waker: Waker) {
         if s.access == Access::Granted {
             s.scan();
         }
-        if std::env::var_os("MUSIC_PLAYER_NO_UPDATE").is_none() {
+        if std::env::var_os("LISTENING_UNICORNS_NO_UPDATE").is_none() {
             s.check_updates(false);
         }
     }
@@ -1018,7 +1020,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         s.request_cover(album);
     }
 
-    // Finished decodes: keep the image and its accent colour.
+    // Finished decodes: keep the image.
     let mut decoded = Vec::new();
     for (&album, cover) in &s.covers {
         if let Cover::Decoding(img) = cover
@@ -1032,16 +1034,9 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         let cover = if image.error().is_some() {
             Cover::Missing
         } else {
-            let accent = image
-                .to_rgba()
-                .map(|(_, _, px)| accent_from_rgba(&px))
-                .unwrap_or_else(theme::default_accent);
-            Cover::Ready { image, accent }
+            Cover::Ready(image)
         };
         s.covers.insert(album, cover);
-        if s.current().map(|t| s.album_of[t]) == Some(album) {
-            s.update_accent();
-        }
     }
 
     if s.demo {
@@ -1062,7 +1057,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         let track_changed = snap.current != was.current;
         s.player = snap;
         if track_changed {
-            s.update_accent();
+            s.request_current_cover();
         }
         // End of the queue: let other apps have the output back.
         s.sync_focus();
@@ -1120,49 +1115,19 @@ pub fn fmt_time(sec: f64) -> String {
     }
 }
 
-/// A vivid accent from an artwork: weighted mean favouring saturated pixels,
-/// then pushed to a lightness and chroma that read well on the dark theme.
-fn accent_from_rgba(px: &[u8]) -> Color {
-    let step = (px.len() / 4 / 2048).max(1);
-    let (mut r, mut g, mut b, mut w) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    for p in px.as_chunks::<4>().0.iter().step_by(step) {
-        let (pr, pg, pb) = (p[0] as f32, p[1] as f32, p[2] as f32);
-        let max = pr.max(pg).max(pb);
-        let min = pr.min(pg).min(pb);
-        let sat = if max > 0.0 { (max - min) / max } else { 0.0 };
-        let light = max / 255.0;
-        let weight = 0.05
-            + sat
-                * sat
-                * if (0.2..0.95).contains(&light) {
-                    1.0
-                } else {
-                    0.2
-                };
-        r += pr * weight;
-        g += pg * weight;
-        b += pb * weight;
-        w += weight;
-    }
-    if w == 0.0 {
-        return theme::default_accent();
-    }
-    let c = theme::rgb((r / w) as u8, (g / w) as u8, (b / w) as u8);
-    let [_, a, bb, _] = c.to_oklab();
-    let hue = bb.atan2(a).to_degrees();
-    let chroma = (a * a + bb * bb).sqrt();
-    if chroma < 0.02 {
-        return theme::default_accent();
-    }
-    rune::oklch_mapped(0.76, chroma.clamp(0.11, 0.17), hue)
-}
-
 fn config_file() -> Option<PathBuf> {
     setting_file("music_dir")
 }
 
 fn setting_file(name: &str) -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("music-player").join(name))
+    let config = dirs::config_dir()?;
+    let dir = config.join("listening-unicorns");
+    // Settings saved before the rename live under the old name: move them once.
+    let old = config.join("music-player");
+    if !dir.exists() && old.is_dir() {
+        let _ = std::fs::rename(&old, &dir);
+    }
+    Some(dir.join(name))
 }
 
 fn load_setting(name: &str) -> Option<String> {
@@ -1251,11 +1216,7 @@ pub fn demo_scene(s: &mut App) {
             Some(art) => {
                 let image = images.load_scaled(art.data, 320.0, 2.0);
                 let _ = image.wait();
-                let accent = image
-                    .to_rgba()
-                    .map(|(_, _, px)| accent_from_rgba(&px))
-                    .unwrap_or_else(theme::default_accent);
-                s.covers.insert(a, Cover::Ready { image, accent });
+                s.covers.insert(a, Cover::Ready(image));
             }
             None => {
                 s.covers.insert(a, Cover::Missing);
@@ -1281,6 +1242,6 @@ pub fn demo_scene(s: &mut App) {
             queue_index: Some(1),
         };
         s.eq_phase = 3;
-        s.update_accent();
+        s.request_current_cover();
     }
 }

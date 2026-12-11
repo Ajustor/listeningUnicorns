@@ -12,10 +12,10 @@ use std::io::Read as _;
 use serde::Deserialize;
 
 /// Latest-release endpoint. Override at build time with
-/// `MUSIC_PLAYER_RELEASES_API=https://… cargo build`.
-pub const RELEASES_API: &str = match option_env!("MUSIC_PLAYER_RELEASES_API") {
+/// `LISTENING_UNICORNS_RELEASES_API=https://… cargo build`.
+pub const RELEASES_API: &str = match option_env!("LISTENING_UNICORNS_RELEASES_API") {
     Some(url) => url,
-    None => "https://api.github.com/repos/Ajustor/music-player/releases/latest",
+    None => "https://api.github.com/repos/Ajustor/listeningUnicorns/releases/latest",
 };
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -23,13 +23,13 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Name of the release asset for this platform.
 pub fn asset_name() -> Option<&'static str> {
     if cfg!(target_os = "android") {
-        Some("music-player-android-arm64.apk")
+        Some("listening-unicorns-android-arm64.apk")
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Some("music-player-linux-x86_64")
+        Some("listening-unicorns-linux-x86_64")
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        Some("music-player-windows-x86_64.exe")
+        Some("listening-unicorns-windows-x86_64.exe")
     } else if cfg!(target_os = "macos") {
-        Some("music-player-macos-aarch64")
+        Some("listening-unicorns-macos-aarch64")
     } else {
         None
     }
@@ -82,7 +82,7 @@ fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(10))
         .timeout_read(std::time::Duration::from_secs(120))
-        .user_agent("music-player-updater")
+        .user_agent("listening-unicorns-updater")
         .build()
 }
 
@@ -147,7 +147,7 @@ pub fn install(release: &Release) -> Result<(), String> {
 fn replace_self(bytes: &[u8]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = exe.parent().ok_or("dossier de l'exécutable introuvable")?;
-    let tmp = dir.join(".music-player-update.tmp");
+    let tmp = dir.join(".listening-unicorns-update.tmp");
     std::fs::write(&tmp, bytes)
         .map_err(|e| format!("écriture impossible ({e}) : droits sur {}", dir.display()))?;
     #[cfg(unix)]

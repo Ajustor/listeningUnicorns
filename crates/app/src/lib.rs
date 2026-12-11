@@ -1,4 +1,4 @@
-//! Music player: Rune interface over the clean-architecture core
+//! listeningUnicorns: Rune interface over the clean-architecture core
 //! (`domain`, `application`, `infrastructure`).
 
 pub mod folders;
@@ -127,7 +127,12 @@ pub fn spec() -> AppSpec<state::App> {
                 s.loaded = true;
             }),
         ],
-        ..AppSpec::new("Musique", (1120.0, 760.0), state::App::new, ui::view)
+        ..AppSpec::new(
+            "listeningUnicorns",
+            (1120.0, 760.0),
+            state::App::new,
+            ui::view,
+        )
     }
 }
 

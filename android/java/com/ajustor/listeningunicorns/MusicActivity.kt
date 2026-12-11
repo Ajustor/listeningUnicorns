@@ -1,4 +1,4 @@
-package com.ajustor.musicplayer
+package com.ajustor.listeningunicorns
 
 import android.Manifest
 import android.content.BroadcastReceiver
@@ -30,7 +30,7 @@ class MusicActivity : RuneActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState) // loads libmusic_player.so
+        super.onCreate(savedInstanceState) // loads liblistening_unicorns.so
         nativeAttach()
         report()
         if (!hasStorage() && !asked()) requestStorage()

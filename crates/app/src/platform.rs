@@ -175,7 +175,7 @@ mod android {
     static ACTIVITY: Mutex<Option<GlobalRef>> = Mutex::new(None);
 
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_com_ajustor_musicplayer_MusicActivity_nativeAttach(
+    pub extern "system" fn Java_com_ajustor_listeningunicorns_MusicActivity_nativeAttach(
         env: JNIEnv,
         this: JObject,
     ) {
@@ -185,7 +185,7 @@ mod android {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_com_ajustor_musicplayer_MusicActivity_nativeStorage(
+    pub extern "system" fn Java_com_ajustor_listeningunicorns_MusicActivity_nativeStorage(
         _env: JNIEnv,
         _this: JObject,
         granted: jboolean,
@@ -194,7 +194,7 @@ mod android {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "system" fn Java_com_ajustor_musicplayer_MusicActivity_nativeAudioFocus(
+    pub extern "system" fn Java_com_ajustor_listeningunicorns_MusicActivity_nativeAudioFocus(
         _env: JNIEnv,
         _this: JObject,
         change: jni::sys::jint,
