@@ -1,0 +1,274 @@
+use application::cast::{MediaPublisher, RemoteAudio, RemoteEvent, SwitchableAudio, TrackInfo};
+use application::ports::audio_port::AudioPort;
+use application::ports::cast_port::CastClientPort;
+use domain::entities::cast::{CastControl, CastMedia, CastState, CastStatus};
+use domain::entities::track::Track;
+use domain::errors::DomainError;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct FakeClient {
+    casts: Mutex<Vec<CastMedia>>,
+    controls: Mutex<Vec<CastControl>>,
+    statuses: Mutex<VecDeque<Result<CastStatus, String>>>,
+}
+impl CastClientPort for FakeClient {
+    fn cast(&self, m: &CastMedia) -> Result<(), String> {
+        self.casts.lock().unwrap().push(m.clone());
+        Ok(())
+    }
+    fn control(&self, c: &CastControl) -> Result<(), String> {
+        self.controls.lock().unwrap().push(c.clone());
+        Ok(())
+    }
+    fn status(&self) -> Result<CastStatus, String> {
+        self.statuses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Err("down".into()))
+    }
+}
+
+struct FakePublisher;
+impl MediaPublisher for FakePublisher {
+    fn publish(&self, _: &Path) -> Option<(String, Option<String>)> {
+        Some(("http://a/media/1".into(), Some("http://a/cover/1".into())))
+    }
+    fn clear(&self) {}
+}
+struct FakeInfo;
+impl TrackInfo for FakeInfo {
+    fn info(&self, p: &Path) -> Option<Track> {
+        let mut t = Track::new("Titre", "Artiste", "Album", p.to_path_buf());
+        t.duration = Some(Duration::from_secs(200));
+        Some(t)
+    }
+}
+
+fn status(state: CastState, ms: u64, url: &str) -> CastStatus {
+    CastStatus {
+        state,
+        position_ms: ms,
+        volume: 1.0,
+        track_url: Some(url.into()),
+        error: None,
+    }
+}
+
+struct Rig {
+    audio: Arc<RemoteAudio>,
+    client: Arc<FakeClient>,
+    now: Arc<Mutex<Instant>>,
+    events: Arc<Mutex<Vec<RemoteEvent>>>,
+}
+fn rig() -> Rig {
+    let client = Arc::new(FakeClient::default());
+    let now = Arc::new(Mutex::new(Instant::now()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (n, e) = (now.clone(), events.clone());
+    let audio = RemoteAudio::without_thread(
+        client.clone(),
+        Arc::new(FakePublisher),
+        Arc::new(FakeInfo),
+        Box::new(move |ev| e.lock().unwrap().push(ev)),
+        Arc::new(move || *n.lock().unwrap()),
+    );
+    Rig {
+        audio,
+        client,
+        now,
+        events,
+    }
+}
+fn advance(r: &Rig, d: Duration) {
+    *r.now.lock().unwrap() += d;
+}
+
+#[test]
+fn play_sends_media_with_track_info() {
+    let r = rig();
+    r.audio
+        .play(&PathBuf::from("/m/a.mp3"), Duration::from_secs(5))
+        .unwrap();
+    let c = r.client.casts.lock().unwrap();
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].url, "http://a/media/1");
+    assert_eq!(c[0].cover_url.as_deref(), Some("http://a/cover/1"));
+    assert_eq!(
+        (
+            c[0].title.as_str(),
+            c[0].artist.as_str(),
+            c[0].album.as_str()
+        ),
+        ("Titre", "Artiste", "Album")
+    );
+    assert_eq!(c[0].position_ms, 5000);
+    assert_eq!(c[0].duration_ms, 200_000);
+    assert!(c[0].playing);
+}
+
+#[test]
+fn publish_failure_is_not_found() {
+    struct No;
+    impl MediaPublisher for No {
+        fn publish(&self, _: &Path) -> Option<(String, Option<String>)> {
+            None
+        }
+        fn clear(&self) {}
+    }
+    let a = RemoteAudio::without_thread(
+        Arc::new(FakeClient::default()),
+        Arc::new(No),
+        Arc::new(FakeInfo),
+        Box::new(|_| {}),
+        Arc::new(Instant::now),
+    );
+    assert!(matches!(
+        a.play(Path::new("/x"), Duration::ZERO),
+        Err(DomainError::NotFound(_))
+    ));
+}
+
+#[test]
+fn position_extrapolates_while_playing_not_while_paused() {
+    let r = rig();
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    r.client.statuses.lock().unwrap().push_back(Ok(status(
+        CastState::Playing,
+        10_000,
+        "http://a/media/1",
+    )));
+    r.audio.poll_once();
+    advance(&r, Duration::from_millis(2500));
+    assert_eq!(r.audio.position(), Duration::from_millis(12_500));
+    r.client.statuses.lock().unwrap().push_back(Ok(status(
+        CastState::Paused,
+        12_000,
+        "http://a/media/1",
+    )));
+    r.audio.poll_once();
+    assert!(r.audio.is_paused() && !r.audio.is_playing());
+    advance(&r, Duration::from_secs(5));
+    assert_eq!(r.audio.position(), Duration::from_millis(12_000));
+}
+
+#[test]
+fn ended_status_finishes_the_track() {
+    let r = rig();
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    assert!(!r.audio.is_finished());
+    r.client.statuses.lock().unwrap().push_back(Ok(status(
+        CastState::Ended,
+        200_000,
+        "http://a/media/1",
+    )));
+    r.audio.poll_once();
+    assert!(r.audio.is_finished());
+}
+
+#[test]
+fn three_failed_polls_emit_lost_once() {
+    let r = rig();
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    for _ in 0..6 {
+        r.audio.poll_once();
+    }
+    assert_eq!(*r.events.lock().unwrap(), vec![RemoteEvent::Lost]);
+    assert!(r.audio.pause().is_err());
+    assert!(!r.audio.is_finished());
+}
+
+#[test]
+fn two_failures_then_success_do_not_emit() {
+    let r = rig();
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    r.audio.poll_once();
+    r.audio.poll_once();
+    r.client.statuses.lock().unwrap().push_back(Ok(status(
+        CastState::Playing,
+        1,
+        "http://a/media/1",
+    )));
+    r.audio.poll_once();
+    r.audio.poll_once();
+    r.audio.poll_once();
+    assert!(r.events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn foreign_track_url_emits_taken_over() {
+    let r = rig();
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    r.client.statuses.lock().unwrap().push_back(Ok(status(
+        CastState::Playing,
+        0,
+        "http://other/media/9",
+    )));
+    r.audio.poll_once();
+    r.audio.poll_once();
+    assert_eq!(*r.events.lock().unwrap(), vec![RemoteEvent::TakenOver]);
+}
+
+#[test]
+fn shutdown_is_idempotent() {
+    let r = rig();
+    r.audio.shutdown();
+    r.audio.shutdown();
+}
+
+#[derive(Default)]
+struct Counting(AtomicUsize);
+impl AudioPort for Counting {
+    fn play(&self, _: &Path, _: Duration) -> Result<(), DomainError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn pause(&self) -> Result<(), DomainError> {
+        Ok(())
+    }
+    fn resume(&self) -> Result<(), DomainError> {
+        Ok(())
+    }
+    fn stop(&self) -> Result<(), DomainError> {
+        Ok(())
+    }
+    fn seek(&self, _: Duration) -> Result<(), DomainError> {
+        Ok(())
+    }
+    fn set_volume(&self, _: f32) -> Result<(), DomainError> {
+        Ok(())
+    }
+    fn position(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn is_playing(&self) -> bool {
+        false
+    }
+    fn is_paused(&self) -> bool {
+        false
+    }
+    fn is_finished(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn switchable_delegates_to_current_output() {
+    let local = Arc::new(Counting::default());
+    let remote = Arc::new(Counting::default());
+    let sw = SwitchableAudio::new(local.clone());
+    assert!(!sw.is_remote());
+    sw.play(Path::new("/a"), Duration::ZERO).unwrap();
+    sw.set_output(remote.clone());
+    assert!(sw.is_remote());
+    sw.play(Path::new("/b"), Duration::ZERO).unwrap();
+    assert_eq!(local.0.load(Ordering::SeqCst), 1);
+    assert_eq!(remote.0.load(Ordering::SeqCst), 1);
+    sw.set_output(sw.local());
+    assert!(!sw.is_remote());
+}
