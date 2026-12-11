@@ -85,20 +85,16 @@ impl CastServer {
         let pair_busy = Arc::new(AtomicBool::new(false));
         std::thread::spawn(move || {
             for req in s.incoming_requests() {
-                if in_flight.fetch_add(1, Ordering::SeqCst) >= max_in_flight {
-                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                let taken = in_flight.fetch_add(1, Ordering::SeqCst);
+                let slot = SlotGuard(in_flight.clone());
+                if taken >= max_in_flight {
                     let _ = text(req, 503, "trop de requêtes");
                     continue;
                 }
-                let (r, m, f, b) = (
-                    receiver.clone(),
-                    media.clone(),
-                    in_flight.clone(),
-                    pair_busy.clone(),
-                );
+                let (r, m, b) = (receiver.clone(), media.clone(), pair_busy.clone());
                 std::thread::spawn(move || {
+                    let _slot = slot;
                     let _ = handle(req, r.as_ref(), &m, &b);
-                    f.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
@@ -169,6 +165,15 @@ fn bad_body(req: Request, code: u16) -> io::Result<()> {
     )
 }
 
+/// Libère un créneau de requête en cours, même si le traitement panique.
+struct SlotGuard(Arc<AtomicUsize>);
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Libère l'indicateur « appairage en cours » à la sortie.
 struct PairGuard<'a>(&'a AtomicBool);
 
@@ -203,6 +208,10 @@ fn handle(
     }
 
     if method == Method::Post && url == "/pair" {
+        let p = match read_json::<PairRequest>(&mut req) {
+            Ok(p) => p,
+            Err(code) => return bad_body(req, code),
+        };
         if pair_busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
@@ -210,10 +219,6 @@ fn handle(
             return text(req, 409, "une demande est déjà en cours");
         }
         let _guard = PairGuard(pair_busy);
-        let p = match read_json::<PairRequest>(&mut req) {
-            Ok(p) => p,
-            Err(code) => return bad_body(req, code),
-        };
         return match rx.pair(p) {
             Ok(reply) => json(req, 200, &reply),
             Err(reason) => text(req, 403, &reason),
