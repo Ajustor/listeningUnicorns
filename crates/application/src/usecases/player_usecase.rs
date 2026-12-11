@@ -12,6 +12,8 @@ pub struct PlayerUseCase {
     repository: Arc<RwLock<dyn TrackRepository>>,
     queue: Queue,
     state: PlayerState,
+    /// Track cast from another device: played, but not part of the library.
+    external: Option<Track>,
 }
 
 impl PlayerUseCase {
@@ -22,6 +24,7 @@ impl PlayerUseCase {
             repository,
             queue: Queue::new(),
             state,
+            external: None,
         }
     }
 
@@ -34,6 +37,7 @@ impl PlayerUseCase {
             .ok_or_else(|| DomainError::NotFound(id.to_string()))?;
 
         self.audio.play(&track.path, Duration::ZERO)?;
+        self.external = None;
         self.state.current_track_id = Some(id.clone());
         self.state.status = PlaybackStatus::Playing;
         self.state.duration = track.duration.unwrap_or(Duration::ZERO);
@@ -52,7 +56,9 @@ impl PlayerUseCase {
                 self.state.status = PlaybackStatus::Playing;
             }
             PlaybackStatus::Stopped => {
-                if let Some(id) = self.state.current_track_id.clone() {
+                if let Some(track) = self.external.clone() {
+                    self.play_external(track, Duration::ZERO, true)?;
+                } else if let Some(id) = self.state.current_track_id.clone() {
                     self.play_track(&id)?;
                 }
             }
@@ -62,6 +68,7 @@ impl PlayerUseCase {
 
     pub fn stop(&mut self) -> Result<(), DomainError> {
         self.audio.stop()?;
+        self.external = None;
         self.state.status = PlaybackStatus::Stopped;
         self.state.current_track_id = None;
         self.state.position = Duration::ZERO;
@@ -141,6 +148,9 @@ impl PlayerUseCase {
 
     /// The track being played or paused, if any.
     pub fn current_track(&self) -> Option<Track> {
+        if let Some(track) = &self.external {
+            return Some(track.clone());
+        }
         let id = self.state.current_track_id.as_ref()?;
         self.repository.read().unwrap().find_by_id(id).ok().flatten()
     }
@@ -152,6 +162,12 @@ impl PlayerUseCase {
             self.state.position = self.audio.position();
 
             if self.audio.is_finished() {
+                if self.external.is_some() {
+                    // A cast track never advances the queue.
+                    let _ = self.audio.stop();
+                    self.state.status = PlaybackStatus::Stopped;
+                    return;
+                }
                 let _ = self.handle_finished();
             }
         }
@@ -183,6 +199,41 @@ impl PlayerUseCase {
             }
         }
         Ok(())
+    }
+
+    /// Play a track cast from another device (not in the library). The queue
+    /// is left untouched; `start` is where playback begins.
+    pub fn play_external(
+        &mut self,
+        track: Track,
+        start: Duration,
+        playing: bool,
+    ) -> Result<(), DomainError> {
+        self.audio.play(&track.path, start)?;
+        if !playing {
+            self.audio.pause()?;
+        }
+        self.state.current_track_id = Some(track.id.clone());
+        self.state.status = if playing {
+            PlaybackStatus::Playing
+        } else {
+            PlaybackStatus::Paused
+        };
+        self.state.duration = track.duration.unwrap_or(Duration::ZERO);
+        self.state.position = start;
+        self.external = Some(track);
+        Ok(())
+    }
+
+    pub fn external(&self) -> Option<&Track> {
+        self.external.as_ref()
+    }
+
+    /// Stop and forget the cast track (no-op when there is none).
+    pub fn end_external(&mut self) {
+        if self.external.is_some() {
+            let _ = self.stop();
+        }
     }
 
     pub fn toggle_shuffle(&mut self) {

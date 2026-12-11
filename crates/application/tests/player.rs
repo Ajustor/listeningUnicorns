@@ -196,3 +196,55 @@ fn tick_lets_the_output_heal_only_while_playing() {
         "a paused output is left alone"
     );
 }
+
+fn external(title: &str) -> Track {
+    Track::new(title, "a", "b", PathBuf::from("/cast/x.mp3"))
+}
+
+#[test]
+fn external_track_is_current_without_touching_the_queue() {
+    let (mut p, audio, ids) = setup(2);
+    p.play_queue(ids.clone(), 0).unwrap();
+    p.play_external(external("cast"), Duration::from_secs(5), true)
+        .unwrap();
+    assert_eq!(p.current_track().unwrap().title, "cast");
+    assert_eq!(p.external().unwrap().title, "cast");
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert_eq!(p.queue().current(), Some(&ids[0]));
+    assert_eq!(p.queue().len(), 2);
+    assert_eq!(
+        audio.played.lock().unwrap().last().unwrap(),
+        &PathBuf::from("/cast/x.mp3")
+    );
+    p.play_external(external("paused"), Duration::ZERO, false)
+        .unwrap();
+    assert_eq!(p.get_state().status, PlaybackStatus::Paused);
+}
+
+#[test]
+fn external_track_end_stops_without_advancing() {
+    let (mut p, audio, ids) = setup(2);
+    p.play_queue(ids.clone(), 0).unwrap();
+    p.play_external(external("cast"), Duration::ZERO, true)
+        .unwrap();
+    *audio.finished.lock().unwrap() = true;
+    p.tick();
+    assert_eq!(p.get_state().status, PlaybackStatus::Stopped);
+    assert_eq!(p.queue().current(), Some(&ids[0]));
+    assert_eq!(audio.played.lock().unwrap().len(), 2, "queue not advanced");
+    assert!(p.external().is_some());
+}
+
+#[test]
+fn end_external_forgets_it() {
+    let (mut p, _, ids) = setup(2);
+    p.end_external(); // no-op
+    p.play_queue(ids.clone(), 1).unwrap();
+    p.play_external(external("cast"), Duration::ZERO, true)
+        .unwrap();
+    p.end_external();
+    assert!(p.external().is_none());
+    assert_eq!(p.get_state().status, PlaybackStatus::Stopped);
+    assert!(p.current_track().is_none());
+    assert_eq!(p.queue().current(), Some(&ids[1]));
+}
