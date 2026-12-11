@@ -142,12 +142,7 @@ impl PlayerUseCase {
     /// The track being played or paused, if any.
     pub fn current_track(&self) -> Option<Track> {
         let id = self.state.current_track_id.as_ref()?;
-        self.repository
-            .read()
-            .unwrap()
-            .find_by_id(id)
-            .ok()
-            .flatten()
+        self.repository.read().unwrap().find_by_id(id).ok().flatten()
     }
 
     /// Sync position from audio engine and handle end-of-track.
