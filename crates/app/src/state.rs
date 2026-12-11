@@ -8,19 +8,23 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Duration;
 
+use application::cast::SwitchableAudio;
 use application::offline_path;
 use application::ports::library_port::LibraryIndexPort;
 use application::ports::music_source_port::MusicSourcePort;
 use application::usecases::download_usecase::{DownloadEvent, DownloadUseCase, JobId};
 use application::usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase};
+use domain::entities::cast::CastDevice;
 use domain::entities::player_state::{PlaybackStatus, RepeatMode};
 use domain::entities::source::{
     RemoteAlbum, RemoteArtist, RemoteRef, RemoteTrack, SearchResults, Source, SourceId, SourceKind,
 };
 use domain::entities::track::{Track, TrackId};
+use domain::repositories::track_repository::TrackRepository;
+use infrastructure::persistence::cast_store::TrustedDevice;
 use infrastructure::persistence::download_index::DownloadIndex;
 use infrastructure::persistence::library_index::JsonLibraryIndex;
 use infrastructure::persistence::source_store::SourceStore;
@@ -28,6 +32,7 @@ use infrastructure::remote::subsonic::SubsonicClient;
 use rune::{Image, ImageCache, TextEdit, Tx, Waker};
 
 use crate::album_artists::{ALBUM_ARTISTS_FILE, AlbumArtists};
+use crate::cast::{CastHub, PairAsk};
 use crate::folder_tree::{self, FolderNode};
 
 /// The library index, in the configuration folder.
@@ -41,6 +46,10 @@ use crate::update::{self, UpdateState};
 
 pub struct Services {
     pub player: Mutex<PlayerUseCase>,
+    /// The player's output: local, or a device cast to.
+    pub audio: Arc<SwitchableAudio>,
+    /// The library's tracks (the cast looks titles up by file).
+    pub repository: Arc<RwLock<dyn TrackRepository>>,
     pub library: Arc<LibraryUseCase>,
     pub downloads: Arc<DownloadUseCase>,
     pub default_dir: PathBuf,
@@ -585,6 +594,30 @@ pub(crate) enum Msg {
         id: JobId,
         landed: Landed,
     },
+    /// Casting to this device waits for its user to accept.
+    CastWaiting(String),
+    /// Playback moved to this device.
+    CastStarted(String),
+    /// Casting failed, for this reason.
+    CastFailed(String),
+    /// The device cast to stopped answering: back here, paused.
+    CastLost(String),
+    /// The device cast to plays another sender now: back here, paused.
+    CastTakenOver(String),
+    /// This title's file is not on this device: not cast, skipped.
+    CastSkipped(String),
+    /// A device asks to cast here; the answer goes to `reply`.
+    PairAsked {
+        id: String,
+        name: String,
+        reply: std::sync::mpsc::SyncSender<bool>,
+    },
+    /// The pairing request of this device expired unanswered.
+    PairClosed(String),
+    /// Playing what this device casts here.
+    Receiving(String),
+    /// Nothing is received any more.
+    ReceivingEnded,
 }
 
 // ── State ────────────────────────────────────────────────────────────────────
@@ -692,6 +725,19 @@ pub struct App {
     /// The app icon, shown in the sidebar header.
     pub logo: Option<Image>,
     now: f64,
+
+    /// Cast between devices (none in previews and tests).
+    pub cast: Option<CastHub>,
+    /// The « Diffuser sur… » sheet is open.
+    pub cast_sheet: bool,
+    /// Name of the device playback was cast to.
+    pub casting_to: Option<String>,
+    /// Name of the device casting here.
+    pub receiving_from: Option<String>,
+    /// A device waiting to be accepted.
+    pub pair_ask: Option<PairAsk>,
+    /// The configuration folder, if there is one.
+    config_dir: Option<PathBuf>,
 }
 
 impl Default for App {
@@ -724,6 +770,7 @@ impl App {
         };
         let album_artists_path = config.as_ref().map(|dir| dir.join(ALBUM_ARTISTS_FILE));
         let library_index = config.as_ref().map(|dir| dir.join(LIBRARY_INDEX_FILE));
+        let config_dir = config.clone();
         let album_artists = album_artists_path
             .as_deref()
             .map(AlbumArtists::load)
@@ -798,6 +845,12 @@ impl App {
             images: None,
             logo: None,
             now: 0.0,
+            cast: None,
+            cast_sheet: false,
+            casting_to: None,
+            receiving_from: None,
+            pair_ask: None,
+            config_dir,
         }
     }
 
@@ -1054,6 +1107,65 @@ impl App {
             self.toast("Réglages non enregistrés : dossier de l'app introuvable");
         }
         drain_messages(self) || warned
+    }
+
+    // ── Cast ──────────────────────────────────────────────────────────────────
+
+    pub fn open_cast_sheet(&mut self) {
+        self.cast_sheet = true;
+    }
+
+    pub fn close_cast_sheet(&mut self) {
+        self.cast_sheet = false;
+    }
+
+    /// The devices the « Diffuser sur… » sheet lists.
+    pub fn cast_devices(&self) -> Vec<CastDevice> {
+        self.cast.as_ref().map(CastHub::devices).unwrap_or_default()
+    }
+
+    /// Moves playback onto `device` (the answer comes as a message).
+    pub fn cast_to(&mut self, device: CastDevice) {
+        if let Some(hub) = &self.cast {
+            hub.cast_to(device);
+        }
+    }
+
+    /// « Cet appareil »: playback comes back here.
+    pub fn cast_here(&mut self) {
+        self.cast_sheet = false;
+        if let Some(hub) = &self.cast {
+            hub.cast_back();
+        }
+        self.casting_to = None;
+        self.refresh();
+    }
+
+    /// Answers the pairing request on screen.
+    pub fn answer_pair(&mut self, accept: bool) {
+        if let Some(ask) = self.pair_ask.take() {
+            ask.answer(accept);
+        }
+    }
+
+    /// « Arrêter » on the « Diffusé depuis » banner.
+    pub fn stop_receiving(&mut self) {
+        if let Some(hub) = &self.cast {
+            hub.stop_receiving();
+        }
+        self.receiving_from = None;
+        self.refresh();
+    }
+
+    /// The devices allowed to cast here (settings).
+    pub fn trusted_devices(&self) -> Vec<TrustedDevice> {
+        self.cast.as_ref().map(CastHub::trusted).unwrap_or_default()
+    }
+
+    pub fn remove_trusted(&mut self, id: &str) {
+        if let Some(hub) = &self.cast {
+            hub.untrust(id);
+        }
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
@@ -2532,6 +2644,45 @@ fn drain_messages(s: &mut App) -> bool {
                 Err(e) => s.toast(format!("Téléchargement impossible : {e}")),
             },
             Msg::OfflineReady(root, source, tracks) => s.queue_tracks(&root, source, tracks),
+            Msg::CastWaiting(name) => s.toast(format!("En attente d'acceptation sur {name}…")),
+            Msg::CastStarted(name) => {
+                s.cast_sheet = false;
+                s.casting_to = Some(name);
+                s.refresh();
+            }
+            Msg::CastFailed(reason) => s.toast(reason),
+            Msg::CastLost(name) => {
+                s.casting_to = None;
+                s.toast(format!("Connexion perdue avec {name}"));
+                s.refresh();
+            }
+            Msg::CastTakenOver(name) => {
+                s.casting_to = None;
+                s.toast(format!("{name} diffuse maintenant un autre appareil"));
+                s.refresh();
+            }
+            Msg::CastSkipped(title) => s.toast(crate::cast::skipped_message(&title)),
+            Msg::PairAsked { id, name, reply } => {
+                // One question at a time: a second request is refused.
+                if s.pair_ask.is_some() {
+                    let _ = reply.send(false);
+                } else {
+                    s.pair_ask = Some(PairAsk { id, name, reply });
+                }
+            }
+            Msg::PairClosed(id) => {
+                if s.pair_ask.as_ref().is_some_and(|a| a.id == id) {
+                    s.pair_ask = None;
+                }
+            }
+            Msg::Receiving(name) => {
+                s.receiving_from = Some(name);
+                s.refresh();
+            }
+            Msg::ReceivingEnded => {
+                s.receiving_from = None;
+                s.refresh();
+            }
         }
         changed |= redraw;
     }
@@ -2571,6 +2722,11 @@ pub fn setup(s: &mut App, waker: Waker) {
         }
         if std::env::var_os("LISTENING_UNICORNS_NO_UPDATE").is_none() {
             s.check_updates(false);
+        }
+        if s.cast.is_none()
+            && let Some(dir) = &s.config_dir
+        {
+            s.cast = CastHub::start(dir, &platform::device_name(), s.tx.clone());
         }
     }
 }

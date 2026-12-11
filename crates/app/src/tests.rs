@@ -1946,3 +1946,377 @@ mod album_artist {
         assert_eq!(s.albums.len(), 1);
     }
 }
+
+// ── Cast between devices ─────────────────────────────────────────────────────
+
+mod cast {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{Receiver, channel};
+    use std::sync::{Arc, Mutex, RwLock};
+    use std::time::{Duration, Instant};
+
+    use application::cast::SwitchableAudio;
+    use application::ports::audio_port::AudioPort;
+    use application::usecases::player_usecase::PlayerUseCase;
+    use domain::entities::cast::{CAST_PROTO, CastDevice};
+    use domain::entities::player_state::PlaybackStatus;
+    use domain::entities::track::Track;
+    use domain::errors::DomainError;
+    use domain::repositories::track_repository::TrackRepository;
+    use infrastructure::persistence::in_memory_repository::InMemoryTrackRepository;
+
+    use crate::cast::{CastContext, CastHub, CastOptions, skipped_message};
+    use crate::state::Msg;
+
+    /// An output that plays nothing and remembers what it was asked.
+    #[derive(Default)]
+    struct FakeAudio {
+        plays: Mutex<Vec<(PathBuf, Duration)>>,
+        position: Mutex<Duration>,
+        playing: AtomicBool,
+        paused: AtomicBool,
+    }
+
+    impl FakeAudio {
+        fn plays(&self) -> Vec<(PathBuf, Duration)> {
+            self.plays.lock().unwrap().clone()
+        }
+    }
+
+    impl AudioPort for FakeAudio {
+        fn play(&self, path: &Path, start: Duration) -> Result<(), DomainError> {
+            self.plays.lock().unwrap().push((path.to_path_buf(), start));
+            *self.position.lock().unwrap() = start;
+            self.playing.store(true, Ordering::SeqCst);
+            self.paused.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        fn pause(&self) -> Result<(), DomainError> {
+            self.playing.store(false, Ordering::SeqCst);
+            self.paused.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn resume(&self) -> Result<(), DomainError> {
+            self.playing.store(true, Ordering::SeqCst);
+            self.paused.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        fn stop(&self) -> Result<(), DomainError> {
+            self.playing.store(false, Ordering::SeqCst);
+            self.paused.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        fn seek(&self, position: Duration) -> Result<(), DomainError> {
+            *self.position.lock().unwrap() = position;
+            Ok(())
+        }
+        fn set_volume(&self, _volume: f32) -> Result<(), DomainError> {
+            Ok(())
+        }
+        fn position(&self) -> Duration {
+            *self.position.lock().unwrap()
+        }
+        fn is_playing(&self) -> bool {
+            self.playing.load(Ordering::SeqCst)
+        }
+        fn is_paused(&self) -> bool {
+            self.paused.load(Ordering::SeqCst)
+        }
+        fn is_finished(&self) -> bool {
+            false
+        }
+    }
+
+    /// One device: its hub, player, outputs and message channel.
+    struct Device {
+        hub: CastHub,
+        player: &'static Mutex<PlayerUseCase>,
+        audio: Arc<SwitchableAudio>,
+        local: Arc<FakeAudio>,
+        rx: Receiver<Msg>,
+        config: PathBuf,
+    }
+
+    impl Device {
+        fn new(name: &str, tracks: Vec<Track>) -> Device {
+            let config = super::config_dir();
+            std::fs::create_dir_all(&config).unwrap();
+            let repo: Arc<RwLock<dyn TrackRepository>> =
+                Arc::new(RwLock::new(InMemoryTrackRepository::new()));
+            repo.write().unwrap().save_many(tracks).unwrap();
+            let local = Arc::new(FakeAudio::default());
+            let audio = Arc::new(SwitchableAudio::new(local.clone()));
+            let player: &'static Mutex<PlayerUseCase> = Box::leak(Box::new(Mutex::new(
+                PlayerUseCase::new(audio.clone(), repo.clone()),
+            )));
+            let (tx, rx) = channel();
+            let ctx = CastContext {
+                player,
+                audio: audio.clone(),
+                tracks: repo,
+                artwork: Arc::new(|_: &Path| None),
+            };
+            let opts = CastOptions {
+                discovery: false,
+                host: Some("127.0.0.1".into()),
+                idle: Duration::from_secs(30),
+            };
+            let hub = CastHub::start_with(&config, name, tx, ctx, opts).expect("hub starts");
+            Device {
+                hub,
+                player,
+                audio,
+                local,
+                rx,
+                config,
+            }
+        }
+
+        /// How the others see this device (no mDNS in tests).
+        fn device(&self) -> CastDevice {
+            CastDevice {
+                id: self.hub.id().to_string(),
+                name: self.hub.name().to_string(),
+                host: "127.0.0.1".into(),
+                port: self.hub.port(),
+                proto: CAST_PROTO,
+            }
+        }
+
+        /// The next message matching `pick`, the others dropped.
+        fn wait<T>(&self, mut pick: impl FnMut(Msg) -> Option<T>) -> T {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                let msg = self.rx.recv_timeout(left).expect("message in time");
+                if let Some(v) = pick(msg) {
+                    return v;
+                }
+            }
+        }
+
+        /// Whether a message matching `pick` comes within `time`.
+        fn sees(&self, time: Duration, mut pick: impl FnMut(&Msg) -> bool) -> bool {
+            let end = Instant::now() + time;
+            while let Ok(msg) = self
+                .rx
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+            {
+                if pick(&msg) {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn started(&self) -> String {
+            self.wait(|m| match m {
+                Msg::CastStarted(name) => Some(name),
+                Msg::CastFailed(e) => panic!("cast failed: {e}"),
+                _ => None,
+            })
+        }
+
+        /// Answers the next pairing request on this device.
+        fn answer_pair(&self, accept: bool) -> String {
+            self.wait(|m| match m {
+                Msg::PairAsked { name, reply, .. } => {
+                    reply.send(accept).unwrap();
+                    Some(name)
+                }
+                _ => None,
+            })
+        }
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn song(dir: &Path, title: &str, present: bool) -> Track {
+        let path = dir.join(format!("{title}.wav"));
+        if present {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(&path, b"RIFF0000WAVEfake audio").unwrap();
+        }
+        let mut t = Track::new(title, "Nova Lune", "Marées", path);
+        t.duration = Some(Duration::from_secs(180));
+        t
+    }
+
+    /// Sender `a` with the given tracks, receiver `b`, paired and casting.
+    fn casting(tracks: Vec<Track>, start: Duration) -> (Device, Device) {
+        let a = Device::new("Pixel 8", tracks.clone());
+        let b = Device::new("Salon", Vec::new());
+        {
+            let mut p = a.player.lock().unwrap();
+            p.play_queue(tracks.iter().map(|t| t.id.clone()).collect(), 0)
+                .unwrap();
+            p.seek(start).unwrap();
+        }
+        a.hub.cast_to(b.device());
+        assert_eq!(b.answer_pair(true), "Pixel 8");
+        assert_eq!(a.started(), "Salon");
+        (a, b)
+    }
+
+    #[test]
+    fn pairing_accepted_then_remembered() {
+        let a = Device::new("Pixel 8", Vec::new());
+        let b = Device::new("Salon", Vec::new());
+        a.hub.cast_to(b.device());
+        assert_eq!(
+            a.wait(|m| match m {
+                Msg::CastWaiting(name) => Some(name),
+                _ => None,
+            }),
+            "Salon"
+        );
+        assert_eq!(b.answer_pair(true), "Pixel 8");
+        assert_eq!(a.started(), "Salon");
+        assert!(a.config.join("cast-paired.json").exists());
+        assert!(b.config.join("cast-trusted.json").exists());
+
+        a.hub.cast_back();
+        a.hub.cast_to(b.device());
+        let mut waited = false;
+        let name = a.wait(|m| match m {
+            Msg::CastWaiting(_) => {
+                waited = true;
+                None
+            }
+            Msg::CastStarted(name) => Some(name),
+            Msg::CastFailed(e) => panic!("cast failed: {e}"),
+            _ => None,
+        });
+        assert_eq!(name, "Salon");
+        assert!(!waited, "a known device is not asked again");
+        assert!(!b.sees(Duration::from_millis(300), |m| matches!(
+            m,
+            Msg::PairAsked { .. }
+        )));
+    }
+
+    #[test]
+    fn pairing_refused_reports_reason() {
+        let a = Device::new("Pixel 8", Vec::new());
+        let b = Device::new("Salon", Vec::new());
+        a.hub.cast_to(b.device());
+        b.answer_pair(false);
+        let reason = a.wait(|m| match m {
+            Msg::CastFailed(reason) => Some(reason),
+            Msg::CastStarted(_) => panic!("a refused cast does not start"),
+            _ => None,
+        });
+        assert!(reason.contains("Salon"), "readable reason: {reason}");
+        assert!(!a.audio.is_remote());
+        assert!(!a.config.join("cast-paired.json").exists());
+    }
+
+    #[test]
+    fn cast_to_plays_on_receiver_at_same_position() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true)];
+        let (a, b) = casting(tracks, Duration::from_secs(42));
+        until("the receiver plays", || !b.local.plays().is_empty());
+        let (path, start) = b.local.plays()[0].clone();
+        assert!(start.abs_diff(Duration::from_secs(42)) <= Duration::from_secs(1));
+        assert!(path.starts_with(b.config.join("cast-cache")));
+        assert_eq!(std::fs::read(&path).unwrap(), b"RIFF0000WAVEfake audio");
+        {
+            let p = b.player.lock().unwrap();
+            assert_eq!(p.external().map(|t| t.title.as_str()), Some("Sel"));
+        }
+        assert_eq!(
+            b.wait(|m| match m {
+                Msg::Receiving(name) => Some(name),
+                _ => None,
+            }),
+            "Pixel 8"
+        );
+        assert!(a.audio.is_remote());
+        assert!(a.local.is_paused(), "the local output is paused");
+    }
+
+    #[test]
+    fn cast_back_resumes_locally() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true)];
+        let (a, b) = casting(tracks.clone(), Duration::from_secs(42));
+        until("the receiver plays", || !b.local.plays().is_empty());
+
+        a.hub.cast_back();
+        assert!(!a.audio.is_remote());
+        let (path, start) = a.local.plays().last().cloned().unwrap();
+        assert_eq!(path, tracks[0].path);
+        assert!(start.abs_diff(Duration::from_secs(42)) <= Duration::from_millis(2500));
+        assert!(a.local.is_playing());
+        assert_eq!(
+            a.player.lock().unwrap().get_state().status,
+            PlaybackStatus::Playing
+        );
+        until("the receiver stops", || {
+            b.player.lock().unwrap().external().is_none()
+        });
+    }
+
+    #[test]
+    fn cast_back_stays_paused_when_the_remote_was() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true)];
+        let (a, b) = casting(tracks, Duration::from_secs(42));
+        until("the receiver plays", || !b.local.plays().is_empty());
+        a.player.lock().unwrap().toggle_play_pause().unwrap();
+        until("the receiver pauses", || b.local.is_paused());
+
+        a.hub.cast_back();
+        assert!(!a.audio.is_remote());
+        assert!(a.local.is_paused());
+        assert_eq!(
+            a.player.lock().unwrap().get_state().status,
+            PlaybackStatus::Paused
+        );
+    }
+
+    #[test]
+    fn missing_file_is_skipped_with_message() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![
+            song(&dir, "Sel", true),
+            song(&dir, "Phare", false),
+            song(&dir, "Écume", true),
+        ];
+        let (a, b) = casting(tracks.clone(), Duration::ZERO);
+        until("the receiver plays", || b.local.plays().len() == 1);
+
+        a.player.lock().unwrap().skip_to_next().unwrap();
+        assert_eq!(
+            a.wait(|m| match m {
+                Msg::CastSkipped(title) => Some(title),
+                _ => None,
+            }),
+            "Phare"
+        );
+        assert_eq!(
+            skipped_message("Phare"),
+            "Phare n'est pas sur cet appareil : sauté"
+        );
+        // The next tick moves on to the following track.
+        a.player.lock().unwrap().tick();
+        until("the receiver plays the next one", || {
+            b.local.plays().len() == 2
+        });
+        let p = b.player.lock().unwrap();
+        assert_eq!(p.external().map(|t| t.title.as_str()), Some("Écume"));
+        drop(p);
+        assert_eq!(
+            a.player.lock().unwrap().current_track().map(|t| t.id),
+            Some(tracks[2].id.clone())
+        );
+    }
+}

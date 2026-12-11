@@ -2,6 +2,7 @@
 //! (`domain`, `application`, `infrastructure`).
 
 pub mod album_artists;
+mod cast;
 pub mod folder_tree;
 pub mod folders;
 mod icons;
@@ -18,6 +19,7 @@ mod tests;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
+use application::cast::SwitchableAudio;
 use application::ports::audio_port::AudioPort;
 use application::usecases::{
     download_usecase::DownloadUseCase, library_usecase::LibraryUseCase,
@@ -62,8 +64,12 @@ pub fn install_services() {
                 Arc::new(null_audio::NullAudio)
             }
         };
+    // Casting swaps the output under the player (see `cast`).
+    let audio = Arc::new(SwitchableAudio::new(audio));
     state::install(state::Services {
-        player: Mutex::new(PlayerUseCase::new(audio, repository.clone())),
+        player: Mutex::new(PlayerUseCase::new(audio.clone(), repository.clone())),
+        audio,
+        repository: repository.clone(),
         library: Arc::new(LibraryUseCase::new(scanner, repository)),
         downloads: Arc::new(DownloadUseCase::new(Arc::new(state::download_event))),
         default_dir: default_music_dir(),

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use rune::Waker;
 
@@ -63,6 +63,32 @@ pub fn request_storage() -> bool {
     {
         false
     }
+}
+
+/// Wakes the UI loop (a background thread has news for it).
+pub fn wake() {
+    if let Some(w) = WAKER.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        w();
+    }
+}
+
+/// Is the app on screen? Always on a computer; Android reports it.
+static FOREGROUND: AtomicBool = AtomicBool::new(true);
+
+/// Whether the user can answer a question now (a pairing request).
+pub fn is_foreground() -> bool {
+    FOREGROUND.load(Ordering::Acquire)
+}
+
+/// The name this device shows to the others: the machine's name.
+pub fn device_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "listeningUnicorns".into())
 }
 
 #[cfg(target_os = "android")]

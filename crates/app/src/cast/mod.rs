@@ -1,0 +1,610 @@
+//! Cast between listeningUnicorns devices: the hub that ties the server,
+//! the discovery, the pairings and the player together.
+//!
+//! Sender side (here): `cast_to` pairs if needed, then moves playback onto a
+//! [`RemoteAudio`] behind the player's [`SwitchableAudio`]; `cast_back` and
+//! the remote's failures bring it back to the local output.
+//! Receiver side: see [`receiver`].
+
+mod receiver;
+
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::time::Duration;
+
+use application::cast::{MediaPublisher, RemoteAudio, RemoteEvent, SwitchableAudio, TrackInfo};
+use application::ports::audio_port::AudioPort;
+use application::ports::cast_port::CastReceiverPort;
+use application::usecases::player_usecase::PlayerUseCase;
+use domain::entities::cast::{CAST_PROTO, CastDevice, PairRequest};
+use domain::entities::player_state::PlaybackStatus;
+use domain::entities::track::{Track, TrackId};
+use domain::errors::DomainError;
+use domain::repositories::track_repository::TrackRepository;
+use infrastructure::cast::client::{self, HttpCastClient};
+use infrastructure::cast::discovery::Discovery;
+use infrastructure::cast::server::{CastServer, MediaShare};
+use infrastructure::persistence::cast_store::{DeviceIdentity, TrustStore, TrustedDevice};
+
+use crate::platform;
+use crate::state::{Msg, services};
+
+pub use receiver::PairAsk;
+
+/// Devices allowed to cast to this one.
+const TRUSTED_FILE: &str = "cast-trusted.json";
+/// Tokens this device holds for the devices it casts to.
+const PAIRED_FILE: &str = "cast-paired.json";
+/// Downloads of the receiver (emptied when the cast ends).
+const CACHE_DIR: &str = "cast-cache";
+
+/// The toast shown when a queued title cannot be cast.
+pub fn skipped_message(title: &str) -> String {
+    format!("{title} n'est pas sur cet appareil : sauté")
+}
+
+/// The embedded picture of a file, if any.
+pub type Artwork = Arc<dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync>;
+
+/// What the hub drives: the player, its output and the library.
+pub struct CastContext {
+    pub player: &'static Mutex<PlayerUseCase>,
+    pub audio: Arc<SwitchableAudio>,
+    pub tracks: Arc<RwLock<dyn TrackRepository>>,
+    /// The embedded picture of the file, if any.
+    pub artwork: Artwork,
+}
+
+pub struct CastOptions {
+    /// Announce and browse with mDNS (off in tests).
+    pub discovery: bool,
+    /// Address the receivers fetch the media from (`None`: this device's LAN
+    /// address).
+    pub host: Option<String>,
+    /// How long the receiver waits, once the track is over, for news of the
+    /// sender before it ends the cast.
+    pub idle: Duration,
+}
+
+impl Default for CastOptions {
+    fn default() -> Self {
+        CastOptions {
+            discovery: true,
+            host: None,
+            idle: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Cast state of the app; dropping it stops the server and the discovery.
+pub struct CastHub {
+    inner: Arc<Inner>,
+    server: CastServer,
+    discovery: Option<Discovery>,
+}
+
+/// The cast in progress from this device.
+struct Casting {
+    id: u64,
+    device: CastDevice,
+    out: Arc<CastOutput>,
+}
+
+pub(crate) struct Inner {
+    /// This hub, for the threads it starts.
+    this: Weak<Inner>,
+    me: DeviceIdentity,
+    tx: Mutex<Sender<Msg>>,
+    ctx: CastContext,
+    idle: Duration,
+    cache: PathBuf,
+    publisher: Arc<SharePublisher>,
+    info: Arc<LibraryInfo>,
+    trusted: Mutex<TrustStore>,
+    paired: Mutex<TrustStore>,
+    casting: Mutex<Option<Casting>>,
+    next_cast: AtomicU64,
+    receiving: Mutex<Option<receiver::Receiving>>,
+    receive_gen: AtomicU64,
+}
+
+fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl CastHub {
+    /// The app's hub, on the installed services. `None` when the server
+    /// cannot listen.
+    pub(crate) fn start(config_dir: &Path, default_name: &str, tx: Sender<Msg>) -> Option<CastHub> {
+        let s = services();
+        let ctx = CastContext {
+            player: &s.player,
+            audio: s.audio.clone(),
+            tracks: s.repository.clone(),
+            artwork: Arc::new(|path: &Path| {
+                services()
+                    .library
+                    .artwork(&TrackId::from_path(path))
+                    .ok()
+                    .flatten()
+                    .map(|a| a.data)
+            }),
+        };
+        Self::start_with(config_dir, default_name, tx, ctx, CastOptions::default())
+    }
+
+    pub(crate) fn start_with(
+        config_dir: &Path,
+        default_name: &str,
+        tx: Sender<Msg>,
+        ctx: CastContext,
+        opts: CastOptions,
+    ) -> Option<CastHub> {
+        let _ = fs::create_dir_all(config_dir);
+        let me = DeviceIdentity::load_or_create(config_dir, default_name);
+        let cache = config_dir.join(CACHE_DIR);
+        let media = MediaShare::new();
+        let host = opts.host.clone().unwrap_or_else(|| lan_ip().to_string());
+        let publisher = Arc::new(SharePublisher {
+            media: media.clone(),
+            host,
+            port: AtomicU16::new(0),
+            covers: cache.join("covers"),
+            artwork: ctx.artwork.clone(),
+        });
+        let info = Arc::new(LibraryInfo(ctx.tracks.clone()));
+        let inner = Arc::new_cyclic(|this| Inner {
+            this: this.clone(),
+            me,
+            tx: Mutex::new(tx),
+            idle: opts.idle,
+            cache,
+            publisher,
+            info,
+            trusted: Mutex::new(TrustStore::load(config_dir.join(TRUSTED_FILE))),
+            paired: Mutex::new(TrustStore::load(config_dir.join(PAIRED_FILE))),
+            casting: Mutex::new(None),
+            next_cast: AtomicU64::new(0),
+            receiving: Mutex::new(None),
+            receive_gen: AtomicU64::new(0),
+            ctx,
+        });
+        let port_side: Arc<dyn CastReceiverPort> = inner.clone();
+        let server = match CastServer::start(port_side, media) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Diffusion indisponible : {e}");
+                return None;
+            }
+        };
+        inner.publisher.port.store(server.port(), Ordering::SeqCst);
+        let discovery = if opts.discovery {
+            match Discovery::start(&inner.me, server.port()) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    eprintln!("Découverte indisponible : {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        receiver::spawn_janitor(Arc::downgrade(&inner));
+        Some(CastHub {
+            inner,
+            server,
+            discovery,
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        &self.inner.me.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.inner.me.name
+    }
+
+    pub fn port(&self) -> u16 {
+        self.server.port()
+    }
+
+    /// The devices found on the network (never this one).
+    pub fn devices(&self) -> Vec<CastDevice> {
+        self.discovery
+            .as_ref()
+            .map(Discovery::devices)
+            .unwrap_or_default()
+    }
+
+    /// Moves playback onto `device`, pairing first if needed. Runs on its own
+    /// thread; the outcome comes back as `CastStarted` or `CastFailed`.
+    pub fn cast_to(&self, device: CastDevice) {
+        let inner = self.inner.clone();
+        std::thread::spawn(move || inner.cast_to(device));
+    }
+
+    /// Brings playback back to this device, where the remote was.
+    pub fn cast_back(&self) {
+        let Some(c) = lock(&self.inner.casting).take() else {
+            return;
+        };
+        let position = c.out.position();
+        let paused = c.out.is_paused();
+        self.inner.back_to_local(position, paused);
+        std::thread::spawn(move || {
+            let _ = c.out.stop();
+            c.out.remote.shutdown();
+        });
+    }
+
+    /// The device being cast to, if any.
+    pub fn casting_to(&self) -> Option<CastDevice> {
+        lock(&self.inner.casting).as_ref().map(|c| c.device.clone())
+    }
+
+    /// The devices allowed to cast to this one.
+    pub fn trusted(&self) -> Vec<TrustedDevice> {
+        lock(&self.inner.trusted).list()
+    }
+
+    /// Withdraws a device's permission to cast here.
+    pub fn untrust(&self, id: &str) {
+        let mut t = lock(&self.inner.trusted);
+        t.remove(id);
+        if let Err(e) = t.save() {
+            eprintln!("Appareils autorisés non enregistrés : {e}");
+        }
+    }
+
+    /// Stops what is being received (the « Arrêter » of the banner).
+    pub fn stop_receiving(&self) {
+        self.inner.stop_receiving();
+    }
+}
+
+impl Drop for CastHub {
+    fn drop(&mut self) {
+        if let Some(d) = self.discovery.take() {
+            d.stop();
+        }
+        if let Some(c) = lock(&self.inner.casting).take() {
+            c.out.remote.shutdown();
+        }
+    }
+}
+
+impl Inner {
+    fn send(&self, msg: Msg) {
+        let _ = lock(&self.tx).send(msg);
+        platform::wake();
+    }
+
+    fn cast_to(self: &Arc<Self>, device: CastDevice) {
+        if device.proto != CAST_PROTO {
+            self.send(Msg::CastFailed(format!(
+                "{} : mise à jour nécessaire",
+                device.name
+            )));
+            return;
+        }
+        // A stale token (the receiver withdrew it) gets one new pairing.
+        for attempt in 0..2 {
+            let token = match self.token_for(&device) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.send(Msg::CastFailed(e));
+                    return;
+                }
+            };
+            match self.switch_to(&device, token) {
+                Ok(()) => {
+                    self.send(Msg::CastStarted(device.name.clone()));
+                    return;
+                }
+                Err(e) if attempt == 0 && e.contains("unauthorized") => {
+                    let mut p = lock(&self.paired);
+                    p.remove(&device.id);
+                    let _ = p.save();
+                }
+                Err(e) => {
+                    self.send(Msg::CastFailed(format!(
+                        "Diffusion sur {} impossible : {e}",
+                        device.name
+                    )));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The token held for `device`, pairing (and waiting for the answer) if
+    /// there is none.
+    fn token_for(&self, device: &CastDevice) -> Result<String, String> {
+        if let Some(d) = lock(&self.paired).get(&device.id) {
+            return Ok(d.token.clone());
+        }
+        self.send(Msg::CastWaiting(device.name.clone()));
+        let me = PairRequest {
+            id: self.me.id.clone(),
+            name: self.me.name.clone(),
+        };
+        let token = client::pair(device, me)?;
+        let mut p = lock(&self.paired);
+        p.insert(device.id.clone(), device.name.clone(), token.clone());
+        if let Err(e) = p.save() {
+            eprintln!("Appareils appairés non enregistrés : {e}");
+        }
+        Ok(token)
+    }
+
+    /// Pauses the current output, starts the track on `device` where it was,
+    /// then makes the remote the player's output.
+    fn switch_to(self: &Arc<Self>, device: &CastDevice, token: String) -> Result<(), String> {
+        let id = self.next_cast.fetch_add(1, Ordering::SeqCst) + 1;
+        let weak: Weak<Inner> = Arc::downgrade(self);
+        let remote = RemoteAudio::new(
+            Arc::new(HttpCastClient::new(device, token)),
+            self.publisher.clone(),
+            self.info.clone(),
+            Box::new(move |e| {
+                if let Some(inner) = weak.upgrade() {
+                    // Not on the polling thread: going back locks the player.
+                    std::thread::spawn(move || inner.on_remote_event(id, e));
+                }
+            }),
+        );
+        let weak: Weak<Inner> = Arc::downgrade(self);
+        let out = Arc::new(CastOutput {
+            remote,
+            info: self.info.clone(),
+            skipped: AtomicBool::new(false),
+            notify: Box::new(move |title| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.send(Msg::CastSkipped(title));
+                }
+            }),
+        });
+        let audio = &self.ctx.audio;
+        let (path, position, playing) = {
+            let p = lock(self.ctx.player);
+            let status = p.get_state().status;
+            let path = (status != PlaybackStatus::Stopped)
+                .then(|| p.current_track().map(|t| t.path))
+                .flatten();
+            (path, audio.position(), status == PlaybackStatus::Playing)
+        };
+        let _ = audio.pause();
+        if let Some(path) = &path {
+            let started = out
+                .play(path, position)
+                .and_then(|()| if playing { Ok(()) } else { out.pause() });
+            if let Err(e) = started {
+                out.remote.shutdown();
+                if playing {
+                    let _ = audio.resume();
+                }
+                return Err(e.to_string());
+            }
+        }
+        let previous = {
+            let _p = lock(self.ctx.player);
+            audio.set_output(out.clone());
+            lock(&self.casting).replace(Casting {
+                id,
+                device: device.clone(),
+                out,
+            })
+        };
+        // Casting elsewhere before: that device stops.
+        if let Some(old) = previous {
+            let _ = old.out.stop();
+            old.out.remote.shutdown();
+        }
+        Ok(())
+    }
+
+    /// The remote is gone or taken: back here, paused.
+    fn on_remote_event(&self, id: u64, event: RemoteEvent) {
+        let c = {
+            let mut g = lock(&self.casting);
+            match g.as_ref() {
+                Some(c) if c.id == id => g.take(),
+                _ => None,
+            }
+        };
+        let Some(c) = c else { return };
+        c.out.remote.shutdown();
+        self.back_to_local(c.out.position(), true);
+        let name = c.device.name;
+        self.send(match event {
+            RemoteEvent::Lost => Msg::CastLost(name),
+            RemoteEvent::TakenOver => Msg::CastTakenOver(name),
+        });
+    }
+
+    /// Makes the local output the player's again and plays the current track
+    /// from `position`, paused if asked or if the player was.
+    fn back_to_local(&self, position: Duration, paused: bool) {
+        let audio = &self.ctx.audio;
+        let local = audio.local();
+        let mut p = lock(self.ctx.player);
+        audio.set_output(local.clone());
+        let status = p.get_state().status;
+        if status == PlaybackStatus::Stopped {
+            return;
+        }
+        let Some(track) = p.current_track() else {
+            return;
+        };
+        if let Err(e) = local.play(&track.path, position) {
+            eprintln!("Reprise locale impossible : {e}");
+            return;
+        }
+        if paused && status == PlaybackStatus::Playing {
+            let _ = p.toggle_play_pause();
+        } else if paused || status == PlaybackStatus::Paused {
+            let _ = local.pause();
+        }
+        p.tick();
+    }
+}
+
+// ── Sender helpers ───────────────────────────────────────────────────────────
+
+/// The remote output as the player sees it: a title whose file is missing
+/// here is skipped (with a message) instead of stopping playback.
+struct CastOutput {
+    remote: Arc<RemoteAudio>,
+    info: Arc<LibraryInfo>,
+    /// The last `play` was skipped: the track counts as finished, so the
+    /// player's next tick moves on.
+    skipped: AtomicBool,
+    notify: Box<dyn Fn(String) + Send + Sync>,
+}
+
+impl AudioPort for CastOutput {
+    fn play(&self, path: &Path, start: Duration) -> Result<(), DomainError> {
+        match self.remote.play(path, start) {
+            Err(DomainError::NotFound(_)) => {
+                self.skipped.store(true, Ordering::SeqCst);
+                let title = self
+                    .info
+                    .info(path)
+                    .map(|t| t.title)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| file_stem(path));
+                (self.notify)(title);
+                Ok(())
+            }
+            other => {
+                self.skipped.store(false, Ordering::SeqCst);
+                other
+            }
+        }
+    }
+    fn pause(&self) -> Result<(), DomainError> {
+        self.remote.pause()
+    }
+    fn resume(&self) -> Result<(), DomainError> {
+        self.remote.resume()
+    }
+    fn stop(&self) -> Result<(), DomainError> {
+        self.skipped.store(false, Ordering::SeqCst);
+        self.remote.stop()
+    }
+    fn seek(&self, position: Duration) -> Result<(), DomainError> {
+        self.remote.seek(position)
+    }
+    fn set_volume(&self, volume: f32) -> Result<(), DomainError> {
+        self.remote.set_volume(volume)
+    }
+    fn position(&self) -> Duration {
+        if self.skipped.load(Ordering::SeqCst) {
+            return Duration::ZERO;
+        }
+        self.remote.position()
+    }
+    fn is_playing(&self) -> bool {
+        self.remote.is_playing()
+    }
+    fn is_paused(&self) -> bool {
+        self.remote.is_paused()
+    }
+    fn is_finished(&self) -> bool {
+        self.skipped.load(Ordering::SeqCst) || self.remote.is_finished()
+    }
+}
+
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Shares the file through this device's server, with its embedded picture.
+struct SharePublisher {
+    media: MediaShare,
+    host: String,
+    port: AtomicU16,
+    /// Where the pictures are written to be served.
+    covers: PathBuf,
+    artwork: Artwork,
+}
+
+impl SharePublisher {
+    fn base(&self) -> String {
+        let port = self.port.load(Ordering::SeqCst);
+        if self.host.contains(':') {
+            format!("http://[{}]:{port}", self.host)
+        } else {
+            format!("http://{}:{port}", self.host)
+        }
+    }
+
+    fn write_cover(&self, path: &Path) -> Option<PathBuf> {
+        let bytes = (self.artwork)(path)?;
+        let ext = match bytes.get(..4) {
+            Some([0x89, b'P', b'N', b'G']) => "png",
+            _ => "jpg",
+        };
+        fs::create_dir_all(&self.covers).ok()?;
+        static N: AtomicU64 = AtomicU64::new(0);
+        let file = self
+            .covers
+            .join(format!("cover-{}.{ext}", N.fetch_add(1, Ordering::SeqCst)));
+        fs::write(&file, bytes).ok()?;
+        Some(file)
+    }
+}
+
+impl MediaPublisher for SharePublisher {
+    fn publish(&self, path: &Path) -> Option<(String, Option<String>)> {
+        if !path.is_file() {
+            return None;
+        }
+        let cover = self.write_cover(path);
+        let has_cover = cover.is_some();
+        let token = self.media.share(path.to_path_buf(), cover);
+        let base = self.base();
+        let cover_url = has_cover.then(|| format!("{base}/cover/{token}"));
+        Some((format!("{base}/media/{token}"), cover_url))
+    }
+
+    fn clear(&self) {
+        self.media.clear();
+        let _ = fs::remove_dir_all(&self.covers);
+    }
+}
+
+/// Title, artist… of a file, from the library.
+struct LibraryInfo(Arc<RwLock<dyn TrackRepository>>);
+
+impl TrackInfo for LibraryInfo {
+    fn info(&self, path: &Path) -> Option<Track> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .find_by_id(&TrackId::from_path(path))
+            .ok()
+            .flatten()
+    }
+}
+
+/// This device's address on the local network: the source address of a
+/// route to the outside (no packet is sent); loopback when there is none.
+fn lan_ip() -> IpAddr {
+    UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("8.8.8.8:80")?;
+            s.local_addr()
+        })
+        .map(|a| a.ip())
+        .ok()
+        .filter(|ip| !ip.is_unspecified())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
