@@ -7,16 +7,24 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 /// Nombre maximal de médias servis : le courant et le suivant.
 const MAX_SHARED: usize = 2;
+/// Requêtes simultanées au plus ; au-delà : `503`.
+const MAX_IN_FLIGHT: usize = 32;
+/// Taille maximale d'un corps JSON reçu.
+const MAX_BODY: u64 = 64 * 1024;
+
+/// Un titre partagé : le jeton, le fichier audio et sa pochette éventuelle.
+type Shared = (String, PathBuf, Option<PathBuf>);
 
 /// Table des fichiers partagés, indexés par jeton aléatoire de 128 bits.
 #[derive(Clone, Default)]
 pub struct MediaShare {
-    entries: Arc<Mutex<VecDeque<(String, PathBuf)>>>,
+    entries: Arc<Mutex<VecDeque<Shared>>>,
 }
 
 impl MediaShare {
@@ -25,12 +33,12 @@ impl MediaShare {
     }
 
     /// Partage un fichier et renvoie son jeton ; le plus ancien est retiré au-delà de deux.
-    pub fn share(&self, path: PathBuf) -> String {
+    pub fn share(&self, path: PathBuf, cover: Option<PathBuf>) -> String {
         let mut raw = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut raw);
         let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let mut e = self.entries.lock().unwrap();
-        e.push_back((token.clone(), path));
+        e.push_back((token.clone(), path, cover));
         while e.len() > MAX_SHARED {
             e.pop_front();
         }
@@ -41,13 +49,13 @@ impl MediaShare {
         self.entries.lock().unwrap().clear();
     }
 
-    fn lookup(&self, token: &str) -> Option<PathBuf> {
+    fn lookup(&self, token: &str) -> Option<(PathBuf, Option<PathBuf>)> {
         self.entries
             .lock()
             .unwrap()
             .iter()
-            .find(|(t, _)| t == token)
-            .map(|(_, p)| p.clone())
+            .find(|(t, _, _)| t == token)
+            .map(|(_, p, c)| (p.clone(), c.clone()))
     }
 }
 
@@ -58,6 +66,14 @@ pub struct CastServer {
 
 impl CastServer {
     pub fn start(receiver: Arc<dyn CastReceiverPort>, media: MediaShare) -> io::Result<CastServer> {
+        Self::start_with_limit(receiver, media, MAX_IN_FLIGHT)
+    }
+
+    fn start_with_limit(
+        receiver: Arc<dyn CastReceiverPort>,
+        media: MediaShare,
+        max_in_flight: usize,
+    ) -> io::Result<CastServer> {
         let server = Arc::new(Server::http("0.0.0.0:0").map_err(io::Error::other)?);
         let port = server
             .server_addr()
@@ -65,11 +81,24 @@ impl CastServer {
             .map(|a| a.port())
             .ok_or_else(|| io::Error::other("adresse d'écoute inconnue"))?;
         let s = server.clone();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let pair_busy = Arc::new(AtomicBool::new(false));
         std::thread::spawn(move || {
             for req in s.incoming_requests() {
-                let (r, m) = (receiver.clone(), media.clone());
+                if in_flight.fetch_add(1, Ordering::SeqCst) >= max_in_flight {
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let _ = text(req, 503, "trop de requêtes");
+                    continue;
+                }
+                let (r, m, f, b) = (
+                    receiver.clone(),
+                    media.clone(),
+                    in_flight.clone(),
+                    pair_busy.clone(),
+                );
                 std::thread::spawn(move || {
-                    let _ = handle(req, r.as_ref(), &m);
+                    let _ = handle(req, r.as_ref(), &m, &b);
+                    f.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
@@ -112,31 +141,78 @@ fn bearer(req: &Request) -> Option<String> {
         .map(|t| t.trim().to_string())
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(req: &mut Request) -> Option<T> {
+/// Lit un corps JSON de 64 Kio au plus ; `Err(code)` : 413 trop gros, 400 illisible.
+fn read_json<T: serde::de::DeserializeOwned>(req: &mut Request) -> Result<T, u16> {
+    if req.body_length().is_some_and(|n| n as u64 > MAX_BODY) {
+        return Err(413);
+    }
     let mut body = String::new();
-    req.as_reader().read_to_string(&mut body).ok()?;
-    serde_json::from_str(&body).ok()
+    req.as_reader()
+        .take(MAX_BODY + 1)
+        .read_to_string(&mut body)
+        .map_err(|_| 400u16)?;
+    if body.len() as u64 > MAX_BODY {
+        return Err(413);
+    }
+    serde_json::from_str(&body).map_err(|_| 400)
 }
 
-fn handle(mut req: Request, rx: &dyn CastReceiverPort, media: &MediaShare) -> io::Result<()> {
+fn bad_body(req: Request, code: u16) -> io::Result<()> {
+    text(
+        req,
+        code,
+        if code == 413 {
+            "payload too large"
+        } else {
+            "bad request"
+        },
+    )
+}
+
+/// Libère l'indicateur « appairage en cours » à la sortie.
+struct PairGuard<'a>(&'a AtomicBool);
+
+impl Drop for PairGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn handle(
+    mut req: Request,
+    rx: &dyn CastReceiverPort,
+    media: &MediaShare,
+    pair_busy: &AtomicBool,
+) -> io::Result<()> {
     let method = req.method().clone();
     let url = req.url().split('?').next().unwrap_or("").to_string();
 
     if method == Method::Get {
-        if let Some(token) = url
-            .strip_prefix("/media/")
-            .or_else(|| url.strip_prefix("/cover/"))
-        {
+        if let Some(token) = url.strip_prefix("/media/") {
             return match media.lookup(token) {
-                Some(path) => serve_file(req, &path),
+                Some((path, _)) => serve_file(req, &path),
                 None => text(req, 404, "not found"),
+            };
+        }
+        if let Some(token) = url.strip_prefix("/cover/") {
+            return match media.lookup(token) {
+                Some((_, Some(cover))) => serve_file(req, &cover),
+                _ => text(req, 404, "not found"),
             };
         }
     }
 
     if method == Method::Post && url == "/pair" {
-        let Some(p) = read_json::<PairRequest>(&mut req) else {
-            return text(req, 400, "bad request");
+        if pair_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return text(req, 409, "une demande est déjà en cours");
+        }
+        let _guard = PairGuard(pair_busy);
+        let p = match read_json::<PairRequest>(&mut req) {
+            Ok(p) => p,
+            Err(code) => return bad_body(req, code),
         };
         return match rx.pair(p) {
             Ok(reply) => json(req, 200, &reply),
@@ -157,18 +233,18 @@ fn handle(mut req: Request, rx: &dyn CastReceiverPort, media: &MediaShare) -> io
     }
     match url.as_str() {
         "/cast" => match read_json::<CastMedia>(&mut req) {
-            Some(m) => {
+            Ok(m) => {
                 rx.cast(m);
                 text(req, 200, "ok")
             }
-            None => text(req, 400, "bad request"),
+            Err(code) => bad_body(req, code),
         },
         "/control" => match read_json::<CastControl>(&mut req) {
-            Some(c) => {
+            Ok(c) => {
                 rx.control(c);
                 text(req, 200, "ok")
             }
-            None => text(req, 400, "bad request"),
+            Err(code) => bad_body(req, code),
         },
         _ => json(req, 200, &rx.status()),
     }
@@ -188,6 +264,7 @@ fn mime(path: &Path) -> &'static str {
         Some("wav") => "audio/wav",
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("png") => "image/png",
+        Some("webp") => "image/webp",
         _ => "application/octet-stream",
     }
 }
@@ -262,15 +339,21 @@ fn serve_file(req: Request, path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use domain::entities::cast::{CastState, CastStatus, PairReply};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
 
     struct Fake {
         casts: AtomicUsize,
         refuse: bool,
+        /// Si présent, `pair` signale son entrée puis attend d'être libéré.
+        gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     }
 
     impl CastReceiverPort for Fake {
         fn pair(&self, _: PairRequest) -> Result<PairReply, String> {
+            if let Some((entered, release)) = self.gate.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                let _ = release.recv();
+            }
             if self.refuse {
                 Err("refusé par l'utilisateur".into())
             } else {
@@ -301,6 +384,7 @@ mod tests {
         let fake = Arc::new(Fake {
             casts: AtomicUsize::new(0),
             refuse,
+            gate: Mutex::new(None),
         });
         let media = MediaShare::new();
         let server = CastServer::start(fake.clone(), media.clone()).unwrap();
@@ -375,7 +459,7 @@ mod tests {
         let path = dir.path().join("a.mp3");
         let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
         std::fs::write(&path, &data).unwrap();
-        let token = media.share(path);
+        let token = media.share(path, None);
         assert_eq!(token.len(), 32);
         let resp = ureq::get(&format!("{base}/media/{token}"))
             .set("Range", "bytes=100-199")
@@ -409,7 +493,7 @@ mod tests {
         for i in 0..3 {
             let p = dir.path().join(format!("{i}.flac"));
             std::fs::write(&p, b"data").unwrap();
-            tokens.push(media.share(p));
+            tokens.push(media.share(p, None));
         }
         assert_eq!(
             status_of(ureq::get(&format!("{base}/media/{}", tokens[0])).call()),
@@ -420,7 +504,7 @@ mod tests {
             200
         );
         assert_eq!(
-            status_of(ureq::get(&format!("{base}/cover/{}", tokens[2])).call()),
+            status_of(ureq::get(&format!("{base}/media/{}", tokens[2])).call()),
             200
         );
         media.clear();
@@ -428,5 +512,125 @@ mod tests {
             status_of(ureq::get(&format!("{base}/media/{}", tokens[2])).call()),
             404
         );
+    }
+
+    fn shared_1000(media: &MediaShare) -> (tempfile::TempDir, Vec<u8>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.mp3");
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let t = media.share(path, None);
+        (dir, data, t)
+    }
+
+    fn ranged(base: &str, t: &str, range: &str) -> Result<ureq::Response, Box<ureq::Error>> {
+        ureq::get(&format!("{base}/media/{t}"))
+            .set("Range", range)
+            .call()
+            .map_err(Box::new)
+    }
+
+    fn body_of(r: ureq::Response) -> Vec<u8> {
+        let mut b = Vec::new();
+        r.into_reader().read_to_end(&mut b).unwrap();
+        b
+    }
+
+    #[test]
+    fn range_edge_cases() {
+        let (_s, _f, media, base) = start(false);
+        let (_d, data, t) = shared_1000(&media);
+        let r = ranged(&base, &t, "bytes=-100").unwrap();
+        assert_eq!(r.status(), 206);
+        assert_eq!(r.header("Content-Range"), Some("bytes 900-999/1000"));
+        assert_eq!(body_of(r), data[900..]);
+        let r = ranged(&base, &t, "bytes=900-").unwrap();
+        assert_eq!(r.header("Content-Range"), Some("bytes 900-999/1000"));
+        assert_eq!(body_of(r), data[900..]);
+        let r = ranged(&base, &t, "bytes=990-5000").unwrap();
+        assert_eq!(r.header("Content-Range"), Some("bytes 990-999/1000"));
+        assert_eq!(body_of(r), data[990..]);
+        assert_eq!(
+            status_of(ranged(&base, &t, "bytes=1000-").map_err(|e| *e)),
+            416
+        );
+        assert_eq!(
+            status_of(ranged(&base, &t, "bytes=500-100").map_err(|e| *e)),
+            416
+        );
+    }
+
+    #[test]
+    fn cover_route_serves_the_cover_not_the_audio() {
+        let (_s, _f, media, base) = start(false);
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("a.flac");
+        let cover = dir.path().join("c.jpg");
+        std::fs::write(&audio, b"AUDIO").unwrap();
+        std::fs::write(&cover, b"COVER").unwrap();
+        let t = media.share(audio.clone(), Some(cover));
+        let r = ureq::get(&format!("{base}/cover/{t}")).call().unwrap();
+        assert_eq!(r.header("Content-Type"), Some("image/jpeg"));
+        assert_eq!(body_of(r), b"COVER");
+        let r = ureq::get(&format!("{base}/media/{t}")).call().unwrap();
+        assert_eq!(r.header("Content-Type"), Some("audio/flac"));
+        assert_eq!(body_of(r), b"AUDIO");
+        let none = media.share(audio, None);
+        assert_eq!(
+            status_of(ureq::get(&format!("{base}/cover/{none}")).call()),
+            404
+        );
+    }
+
+    #[test]
+    fn oversized_body_is_413() {
+        let (_s, _f, _m, base) = start(false);
+        let big = format!("{{\"id\":\"{}\",\"name\":\"x\"}}", "a".repeat(100_000));
+        let r = ureq::post(&format!("{base}/pair")).send_string(&big);
+        assert_eq!(status_of(r), 413);
+    }
+
+    fn gated(max: usize) -> (CastServer, mpsc::Receiver<()>, mpsc::Sender<()>, String) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let fake = Arc::new(Fake {
+            casts: AtomicUsize::new(0),
+            refuse: false,
+            gate: Mutex::new(Some((entered_tx, release_rx))),
+        });
+        let server = CastServer::start_with_limit(fake, MediaShare::new(), max).unwrap();
+        let base = format!("http://127.0.0.1:{}", server.port());
+        (server, entered_rx, release_tx, base)
+    }
+
+    fn pair_call(base: &str) -> u16 {
+        status_of(
+            ureq::post(&format!("{base}/pair"))
+                .send_json(serde_json::json!({"id": "x", "name": "P"})),
+        )
+    }
+
+    #[test]
+    fn second_concurrent_pair_gets_409() {
+        let (_s, entered, release, base) = gated(32);
+        let b = base.clone();
+        let first = std::thread::spawn(move || pair_call(&b));
+        entered.recv().unwrap();
+        assert_eq!(pair_call(&base), 409);
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), 200);
+        assert_eq!(pair_call(&base), 200);
+    }
+
+    #[test]
+    fn in_flight_cap_gets_503() {
+        let (_s, entered, release, base) = gated(1);
+        let b = base.clone();
+        let first = std::thread::spawn(move || pair_call(&b));
+        entered.recv().unwrap();
+        assert_eq!(status_of(ureq::get(&format!("{base}/media/x")).call()), 503);
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), 200);
+        assert_eq!(status_of(ureq::get(&format!("{base}/media/x")).call()), 404);
     }
 }
