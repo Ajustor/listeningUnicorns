@@ -10,3 +10,10 @@ pub trait CastReceiverPort: Send + Sync {
     fn control(&self, c: CastControl);
     fn status(&self) -> CastStatus;
 }
+
+/// Côté émetteur du cast : parle au récepteur apparié.
+pub trait CastClientPort: Send + Sync {
+    fn cast(&self, media: &CastMedia) -> Result<(), String>;
+    fn control(&self, c: &CastControl) -> Result<(), String>;
+    fn status(&self) -> Result<CastStatus, String>;
+}
