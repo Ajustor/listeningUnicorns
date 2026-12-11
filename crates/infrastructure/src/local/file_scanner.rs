@@ -145,6 +145,10 @@ impl LocalFileScanner {
     }
 }
 
+fn is_hidden(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with('.')
+}
+
 impl Default for LocalFileScanner {
     fn default() -> Self {
         Self::new()
@@ -156,6 +160,9 @@ impl LibraryScannerPort for LocalFileScanner {
         let exts = self.supported_extensions();
         let tracks = WalkDir::new(path)
             .into_iter()
+            // Skip hidden files and folders (".Trash", macOS "._song.mp3"
+            // resource forks…), but not the chosen folder itself.
+            .filter_entry(|e| e.depth() == 0 || !is_hidden(e.file_name()))
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
             .filter(|e| {
@@ -178,5 +185,33 @@ impl LibraryScannerPort for LocalFileScanner {
         &[
             "mp3", "flac", "ogg", "wav", "m4a", "aac", "opus", "wma", "ape", "mpc",
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_files_and_folders_are_skipped() {
+        let root = std::env::temp_dir().join(format!("mp-scan-hidden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Album")).unwrap();
+        std::fs::create_dir_all(root.join(".Trash")).unwrap();
+        for f in [
+            "Album/01 Song.mp3",
+            "Album/._01 Song.mp3",
+            ".Trash/old.mp3",
+            ".hidden.mp3",
+        ] {
+            std::fs::write(root.join(f), b"").unwrap();
+        }
+        let tracks = LocalFileScanner::new().scan_directory(&root).unwrap();
+        let names: Vec<_> = tracks
+            .iter()
+            .map(|t| t.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["01 Song.mp3"]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

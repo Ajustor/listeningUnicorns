@@ -210,13 +210,28 @@ pub fn sort_bar(s: &App, p: &Palette, pad: f32) -> El {
                 .h(30.0)
                 .center()
                 .radius(15.0)
-                .fill(if on { p.accent.alpha(0.2) } else { Color::WHITE.alpha(0.05) })
-                .border(1.0, if on { p.accent.alpha(0.5) } else { Color::TRANSPARENT })
+                .fill(if on {
+                    p.accent.alpha(0.2)
+                } else {
+                    Color::WHITE.alpha(0.05)
+                })
+                .border(
+                    1.0,
+                    if on {
+                        p.accent.alpha(0.5)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
                 .hover_brightness(1.15)
                 .press_scale(0.95)
                 .motion(SNAPPY)
                 .on_press(move |s: &mut App| s.set_sort(sort))
-                .child(text(sort.label()).font(font::SMALL).color(if on { p.accent } else { p.dim })),
+                .child(text(sort.label()).font(font::SMALL).color(if on {
+                    p.accent
+                } else {
+                    p.dim
+                })),
         );
     }
     bar
@@ -268,7 +283,11 @@ fn folder_rows(s: &App, list: Rc<Vec<usize>>, pad: f32, p: &Palette) -> El {
 }
 
 fn folder_header(name: &str, start: usize, list: &Rc<Vec<usize>>, p: &Palette) -> El {
-    let label = if name.is_empty() { "Dossier principal".to_string() } else { name.to_string() };
+    let label = if name.is_empty() {
+        "Dossier principal".to_string()
+    } else {
+        name.to_string()
+    };
     let list = list.clone();
     row()
         .key(format!("dir-{name}"))
