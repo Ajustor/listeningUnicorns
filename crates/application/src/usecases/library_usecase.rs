@@ -1,9 +1,9 @@
-use crate::ports::library_port::{Artwork, LibraryScannerPort};
-use domain::entities::track::Track;
+use crate::ports::library_port::{Artwork, LibraryIndexPort, LibraryScannerPort};
+use domain::entities::track::{IndexedTrack, Track};
 use domain::entities::track::TrackId;
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -39,9 +39,32 @@ impl LibraryUseCase {
         primary: &Path,
         extra: &[PathBuf],
     ) -> Result<usize, DomainError> {
-        let (mut tracks, primary_err) = if primary.is_dir() {
-            match self.scanner.scan_directory(primary) {
-                Ok(tracks) => (tracks, None),
+        self.scan_and_index_roots_indexed(primary, extra, None)
+    }
+
+    /// `scan_and_index_roots` helped by `index`: files unchanged since the
+    /// last scan are not read again. The index then holds the new entries
+    /// of every root scanned, and keeps the old entries of any other root
+    /// (unreadable now, or no longer scanned), so they are not read again
+    /// once it comes back.
+    pub fn scan_and_index_roots_indexed(
+        &self,
+        primary: &Path,
+        extra: &[PathBuf],
+        index: Option<&dyn LibraryIndexPort>,
+    ) -> Result<usize, DomainError> {
+        let old = index.map(|i| i.load()).unwrap_or_default();
+        let known: HashMap<PathBuf, IndexedTrack> = old
+            .iter()
+            .map(|e| (e.track.path.clone(), e.clone()))
+            .collect();
+        let mut scanned_roots: Vec<&Path> = Vec::new();
+        let (mut entries, primary_err) = if primary.is_dir() {
+            match self.scanner.scan_directory_indexed(primary, &known) {
+                Ok(found) => {
+                    scanned_roots.push(primary);
+                    (found, None)
+                }
                 Err(e) => (Vec::new(), Some(e)),
             }
         } else {
@@ -50,20 +73,55 @@ impl LibraryUseCase {
         };
         for root in extra.iter().filter(|r| r.is_dir()) {
             remove_part_files(root);
-            tracks.extend(self.scanner.scan_directory(root)?);
+            entries.extend(self.scanner.scan_directory_indexed(root, &known)?);
+            scanned_roots.push(root);
         }
         let mut seen = HashSet::new();
-        tracks.retain(|t| seen.insert(t.id.clone()));
+        entries.retain(|e| seen.insert(e.track.id.clone()));
+        let tracks: Vec<Track> = entries.iter().map(|e| e.track.clone()).collect();
         let count = tracks.len();
         {
             let mut repo = self.repository.write().unwrap();
             repo.clear()?;
             repo.save_many(tracks)?;
         }
+        if let Some(index) = index {
+            let kept = old.into_iter().filter(|e| {
+                !scanned_roots.iter().any(|r| e.track.path.starts_with(r))
+                    && seen.insert(e.track.id.clone())
+            });
+            let all: Vec<IndexedTrack> = entries.into_iter().chain(kept).collect();
+            index.save(&all);
+        }
         match primary_err {
             Some(e) => Err(e),
             None => Ok(count),
         }
+    }
+
+    /// The tracks of `index` under `primary` or one of `extra`, made the
+    /// content of the library: what to show before the next scan ends.
+    pub fn cached_tracks(
+        &self,
+        index: &dyn LibraryIndexPort,
+        primary: &Path,
+        extra: &[PathBuf],
+    ) -> Vec<Track> {
+        let mut seen = HashSet::new();
+        let tracks: Vec<Track> = index
+            .load()
+            .into_iter()
+            .map(|e| e.track)
+            .filter(|t| {
+                (t.path.starts_with(primary) || extra.iter().any(|r| t.path.starts_with(r)))
+                    && seen.insert(t.id.clone())
+            })
+            .collect();
+        let mut repo = self.repository.write().unwrap();
+        if repo.clear().and_then(|_| repo.save_many(tracks.clone())).is_err() {
+            return Vec::new();
+        }
+        tracks
     }
 
     /// Add (or refresh) a single file in the library without rescanning.

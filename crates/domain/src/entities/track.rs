@@ -76,3 +76,25 @@ impl Track {
         }
     }
 }
+
+/// A track as last read from its file, with the file's fingerprint: an
+/// unchanged fingerprint means the tags need not be read again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexedTrack {
+    pub track: Track,
+    /// Modification time, in nanoseconds since the Unix epoch (0: unknown).
+    pub modified_ns: u64,
+    /// File size in bytes (0: unknown).
+    pub size: u64,
+}
+
+impl IndexedTrack {
+    /// Entry without a fingerprint: never reused.
+    pub fn unstamped(track: Track) -> Self {
+        Self {
+            track,
+            modified_ns: 0,
+            size: 0,
+        }
+    }
+}
