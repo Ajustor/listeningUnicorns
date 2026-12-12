@@ -2065,6 +2065,7 @@ mod cast {
                 discovery: false,
                 host: Some("127.0.0.1".into()),
                 idle: Duration::from_secs(30),
+                real_name: true,
             };
             let hub = CastHub::start_with(&config, name, tx, ctx, opts).expect("hub starts");
             Device {
@@ -2184,7 +2185,7 @@ mod cast {
         a.hub.cast_to(b.device());
         assert_eq!(
             a.wait(|m| match m {
-                Msg::CastWaiting(name) => Some(name),
+                Msg::CastWaiting { name, .. } => Some(name),
                 _ => None,
             }),
             "Salon"
@@ -2198,7 +2199,7 @@ mod cast {
         a.hub.cast_to(b.device());
         let mut waited = false;
         let name = a.wait(|m| match m {
-            Msg::CastWaiting(_) => {
+            Msg::CastWaiting { .. } => {
                 waited = true;
                 None
             }
@@ -2579,6 +2580,44 @@ mod cast_ui {
             "{shown:?}"
         );
         assert!(shown.iter().any(|t| t == "Recherche…"), "{shown:?}");
+    }
+
+    #[test]
+    fn waiting_is_shown_by_device_id_and_cleared_when_lost() {
+        use crate::state::Msg;
+        let mut rt = playing();
+        // Two devices with the same name: only the one asked waits.
+        rt.state.demo_devices = vec![
+            device("salon", "Salon", CAST_PROTO),
+            device("salon-2", "Salon", CAST_PROTO),
+        ];
+        rt.state.open_cast_sheet();
+        rt.state
+            .tx
+            .send(Msg::CastWaiting {
+                id: "salon-2".into(),
+                name: "Salon".into(),
+            })
+            .unwrap();
+        rt.state.drain();
+        assert_eq!(rt.state.cast_waiting.as_deref(), Some("salon-2"));
+        settle(&mut rt);
+        let waiting = texts(&rt)
+            .iter()
+            .filter(|t| *t == "En attente d'acceptation…")
+            .count();
+        assert_eq!(waiting, 1);
+
+        rt.state.tx.send(Msg::CastLost("Salon".into())).unwrap();
+        rt.state.drain();
+        assert!(rt.state.cast_waiting.is_none());
+
+        rt.state.cast_waiting = Some("salon".into());
+        rt.state.cast_here();
+        assert!(
+            rt.state.cast_waiting.is_none(),
+            "« Cet appareil » forgets it"
+        );
     }
 
     #[test]

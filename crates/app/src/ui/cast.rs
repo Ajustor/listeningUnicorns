@@ -172,7 +172,7 @@ pub fn sheet(s: &App, p: &Palette, w: f32, h: f32, safe: [f32; 4]) -> Option<El>
         let on = s.casting_to.as_deref() == Some(d.name.as_str());
         let sub = if !enabled {
             Some("Mise à jour nécessaire".to_string())
-        } else if s.cast_waiting.as_deref() == Some(d.name.as_str()) {
+        } else if s.cast_waiting.as_deref() == Some(d.id.as_str()) {
             Some("En attente d'acceptation…".to_string())
         } else if on {
             Some("Diffusion en cours".to_string())

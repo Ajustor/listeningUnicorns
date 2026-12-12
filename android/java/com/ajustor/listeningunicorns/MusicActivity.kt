@@ -115,25 +115,12 @@ class MusicActivity : RuneActivity() {
         Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
             ?.takeIf { it.isNotBlank() } ?: Build.MODEL
 
-    private val multicastLock by lazy {
-        (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager)
-            .createMulticastLock("listeningUnicorns:cast")
-            .apply { setReferenceCounted(false) }
-    }
-
-    /** Called from Rust, on any thread: lets mDNS packets reach the app. */
-    @Synchronized
-    fun setMulticast(on: Boolean) {
-        try {
-            if (on && !multicastLock.isHeld) {
-                multicastLock.acquire()
-            } else if (!on && multicastLock.isHeld) {
-                multicastLock.release()
-            }
-        } catch (_: RuntimeException) {
-            // No Wi-Fi service: discovery simply finds nothing.
-        }
-    }
+    /**
+     * Called from Rust, on any thread: lets mDNS packets reach the app. The
+     * lock belongs to the process, not to this activity: it outlives a
+     * rotation, and a receiver playing in the background keeps it.
+     */
+    fun setMulticast(on: Boolean) = setMulticast(applicationContext, on)
 
     // ── Downloads ────────────────────────────────────────────────────────────
 
@@ -360,7 +347,6 @@ class MusicActivity : RuneActivity() {
 
     override fun onDestroy() {
         contentResolver.unregisterContentObserver(volumeObserver)
-        if (isFinishing) setMulticast(false)
         releaseAudio()
         super.onDestroy()
         // Closed (not rotated or recreated): stop everything.
@@ -395,6 +381,26 @@ class MusicActivity : RuneActivity() {
         external fun nativeCancelAll()
 
         private const val UPDATE_APK = "listening-unicorns-update.apk"
+
+        /** The process's only multicast lock (created on first use). */
+        private var multicastLock: WifiManager.MulticastLock? = null
+
+        @Synchronized
+        private fun setMulticast(context: Context, on: Boolean) {
+            try {
+                val lock = multicastLock ?: (context.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+                    .createMulticastLock("listeningUnicorns:cast")
+                    .apply { setReferenceCounted(false) }
+                    .also { multicastLock = it }
+                if (on && !lock.isHeld) {
+                    lock.acquire()
+                } else if (!on && lock.isHeld) {
+                    lock.release()
+                }
+            } catch (_: RuntimeException) {
+                // No Wi-Fi service: discovery simply finds nothing.
+            }
+        }
 
         /** Writes [apk] into a new install session and commits it. */
         fun commitInstall(context: Context, apk: File) {

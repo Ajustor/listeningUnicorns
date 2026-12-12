@@ -70,6 +70,9 @@ pub struct CastOptions {
     /// How long the receiver waits, once the track is over, for news of the
     /// sender before it ends the cast.
     pub idle: Duration,
+    /// The name given to `start_with` comes from the system: it replaces
+    /// the saved one if it changed. A stand-in only names a new identity.
+    pub real_name: bool,
 }
 
 impl Default for CastOptions {
@@ -78,6 +81,7 @@ impl Default for CastOptions {
             discovery: true,
             host: None,
             idle: Duration::from_secs(30),
+            real_name: true,
         }
     }
 }
@@ -124,7 +128,7 @@ fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl CastHub {
     /// The app's hub, on the installed services. `None` when the server
     /// cannot listen.
-    pub(crate) fn start(config_dir: &Path, default_name: &str, tx: Sender<Msg>) -> Option<CastHub> {
+    pub(crate) fn start(config_dir: &Path, tx: Sender<Msg>) -> Option<CastHub> {
         let s = services();
         let ctx = CastContext {
             player: &s.player,
@@ -141,7 +145,13 @@ impl CastHub {
         };
         // Android: multicast (mDNS) reaches the app only under a lock.
         platform::set_multicast(true);
-        let hub = Self::start_with(config_dir, default_name, tx, ctx, CastOptions::default());
+        let real = platform::real_device_name();
+        let name = real.clone().unwrap_or_else(platform::device_name);
+        let opts = CastOptions {
+            real_name: real.is_some(),
+            ..CastOptions::default()
+        };
+        let hub = Self::start_with(config_dir, &name, tx, ctx, opts);
         if hub.is_none() {
             platform::set_multicast(false);
         }
@@ -156,7 +166,7 @@ impl CastHub {
         opts: CastOptions,
     ) -> Option<CastHub> {
         let _ = fs::create_dir_all(config_dir);
-        let me = DeviceIdentity::load_or_create(config_dir, default_name);
+        let me = DeviceIdentity::load_named(config_dir, default_name, opts.real_name);
         let cache = config_dir.join(CACHE_DIR);
         let media = MediaShare::new();
         let host = opts.host.clone().unwrap_or_else(|| lan_ip().to_string());
@@ -346,7 +356,10 @@ impl Inner {
         if let Some(d) = lock(&self.paired).get(&device.id) {
             return Ok(d.token.clone());
         }
-        self.send(Msg::CastWaiting(device.name.clone()));
+        self.send(Msg::CastWaiting {
+            id: device.id.clone(),
+            name: device.name.clone(),
+        });
         let me = PairRequest {
             id: self.me.id.clone(),
             name: self.me.name.clone(),

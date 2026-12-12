@@ -33,6 +33,20 @@ impl DeviceIdentity {
         }
         identity
     }
+
+    /// Comme [`load_or_create`](Self::load_or_create), mais un nom `real`
+    /// (donné par le système) remplace le nom enregistré s'il a changé ;
+    /// un nom de repli ne sert qu'à la création. L'`id` ne change jamais.
+    pub fn load_named(dir: &Path, name: &str, real: bool) -> DeviceIdentity {
+        let mut identity = Self::load_or_create(dir, name);
+        if real && !name.is_empty() && identity.name != name {
+            identity.name = name.to_string();
+            if let Ok(json) = serde_json::to_string_pretty(&identity) {
+                let _ = write_atomic(&dir.join("device.json"), &json);
+            }
+        }
+        identity
+    }
 }
 
 /// Un appareil de confiance et son jeton.
@@ -112,6 +126,32 @@ mod tests {
         assert_eq!(a.id, b.id);
         assert_eq!(b.name, "Salon");
         assert!(!a.id.is_empty());
+    }
+
+    #[test]
+    fn real_name_replaces_the_stored_one_fallback_never_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = DeviceIdentity::load_named(dir.path(), "Fairphone 5", true);
+        // A fallback (activity not attached yet) never overwrites a real name.
+        let fallback = DeviceIdentity::load_named(dir.path(), "Android", false);
+        assert_eq!(fallback.name, "Fairphone 5");
+        // The user renamed the device: the new name is kept, the id too.
+        let renamed = DeviceIdentity::load_named(dir.path(), "Téléphone d'Alex", true);
+        assert_eq!(renamed.name, "Téléphone d'Alex");
+        assert_eq!(renamed.id, first.id);
+        let again = DeviceIdentity::load_or_create(dir.path(), "Autre");
+        assert_eq!(again.name, "Téléphone d'Alex", "the new name is saved");
+        assert_eq!(again.id, first.id);
+    }
+
+    #[test]
+    fn fallback_name_is_used_only_at_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = DeviceIdentity::load_named(dir.path(), "Android", false);
+        assert_eq!(first.name, "Android");
+        let real = DeviceIdentity::load_named(dir.path(), "Fairphone 5", true);
+        assert_eq!(real.name, "Fairphone 5");
+        assert_eq!(real.id, first.id);
     }
 
     #[test]

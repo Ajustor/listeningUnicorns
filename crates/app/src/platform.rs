@@ -98,32 +98,39 @@ pub fn set_multicast(on: bool) {
 }
 
 /// The name this device shows to the others: the device's name on Android,
-/// the machine's name elsewhere.
+/// the machine's name elsewhere; a stand-in when the system gives none.
 pub fn device_name() -> String {
+    real_device_name().unwrap_or_else(fallback_device_name)
+}
+
+/// The name the system gives this device, if it gives one now (Android:
+/// none until the activity is attached).
+pub fn real_device_name() -> Option<String> {
+    #[cfg(target_os = "android")]
+    let name = android::call_string("deviceName");
+    #[cfg(not(target_os = "android"))]
+    let name = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok());
+    name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
+}
+
+/// The stand-in for [`real_device_name`]: the phone's model, or the app's name.
+fn fallback_device_name() -> String {
     #[cfg(target_os = "android")]
     {
-        // The activity may not be attached yet: the model's name then.
-        android::call_string("deviceName")
-            .or_else(|| {
-                std::process::Command::new("/system/bin/getprop")
-                    .arg("ro.product.model")
-                    .output()
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            })
-            .map(|n| n.trim().to_string())
+        std::process::Command::new("/system/bin/getprop")
+            .arg("ro.product.model")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "Android".into())
     }
     #[cfg(not(target_os = "android"))]
     {
-        std::env::var("HOSTNAME")
-            .or_else(|_| std::env::var("COMPUTERNAME"))
-            .ok()
-            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
-            .map(|n| n.trim().to_string())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "listeningUnicorns".into())
+        "listeningUnicorns".into()
     }
 }
 

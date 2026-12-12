@@ -598,7 +598,7 @@ pub(crate) enum Msg {
         landed: Landed,
     },
     /// Casting to this device waits for its user to accept.
-    CastWaiting(String),
+    CastWaiting { id: String, name: String },
     /// Playback moved to this device.
     CastStarted(String),
     /// Casting failed, for this reason.
@@ -741,7 +741,7 @@ pub struct App {
     pub receiving_from: Option<String>,
     /// A device waiting to be accepted.
     pub pair_ask: Option<PairAsk>,
-    /// The device cast to that has not accepted yet (its name).
+    /// The device cast to that has not accepted yet (its id).
     pub cast_waiting: Option<String>,
     /// Devices listed without a hub (previews and tests).
     pub demo_devices: Vec<CastDevice>,
@@ -1148,6 +1148,7 @@ impl App {
     /// « Cet appareil »: playback comes back here.
     pub fn cast_here(&mut self) {
         self.cast_sheet = false;
+        self.cast_waiting = None;
         if let Some(hub) = &self.cast {
             hub.cast_back();
         }
@@ -2026,7 +2027,6 @@ impl App {
         self.view = View::RemoteAlbum(id, album);
     }
 
-    /// Preview scene: a few downloads in flight, the panel open.
     /// Previews: the « Diffuser sur… » sheet with two devices found, one of
     /// them on another version.
     pub fn demo_cast(&mut self) {
@@ -2051,6 +2051,7 @@ impl App {
         self.pair_ask = Some(PairAsk { id: "pixel".into(), name: "Pixel 8".into(), reply });
     }
 
+    /// Preview scene: a few downloads in flight, the panel open.
     pub fn demo_downloads(&mut self) {
         let rows = [
             (
@@ -2682,9 +2683,9 @@ fn drain_messages(s: &mut App) -> bool {
                 Err(e) => s.toast(format!("Téléchargement impossible : {e}")),
             },
             Msg::OfflineReady(root, source, tracks) => s.queue_tracks(&root, source, tracks),
-            Msg::CastWaiting(name) => {
+            Msg::CastWaiting { id, name } => {
                 s.toast(format!("En attente d'acceptation sur {name}…"));
-                s.cast_waiting = Some(name);
+                s.cast_waiting = Some(id);
             }
             Msg::CastStarted(name) => {
                 s.cast_waiting = None;
@@ -2697,6 +2698,7 @@ fn drain_messages(s: &mut App) -> bool {
                 s.toast(reason);
             }
             Msg::CastLost(name) => {
+                s.cast_waiting = None;
                 s.casting_to = None;
                 s.toast(format!("Connexion perdue avec {name}"));
                 s.refresh();
@@ -2708,6 +2710,7 @@ fn drain_messages(s: &mut App) -> bool {
             }
             Msg::CastSkipped(title) => s.toast(crate::cast::skipped_message(&title)),
             Msg::CastStopped(reason) => {
+                s.cast_waiting = None;
                 s.casting_to = None;
                 s.toast(reason);
                 s.refresh();
@@ -2776,7 +2779,7 @@ pub fn setup(s: &mut App, waker: Waker) {
         if s.cast.is_none()
             && let Some(dir) = &s.config_dir
         {
-            s.cast = CastHub::start(dir, &platform::device_name(), s.tx.clone());
+            s.cast = CastHub::start(dir, s.tx.clone());
         }
     }
 }
