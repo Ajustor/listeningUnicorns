@@ -2072,6 +2072,7 @@ mod cast {
                 discovery: false,
                 host: Some("127.0.0.1".into()),
                 idle,
+                gone: idle,
                 real_name: true,
             };
             let hub = CastHub::start_with(&config, name, tx, ctx, opts).expect("hub starts");
@@ -2534,6 +2535,36 @@ mod cast {
         until("the receiver holds the track, paused", || {
             let p = b.player.lock().unwrap();
             p.external().is_some() && p.get_state().status == PlaybackStatus::Paused
+        });
+        drop(a);
+        b.wait(|m| matches!(m, Msg::ReceivingEnded).then_some(()));
+        assert!(b.player.lock().unwrap().external().is_none());
+    }
+
+    #[test]
+    fn playing_reception_ends_when_the_sender_is_gone() {
+        // The sender's app was closed while the receiver was playing: the
+        // receiver must not play on until the end of the track.
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true)];
+        let a = Device::new("Pixel 8", tracks.clone());
+        let b = Device::with(
+            super::config_dir(),
+            "Salon",
+            Vec::new(),
+            Duration::from_secs(2),
+        );
+        a.player
+            .lock()
+            .unwrap()
+            .play_queue(vec![tracks[0].id.clone()], 0)
+            .unwrap();
+        a.hub.cast_to(b.device());
+        b.answer_pair(true);
+        assert_eq!(a.started(), "Salon");
+        until("the receiver plays the track", || {
+            let p = b.player.lock().unwrap();
+            p.external().is_some() && p.get_state().status == PlaybackStatus::Playing
         });
         drop(a);
         b.wait(|m| matches!(m, Msg::ReceivingEnded).then_some(()));

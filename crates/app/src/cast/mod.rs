@@ -65,6 +65,10 @@ pub struct CastOptions {
     /// How long the receiver waits, once the track is over, for news of the
     /// sender before it ends the cast.
     pub idle: Duration,
+    /// How long the receiver keeps playing without news of the sender, which
+    /// asks for the status every second: past it, the sender is gone (app
+    /// closed, phone off, out of Wi-Fi) and the reception ends.
+    pub gone: Duration,
     /// The name given to `start_with` comes from the system: it replaces
     /// the saved one if it changed. A stand-in only names a new identity.
     pub real_name: bool,
@@ -76,6 +80,7 @@ impl Default for CastOptions {
             discovery: true,
             host: None,
             idle: Duration::from_secs(30),
+            gone: Duration::from_secs(10),
             real_name: true,
         }
     }
@@ -104,6 +109,7 @@ pub(crate) struct Inner {
     tx: Mutex<Sender<Msg>>,
     ctx: CastContext,
     idle: Duration,
+    gone: Duration,
     cache: PathBuf,
     /// The files this device's server shares (each cast its own).
     media: MediaShare,
@@ -173,6 +179,7 @@ impl CastHub {
             me,
             tx: Mutex::new(tx),
             idle: opts.idle,
+            gone: opts.gone,
             cache,
             media: media.clone(),
             host: opts.host.clone(),

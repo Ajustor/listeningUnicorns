@@ -356,10 +356,12 @@ impl Inner {
             p.tick();
             match p.external() {
                 None => true,
-                // Over or paused, and the sender went quiet.
+                // Over or paused, and the sender went quiet; or the sender
+                // is gone altogether (it asks for the status every second).
                 Some(_)
-                    if p.get_state().status != PlaybackStatus::Playing
-                        && last_seen.elapsed() >= self.idle =>
+                    if last_seen.elapsed() >= self.gone
+                        || (p.get_state().status != PlaybackStatus::Playing
+                            && last_seen.elapsed() >= self.idle) =>
                 {
                     p.end_external();
                     true
