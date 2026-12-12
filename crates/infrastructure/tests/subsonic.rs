@@ -110,6 +110,7 @@ fn client_for(port: u16) -> (SubsonicClient, SourceId) {
         name: "t".into(),
         base_url: format!("http://127.0.0.1:{port}"),
         user: "alice".into(),
+        format: None,
     };
     let id = source.id.clone();
     (SubsonicClient::new(&source, "hunter2".into()), id)

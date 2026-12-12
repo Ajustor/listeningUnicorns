@@ -228,6 +228,7 @@ mod tests {
             name: name.to_string(),
             base_url: "https://music.example.test".to_string(),
             user: "alice".to_string(),
+            format: None,
         }
     }
 

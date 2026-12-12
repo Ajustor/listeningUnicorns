@@ -28,4 +28,7 @@ pub enum SourceError {
     Io(String),
     #[error("annulé")]
     Cancelled,
+    /// Message complet, déjà en français, affiché tel quel.
+    #[error("{0}")]
+    Plain(String),
 }

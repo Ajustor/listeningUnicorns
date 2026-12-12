@@ -1,4 +1,4 @@
-use domain::entities::source::RemoteTrack;
+use domain::entities::source::{RemoteAlbum, RemoteTrack};
 use std::path::{Path, PathBuf};
 
 const MAX_COMPONENT_CHARS: usize = 100;
@@ -23,6 +23,15 @@ pub fn sanitize(name: &str) -> String {
     } else {
         out
     }
+}
+
+/// Dossier hors ligne d'un album : `root/Serveurs/<source>/<Artiste>/<Album>`,
+/// le même que celui de `track_path` pour ses pistes.
+pub fn album_dir(root: &Path, album: &RemoteAlbum) -> PathBuf {
+    root.join("Serveurs")
+        .join(album.r#ref.source.to_string())
+        .join(sanitize(&album.artist))
+        .join(sanitize(&album.title))
 }
 
 /// Chemin hors ligne d'une piste :
@@ -56,4 +65,41 @@ pub fn track_path(root: &Path, t: &RemoteTrack, is_taken: &dyn Fn(&Path) -> bool
         .map(|n| dir.join(file(&format!("{stem} ({n})"))))
         .find(|p| !is_taken(p))
         .expect("suite infinie")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use domain::entities::source::{RemoteRef, SourceId};
+
+    #[test]
+    fn album_dir_matches_track_path_folder() {
+        let source = SourceId::new();
+        let r#ref = RemoteRef {
+            source: source.clone(),
+            item: "a1".into(),
+        };
+        let album = RemoteAlbum {
+            r#ref: r#ref.clone(),
+            title: "Mon: album".into(),
+            artist: "Les/Artistes".into(),
+            year: None,
+            cover: None,
+            track_count: 1,
+        };
+        let track = RemoteTrack {
+            r#ref,
+            title: "T".into(),
+            artist: "Les/Artistes".into(),
+            album: "Mon: album".into(),
+            track_number: Some(1),
+            duration: None,
+            size: None,
+            suffix: "flac".into(),
+            cover: None,
+        };
+        let root = Path::new("/r");
+        let path = track_path(root, &track, &|_| false);
+        assert_eq!(path.parent(), Some(album_dir(root, &album).as_path()));
+    }
 }

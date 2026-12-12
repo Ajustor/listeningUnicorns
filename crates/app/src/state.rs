@@ -1466,6 +1466,7 @@ impl App {
             name,
             base_url: form.clean_url(),
             user,
+            format: None,
         };
         let stored = if form.editing.is_some() {
             let secret = (!password.is_empty()).then_some(password.as_str());
@@ -1513,6 +1514,7 @@ impl App {
             name: form.name.text.trim().to_string(),
             base_url: form.clean_url(),
             user: form.user.text.trim().to_string(),
+            format: None,
         };
         form.testing = true;
         form.result = None;
@@ -1966,6 +1968,7 @@ impl App {
                     name: name.into(),
                     base_url: url.into(),
                     user: user.into(),
+                    format: None,
                 },
                 "demo",
             );
@@ -1995,6 +1998,7 @@ impl App {
                 name: "Maison".into(),
                 base_url: "https://musique.exemple.fr".into(),
                 user: "alice".into(),
+                format: None,
             },
             "demo",
         );

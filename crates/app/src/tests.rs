@@ -711,6 +711,7 @@ fn without_a_config_folder_settings_stay_in_memory_and_the_user_is_told_once() {
                 name: "Maison".into(),
                 base_url: "https://nas.local".into(),
                 user: "alice".into(),
+                format: None,
             },
             "pw",
         )
@@ -892,6 +893,7 @@ mod sources {
                     name: name.into(),
                     base_url: "https://nas.local".into(),
                     user: "alice".into(),
+                    format: None,
                 },
                 "pw",
             )
@@ -1291,6 +1293,7 @@ mod remote {
                     name: "Maison".into(),
                     base_url: "https://nas.local".into(),
                     user: "alice".into(),
+                    format: None,
                 },
                 "pw",
             )

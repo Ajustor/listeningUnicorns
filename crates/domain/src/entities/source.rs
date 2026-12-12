@@ -29,6 +29,7 @@ impl std::fmt::Display for SourceId {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SourceKind {
     Subsonic,
+    Bandcamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -38,6 +39,9 @@ pub struct Source {
     pub name: String,
     pub base_url: String,
     pub user: String,
+    /// Format de téléchargement préféré (clé propre à la source) ; `None` = défaut de la source.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// Référence stable vers un élément distant : source + identifiant côté serveur.
@@ -105,5 +109,21 @@ mod tests {
         let json = serde_json::to_string(&remote).unwrap();
         let back: RemoteRef = serde_json::from_str(&json).unwrap();
         assert_eq!(back, remote);
+    }
+
+    #[test]
+    fn old_subsonic_json_reads_without_format() {
+        let id = SourceId::new();
+        let json = format!(
+            r#"{{"id":"{}","kind":"Subsonic","name":"n","base_url":"u","user":"x"}}"#,
+            id.0
+        );
+        let source: Source = serde_json::from_str(&json).unwrap();
+        assert_eq!(source.format, None);
+        let kind = serde_json::to_string(&SourceKind::Bandcamp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<SourceKind>(&kind).unwrap(),
+            SourceKind::Bandcamp
+        );
     }
 }
