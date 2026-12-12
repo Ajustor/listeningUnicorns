@@ -344,6 +344,7 @@ fn serve_file(req: Request, path: &Path) -> io::Result<()> {
     let mut headers = vec![
         header("Content-Type", mime(path)),
         header("Accept-Ranges", "bytes"),
+        header("Access-Control-Allow-Origin", "*"),
     ];
     let (code, start, count) = match range {
         None => (200, 0, len),
@@ -666,6 +667,7 @@ mod tests {
         assert_eq!(r.header("Content-Length"), Some("1000"));
         assert_eq!(r.header("Accept-Ranges"), Some("bytes"));
         assert_eq!(r.header("Content-Type"), Some("audio/mpeg"));
+        assert_eq!(r.header("Access-Control-Allow-Origin"), Some("*"));
         assert!(body_of(r).is_empty());
         assert_eq!(
             status_of(ureq::head(&format!("{base}/media/inconnu")).call()),
@@ -684,6 +686,7 @@ mod tests {
         let t = media.share(audio.clone(), Some(cover));
         let r = ureq::get(&format!("{base}/cover/{t}")).call().unwrap();
         assert_eq!(r.header("Content-Type"), Some("image/jpeg"));
+        assert_eq!(r.header("Access-Control-Allow-Origin"), Some("*"));
         assert_eq!(body_of(r), b"COVER");
         let r = ureq::get(&format!("{base}/media/{t}")).call().unwrap();
         assert_eq!(r.header("Content-Type"), Some("audio/flac"));

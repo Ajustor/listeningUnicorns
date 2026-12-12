@@ -2812,16 +2812,17 @@ mod cast {
             media,
             "127.0.0.1".into(),
             server.port(),
-            Arc::new(|_| Some(b"IMG".to_vec())),
+            Arc::new(|_| Some(b"\xFF\xD8IMG".to_vec())),
             covers.clone(),
         );
         let (url, cover) = publisher.publish(&audio).expect("published");
         assert!(url.contains("/media/"));
         let cover = cover.expect("cover url");
-        assert_eq!(
-            ureq::get(&cover).call().unwrap().into_string().unwrap(),
-            "IMG"
-        );
+        let r = ureq::get(&cover).call().unwrap();
+        assert_eq!(r.header("Content-Type"), Some("image/jpeg"));
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut r.into_reader(), &mut body).unwrap();
+        assert_eq!(body, b"\xFF\xD8IMG");
         assert_eq!(std::fs::read_dir(&covers).unwrap().count(), 1);
         publisher.clear();
         assert!(matches!(
@@ -2839,6 +2840,15 @@ mod cast {
             covers,
         );
         assert_eq!(none.publish(&audio).expect("published").1, None);
+        // Bytes that are not an image: no cover either.
+        let junk = crate::cast::SharePublisher::new(
+            MediaShare::new(),
+            "127.0.0.1".into(),
+            server.port(),
+            Arc::new(|_| Some(b"IMG".to_vec())),
+            dir.path().join("junk"),
+        );
+        assert_eq!(junk.publish(&audio).expect("published").1, None);
     }
 }
 

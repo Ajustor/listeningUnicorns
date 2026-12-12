@@ -732,10 +732,12 @@ impl SharePublisher {
 
     /// Writes the picture of `path` to a file of its own, if it has one.
     fn write_cover(&self, path: &Path) -> Option<PathBuf> {
-        let data = (self.cover)(path).filter(|d| !d.is_empty())?;
+        let data = (self.cover)(path)?;
+        // The extension tells the server the Content-Type; unknown bytes: no cover.
+        let ext = image_extension(&data)?;
         fs::create_dir_all(&self.covers).ok()?;
         let n = self.next_file.fetch_add(1, Ordering::SeqCst);
-        let file = self.covers.join(format!("{}-{n}.img", self.cast_id));
+        let file = self.covers.join(format!("{}-{n}.{ext}", self.cast_id));
         fs::write(&file, data).ok()?;
         Some(file)
     }
@@ -762,6 +764,19 @@ impl MediaPublisher for SharePublisher {
                 let _ = fs::remove_file(file);
             }
         }
+    }
+}
+
+/// The file extension of an image, from its first bytes.
+fn image_extension(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(&[0xFF, 0xD8]) {
+        Some("jpg")
+    } else if data.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        Some("png")
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some("webp")
+    } else {
+        None
     }
 }
 
