@@ -118,19 +118,42 @@ fn same_origin(site: &str, url: &str) -> bool {
     }
 }
 
-/// Résout l'en-tête `Location` d'une redirection par rapport à l'URL d'origine.
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
+/// Chemin d'une URL absolue, sans requête ni fragment (`/` s'il est vide).
+fn path_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    rest.find('/').map_or("/", |at| &rest[at..])
+}
+
+/// Vrai si `url` mène à la page de connexion de Bandcamp.
+fn is_login(url: &str) -> bool {
+    let path = path_of(url);
+    path == "/login" || path.starts_with("/login/")
+}
+
+/// Résout l'en-tête `Location` d'une redirection par rapport à l'URL d'origine. Seul un
+/// `Location` qui commence par `http://` ou `https://` est absolu ; `//hôte/…` garde le
+/// schéma courant avec une nouvelle autorité.
 fn resolve(base: &str, location: &str) -> String {
-    if location.contains("://") {
+    if starts_with_ci(location, "http://") || starts_with_ci(location, "https://") {
         return location.to_string();
     }
     let Some((scheme, authority)) = origin_parts(base) else {
         return location.to_string();
     };
-    if location.starts_with('/') {
+    if let Some(rest) = location.strip_prefix("//") {
+        format!("{scheme}://{rest}")
+    } else if location.starts_with('/') {
         format!("{scheme}://{authority}{location}")
     } else {
-        let dir = base.rsplit_once('/').map_or(base, |(d, _)| d);
-        format!("{dir}/{location}")
+        let path = path_of(base);
+        let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+        format!("{scheme}://{authority}{dir}/{location}")
     }
 }
 
@@ -225,6 +248,9 @@ impl BandcampClient {
             let Some(next) = next.filter(|_| hops <= MAX_REDIRECTS) else {
                 return Err(SourceError::Server("trop de redirections".into()));
             };
+            if is_login(&next) {
+                return Err(self.auth_lost());
+            }
             if !matches!(resp.status(), 307 | 308) {
                 method = "GET".into();
                 body = None;
@@ -241,7 +267,7 @@ impl BandcampClient {
                     plain(CHALLENGE)
                 } else {
                     match code {
-                        401 | 403 => plain(AUTH),
+                        401 | 403 => self.auth_lost(),
                         404 => SourceError::NotFound,
                         _ => SourceError::Server(format!("HTTP {code}")),
                     }
@@ -267,12 +293,32 @@ impl BandcampClient {
         Ok(text)
     }
 
+    /// Session perdue en cours de route : fan_id et collection seront relus au prochain
+    /// essai.
+    fn auth_lost(&self) -> SourceError {
+        *self.fan_id.lock().unwrap() = None;
+        *self.collection.lock().unwrap() = None;
+        plain(AUTH)
+    }
+
+    /// `fan_id` de la page d'accueil, sinon de `/api/fan/2/collection_summary`.
     fn fan_id(&self) -> Result<u64, SourceError> {
         if let Some(id) = *self.fan_id.lock().unwrap() {
             return Ok(id);
         }
         let html = self.get_text(&format!("{}/", self.site))?;
-        let id = parse::fan_id(&html).ok_or_else(|| plain(AUTH))?;
+        let id = match parse::fan_id(&html) {
+            Some(id) => id,
+            None => {
+                let url = format!("{}/api/fan/2/collection_summary", self.site);
+                match self.get_text(&url) {
+                    Ok(json) => parse::summary_fan_id(&json).ok_or_else(|| plain(AUTH))?,
+                    Err(e @ SourceError::Unreachable(_)) => return Err(e),
+                    Err(e) if e == plain(CHALLENGE) => return Err(e),
+                    Err(_) => return Err(plain(AUTH)),
+                }
+            }
+        };
         *self.fan_id.lock().unwrap() = Some(id);
         Ok(id)
     }
@@ -295,6 +341,9 @@ impl BandcampClient {
                 .map_err(|_| SourceError::Server("réponse illisible".into()))?;
             if parse::is_challenge(&text) {
                 return Err(plain(CHALLENGE));
+            }
+            if parse::auth_error(&text) {
+                return Err(self.auth_lost());
             }
             let page = parse::parse_page(&text)
                 .ok_or_else(|| SourceError::Server("réponse invalide".into()))?;
@@ -414,6 +463,9 @@ impl BandcampClient {
         // Pas de test de `email-reauth-error` ici : la page normale en porte un modèle
         // caché. Seule une réponse HTML à la place du fichier signale un lien expiré.
         let html = self.get_text(&page_url)?;
+        if parse::auth_error(&html) {
+            return Err(self.auth_lost());
+        }
         let urls = parse::download_urls(&html, item.item_id).ok_or(SourceError::NotFound)?;
         let url = urls.get(&self.format).ok_or_else(|| {
             plain(&format!(
@@ -689,7 +741,8 @@ impl MusicSourcePort for BandcampClient {
         Ok(bytes)
     }
 
-    /// Seuls les titres achetés seuls (`t…`) se téléchargent un par un.
+    /// Seuls les titres achetés seuls (`item_type` `track` ou `tralbum_type` `t`) se
+    /// téléchargent un par un.
     fn download(
         &self,
         track: &RemoteRef,

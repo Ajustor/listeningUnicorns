@@ -28,16 +28,18 @@ fn home(fan: &str) -> String {
     format!(r#"<html><div id="HomepageApp" data-blob="{blob}"></div></html>"#)
 }
 
+/// Achat tel que Bandcamp le sert : `sale_item_type` vaut toujours `p` (paiement), la
+/// nature de l'achat est dans `item_type` / `tralbum_type`. `kind` : `a` album, `t` titre
+/// seul, `pkg` coffret.
 fn item(band: &str, title: &str, kind: &str, id: u64, token: &str, extra: &str) -> String {
-    let item_type = if kind == "p" {
-        "package"
-    } else if kind == "t" {
-        "track"
-    } else {
-        "album"
+    let (item_type, tralbum_type) = match kind {
+        "t" => ("track", "t"),
+        "pkg" => ("package", "a"),
+        _ => ("album", "a"),
     };
     format!(
-        r#"{{"band_name":"{band}","item_title":"{title}","item_type":"{item_type}","sale_item_type":"{kind}","sale_item_id":{id},"item_art_id":{},"item_url":"ALBUM_URL/{kind}{id}","token":"{token}"{extra}}}"#,
+        r#"{{"band_name":"{band}","item_title":"{title}","item_type":"{item_type}","tralbum_type":"{tralbum_type}","tralbum_id":{},"sale_item_type":"p","sale_item_id":{id},"item_art_id":{},"item_url":"ALBUM_URL/{tralbum_type}{id}","token":"{token}"{extra}}}"#,
+        id + 2000,
         id + 1000
     )
 }
@@ -63,10 +65,10 @@ fn collection_fake() -> Fake {
             first => {
                 assert!(first.ends_with(":0:a::"), "premier jeton : {first}");
                 format!(
-                    r#"{{"items":[{},{},{},{},{}],"tracklists":{{"a1":[{{"title":"One","track_num":1,"duration":61.5}},{{"title":"Two","track_num":2}}]}},"redownload_urls":{{}}}}"#,
+                    r#"{{"items":[{},{},{},{},{}],"tracklists":{{"p1":[{{"title":"One","track_num":1,"duration":61.5}},{{"title":"Two","track_num":2}}]}},"redownload_urls":{{}}}}"#,
                     item("beta", "First", "a", 1, "p1a", ""),
                     item("Alpha", "Second", "a", 2, "p1b", ""),
-                    item("Zed", "Box", "p", 5, "p1c", ""),
+                    item("Zed", "Box", "pkg", 5, "p1c", ""),
                     item("Zed", "Soon", "a", 6, "p1d", r#","is_preorder":true"#),
                     item("Zed", "Secret", "a", 7, "p1e", r#","hidden":true"#),
                 )
@@ -181,10 +183,10 @@ fn artists_group_by_band_and_count() {
     assert_eq!(albums.len(), 1);
     assert_eq!(albums[0].title, "Solo Song");
     assert_eq!(albums[0].track_count, 1);
-    assert_eq!(albums[0].r#ref.item, "t9");
+    assert_eq!(albums[0].r#ref.item, "p9");
     assert_eq!(albums[0].cover.as_deref(), Some("1009"));
     let first = c.artist_albums(&artists[2].r#ref).unwrap();
-    assert_eq!(first[0].r#ref.item, "a1");
+    assert_eq!(first[0].r#ref.item, "p1");
     assert_eq!(first[0].track_count, 2);
 }
 
@@ -194,40 +196,40 @@ fn album_tracks_from_tracklists_or_album_page() {
     let page = r#"<div data-tralbum="{&quot;trackinfo&quot;:[{&quot;title&quot;:&quot;Page A&quot;,&quot;track_num&quot;:1,&quot;duration&quot;:10.0},{&quot;title&quot;:&quot;Page B&quot;,&quot;track_num&quot;:2}]}"></div>"#;
     fake.route("GET", "/a2", move |_| Reply::html(page));
     let c = client(&fake);
-    let t = c.album_tracks(&rref(&c, "a1")).unwrap();
+    let t = c.album_tracks(&rref(&c, "p1")).unwrap();
     assert_eq!(t.len(), 2);
     assert_eq!(t[0].title, "One");
-    assert_eq!(t[0].r#ref.item, "a1#1");
+    assert_eq!(t[0].r#ref.item, "p1#1");
     assert_eq!(t[0].duration, Some(Duration::from_secs_f64(61.5)));
     assert_eq!(t[0].suffix, "flac");
-    assert_eq!(t[1].r#ref.item, "a1#2");
+    assert_eq!(t[1].r#ref.item, "p1#2");
     let before = fake.hits();
-    let t = c.album_tracks(&rref(&c, "a2")).unwrap();
+    let t = c.album_tracks(&rref(&c, "p2")).unwrap();
     assert_eq!(t[1].title, "Page B");
-    assert_eq!(t[1].r#ref.item, "a2#2");
+    assert_eq!(t[1].r#ref.item, "p2#2");
     assert_eq!(fake.hits(), before + 1);
     // la page est gardée dans le cache
-    c.album_tracks(&rref(&c, "a2")).unwrap();
+    c.album_tracks(&rref(&c, "p2")).unwrap();
     assert_eq!(fake.hits(), before + 1);
     // titre acheté seul
-    let single = c.album_tracks(&rref(&c, "t9")).unwrap();
+    let single = c.album_tracks(&rref(&c, "p9")).unwrap();
     assert_eq!(single.len(), 1);
-    assert_eq!(single[0].r#ref.item, "t9");
+    assert_eq!(single[0].r#ref.item, "p9");
 }
 
 #[test]
 fn album_of_accepts_track_album_and_single_refs() {
     let fake = collection_fake();
     let c = client(&fake);
-    let of_track = c.album_of(&rref(&c, "a1#2")).unwrap();
-    assert_eq!(of_track.r#ref.item, "a1");
+    let of_track = c.album_of(&rref(&c, "p1#2")).unwrap();
+    assert_eq!(of_track.r#ref.item, "p1");
     assert_eq!(of_track.title, "First");
-    let of_album = c.album_of(&rref(&c, "a1")).unwrap();
+    let of_album = c.album_of(&rref(&c, "p1")).unwrap();
     assert_eq!(of_album, of_track);
-    let single = c.album_of(&rref(&c, "t9")).unwrap();
+    let single = c.album_of(&rref(&c, "p9")).unwrap();
     assert_eq!(single.title, "Solo Song");
     assert_eq!(single.track_count, 1);
-    assert_eq!(c.album_of(&rref(&c, "a999#1")), None);
+    assert_eq!(c.album_of(&rref(&c, "p999#1")), None);
     assert!(c.whole_albums());
 }
 
@@ -239,10 +241,10 @@ fn search_filters_locally() {
     let hits = fake.hits();
     let r = c.search("SECOND").unwrap();
     assert_eq!(r.albums.len(), 1);
-    assert_eq!(r.albums[0].r#ref.item, "a2");
+    assert_eq!(r.albums[0].r#ref.item, "p2");
     let r = c.search("two").unwrap();
     assert_eq!(r.tracks.len(), 1);
-    assert_eq!(r.tracks[0].r#ref.item, "a1#2");
+    assert_eq!(r.tracks[0].r#ref.item, "p1#2");
     let r = c.search("ALPHA").unwrap();
     assert_eq!(r.artists.len(), 2);
     assert_eq!(fake.hits(), hits);
@@ -312,7 +314,7 @@ fn album_page_is_fetched_without_cookie_from_other_origin() {
         Reply::json(item_json_page(&base))
     });
     let c = client(&fake);
-    let t = c.album_tracks(&rref(&c, "a2")).unwrap();
+    let t = c.album_tracks(&rref(&c, "p2")).unwrap();
     assert_eq!(t[0].title, "X");
     let reqs = other.requests();
     assert_eq!(reqs.len(), 1);
@@ -412,7 +414,7 @@ fn dl_fakes() -> Dl {
             return Reply::json(r#"{"items":[],"redownload_urls":{}}"#);
         }
         Reply::json(format!(
-            r#"{{"items":[{},{}],"tracklists":{{"a1":[{{"title":"One","track_num":1}},{{"title":"Two","track_num":2}}]}},"redownload_urls":{{"a1":"{base}/dl-a1?{SECRET_Q}","t9":"{base}/dl-t9?{SECRET_Q}"}}}}"#,
+            r#"{{"items":[{},{}],"tracklists":{{"p1":[{{"title":"One","track_num":1}},{{"title":"Two","track_num":2}}]}},"redownload_urls":{{"p1":"{base}/dl-a1?{SECRET_Q}","p9":"{base}/dl-t9?{SECRET_Q}"}}}}"#,
             item("beta", "First", "a", 1, "z1", r#","item_id":501"#),
             item("Beta", "Solo Song", "t", 9, "z9", r#","item_id":509"#),
         ))
@@ -501,7 +503,7 @@ fn album_zip_is_extracted_and_mapped_by_track_number() {
     let dir = root.path().join("beta").join("First");
     let mut calls = Vec::new();
     let files = c
-        .download_album(&rref(&c, "a1"), &dir, &HashSet::new(), &mut |d, t| {
+        .download_album(&rref(&c, "p1"), &dir, &HashSet::new(), &mut |d, t| {
             calls.push((d, t));
             true
         })
@@ -511,8 +513,8 @@ fn album_zip_is_extracted_and_mapped_by_track_number() {
     assert_eq!(
         files,
         vec![
-            ("a1#1".to_string(), dir.join("01 - One.flac")),
-            ("a1#2".to_string(), dir.join("02 - Two.flac")),
+            ("p1#1".to_string(), dir.join("01 - One.flac")),
+            ("p1#2".to_string(), dir.join("02 - Two.flac")),
         ]
     );
     assert_eq!(std::fs::read(dir.join("01 - One.flac")).unwrap(), b"ONE");
@@ -553,7 +555,7 @@ fn statdownload_redirect_url_is_followed() {
     });
     let c = dl_client(&dl, None);
     let root = tempfile::tempdir().unwrap();
-    let files = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap();
+    let files = get_album(&c, "p1", root.path(), &HashSet::new()).unwrap();
     assert_eq!(files.len(), 2);
     let paths: Vec<_> = dl.cdn.requests().into_iter().map(|r| r.path).collect();
     assert_eq!(paths, vec!["/statdownload/album", "/get/other.zip"]);
@@ -564,10 +566,10 @@ fn single_track_purchase_downloads_one_file() {
     let dl = dl_fakes();
     let c = dl_client(&dl, None);
     let root = tempfile::tempdir().unwrap();
-    let files = get_album(&c, "t9", root.path(), &HashSet::new()).unwrap();
+    let files = get_album(&c, "p9", root.path(), &HashSet::new()).unwrap();
     assert_eq!(
         files,
-        vec![("t9".to_string(), root.path().join("Solo Song.flac"))]
+        vec![("p9".to_string(), root.path().join("Solo Song.flac"))]
     );
     assert_eq!(
         std::fs::read(root.path().join("Solo Song.flac")).unwrap(),
@@ -576,11 +578,11 @@ fn single_track_purchase_downloads_one_file() {
     assert_eq!(names(root.path()), vec!["Solo Song.flac"]);
     // `download` : le titre seul dans `out`, un titre d'album introuvable
     let mut out = Vec::new();
-    c.download(&rref(&c, "t9"), &mut out, &mut |_, _| true)
+    c.download(&rref(&c, "p9"), &mut out, &mut |_, _| true)
         .unwrap();
     assert_eq!(out, b"SOLO");
     let err = c
-        .download(&rref(&c, "a1#1"), &mut Vec::new(), &mut |_, _| true)
+        .download(&rref(&c, "p1#1"), &mut Vec::new(), &mut |_, _| true)
         .unwrap_err();
     assert_eq!(err, SourceError::NotFound);
 }
@@ -600,7 +602,7 @@ fn single_track_extension_falls_back_to_format_table() {
     });
     let c = dl_client(&dl, Some("aac-hi"));
     let root = tempfile::tempdir().unwrap();
-    let files = get_album(&c, "t9", root.path(), &HashSet::new()).unwrap();
+    let files = get_album(&c, "p9", root.path(), &HashSet::new()).unwrap();
     assert_eq!(files[0].1, root.path().join("Solo Song.m4a"));
 }
 
@@ -610,11 +612,11 @@ fn skip_leaves_downloaded_titles_alone() {
     let c = dl_client(&dl, None);
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("01 - One.flac"), b"OLD").unwrap();
-    let skip: HashSet<_> = [rref(&c, "a1#1")].into();
-    let files = get_album(&c, "a1", root.path(), &skip).unwrap();
+    let skip: HashSet<_> = [rref(&c, "p1#1")].into();
+    let files = get_album(&c, "p1", root.path(), &skip).unwrap();
     assert_eq!(
         files,
-        vec![("a1#2".to_string(), root.path().join("02 - Two.flac"))]
+        vec![("p1#2".to_string(), root.path().join("02 - Two.flac"))]
     );
     assert_eq!(
         std::fs::read(root.path().join("01 - One.flac")).unwrap(),
@@ -633,10 +635,10 @@ fn name_collision_gets_suffix() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("02 - Two.flac"), b"OTHER").unwrap();
     std::fs::write(root.path().join("cover.jpg"), b"MINE").unwrap();
-    let files = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap();
+    let files = get_album(&c, "p1", root.path(), &HashSet::new()).unwrap();
     assert_eq!(
         files[1],
-        ("a1#2".to_string(), root.path().join("02 - Two (2).flac"))
+        ("p1#2".to_string(), root.path().join("02 - Two (2).flac"))
     );
     assert_eq!(
         std::fs::read(root.path().join("02 - Two.flac")).unwrap(),
@@ -664,7 +666,7 @@ fn entries_without_numbers_map_in_alphabetical_order() {
     });
     let c = dl_client(&dl, None);
     let root = tempfile::tempdir().unwrap();
-    let files = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap();
+    let files = get_album(&c, "p1", root.path(), &HashSet::new()).unwrap();
     assert_eq!(files[0].1, root.path().join("01 - One.flac"));
     assert_eq!(std::fs::read(&files[0].1).unwrap(), b"FIRST");
     assert_eq!(std::fs::read(&files[1].1).unwrap(), b"SECOND");
@@ -693,13 +695,13 @@ fn zip_slip_entry_is_rejected_and_dir_untouched() {
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("keep.txt"), b"KEEP").unwrap();
         let before = (listing(&dir), listing(root.path()));
-        let err = get_album(&c, "a1", &dir, &HashSet::new()).unwrap_err();
+        let err = get_album(&c, "p1", &dir, &HashSet::new()).unwrap_err();
         assert_eq!(err, SourceError::Server("archive invalide".into()), "{bad}");
         assert_eq!((listing(&dir), listing(root.path())), before, "{bad}");
         assert!(!root.path().join("evil.flac").exists());
         // dossier créé par l'appel : supprimé
         let fresh = root.path().join("New").join("Album");
-        get_album(&c, "a1", &fresh, &HashSet::new()).unwrap_err();
+        get_album(&c, "p1", &fresh, &HashSet::new()).unwrap_err();
         assert!(!root.path().join("New").exists(), "{bad}");
     }
 }
@@ -718,7 +720,7 @@ fn dots_inside_a_title_are_not_a_path() {
     });
     let c = dl_client(&dl, None);
     let root = tempfile::tempdir().unwrap();
-    let files = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap();
+    let files = get_album(&c, "p1", root.path(), &HashSet::new()).unwrap();
     assert_eq!(files[0].1, root.path().join("01 - One.flac"));
 }
 
@@ -733,7 +735,7 @@ fn cancel_mid_zip_restores_dir() {
     let mut n = 0;
     let err = c
         .download_album(
-            &rref(&c, "a1"),
+            &rref(&c, "p1"),
             root.path(),
             &HashSet::new(),
             &mut |_, _| {
@@ -749,7 +751,7 @@ fn cancel_mid_zip_restores_dir() {
     let dir = root.path().join("New");
     let mut n = 0;
     let err = c
-        .download_album(&rref(&c, "a1"), &dir, &HashSet::new(), &mut |_, _| {
+        .download_album(&rref(&c, "p1"), &dir, &HashSet::new(), &mut |_, _| {
             n += 1;
             n == 1
         })
@@ -774,7 +776,7 @@ fn cancel_during_transfer_reports_per_chunk() {
     let mut calls = Vec::new();
     let err = c
         .download_album(
-            &rref(&c, "a1"),
+            &rref(&c, "p1"),
             root.path(),
             &HashSet::new(),
             &mut |d, t| {
@@ -796,7 +798,7 @@ fn missing_format_message() {
     let dl = dl_fakes();
     let c = dl_client(&dl, Some("mp3-v0"));
     let root = tempfile::tempdir().unwrap();
-    let err = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap_err();
+    let err = get_album(&c, "p1", root.path(), &HashSet::new()).unwrap_err();
     assert_eq!(err.to_string(), "format MP3 V0 indisponible sur Bandcamp");
     assert!(listing(root.path()).is_empty());
 }
@@ -809,7 +811,7 @@ fn expired_link_message_and_cache_dropped() {
     });
     let c = dl_client(&dl, None);
     let root = tempfile::tempdir().unwrap();
-    let err = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap_err();
+    let err = get_album(&c, "p1", root.path(), &HashSet::new()).unwrap_err();
     assert_eq!(
         err.to_string(),
         "Lien Bandcamp expiré : recharge la collection"
@@ -856,7 +858,7 @@ fn bad_file_responses_are_errors_without_urls() {
         let c = dl_client(&dl, None);
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("Album");
-        let err = get_album(&c, "a1", &dir, &HashSet::new()).unwrap_err();
+        let err = get_album(&c, "p1", &dir, &HashSet::new()).unwrap_err();
         assert_eq!(err, want);
         assert_no_secret(&err);
         assert!(!dir.exists());
@@ -871,7 +873,7 @@ fn bad_file_responses_are_errors_without_urls() {
     });
     let c = dl_client(&dl, None);
     let root = tempfile::tempdir().unwrap();
-    let err = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap_err();
+    let err = get_album(&c, "p1", root.path(), &HashSet::new()).unwrap_err();
     assert!(matches!(err, SourceError::Unreachable(_)), "{err:?}");
     assert_no_secret(&err);
 }
@@ -885,7 +887,7 @@ fn disposition_extension_must_be_audio() {
     });
     let c = dl_client(&dl, None);
     let root = tempfile::tempdir().unwrap();
-    let files = get_album(&c, "t9", root.path(), &HashSet::new()).unwrap();
+    let files = get_album(&c, "p9", root.path(), &HashSet::new()).unwrap();
     assert_eq!(files[0].1, root.path().join("Solo Song.flac"));
 }
 
@@ -905,7 +907,7 @@ fn hidden_reauth_template_on_redownload_page_still_downloads() {
     });
     let c = dl_client(&dl, None);
     let root = tempfile::tempdir().unwrap();
-    let files = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap();
+    let files = get_album(&c, "p1", root.path(), &HashSet::new()).unwrap();
     assert_eq!(files.len(), 2);
 }
 
@@ -915,8 +917,195 @@ fn all_titles_skipped_downloads_nothing() {
     let c = dl_client(&dl, None);
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("Album");
-    let skip: HashSet<_> = [rref(&c, "a1#1"), rref(&c, "a1#2")].into();
-    assert_eq!(get_album(&c, "a1", &dir, &skip).unwrap(), vec![]);
+    let skip: HashSet<_> = [rref(&c, "p1#1"), rref(&c, "p1#2")].into();
+    assert_eq!(get_album(&c, "p1", &dir, &skip).unwrap(), vec![]);
     assert!(dl.cdn.requests().is_empty());
     assert!(!dir.exists());
+}
+
+// ----- Achats `p…`, fan_id de secours, redirections, session expirée -----
+
+#[test]
+fn p_items_are_singles_by_tralbum_or_item_type() {
+    let json = r#"{"items":[
+        {"band_name":"B","item_title":"Only tralbum","tralbum_type":"t","sale_item_type":"p","sale_item_id":1,"token":"x"},
+        {"band_name":"B","item_title":"Only item","item_type":"track","sale_item_type":"p","sale_item_id":2,"token":"y"},
+        {"band_name":"B","item_title":"Album","item_type":"album","tralbum_type":"a","tralbum_id":77,"sale_item_type":"p","sale_item_id":3,"token":"z"}
+    ],"tracklists":{"a77":[{"title":"T1","track_num":1}]}}"#;
+    let page = super::parse::parse_page(json).unwrap();
+    let flags: Vec<_> = page
+        .items
+        .iter()
+        .map(|i| (i.key.as_str(), i.single))
+        .collect();
+    assert_eq!(flags, vec![("p1", true), ("p2", true), ("p3", false)]);
+    // titres rangés sous `<tralbum_type><tralbum_id>` : retrouvés par la clé de l'achat
+    assert_eq!(page.tracklists["p3"][0].title, "T1");
+}
+
+#[test]
+fn p_single_downloads_as_one_file_and_p_album_is_an_album() {
+    let dl = dl_fakes();
+    let c = dl_client(&dl, None);
+    let single = c.album_of(&rref(&c, "p9")).unwrap();
+    assert_eq!(single.track_count, 1);
+    let album = c.album_of(&rref(&c, "p1#2")).unwrap();
+    assert_eq!(album.r#ref.item, "p1");
+    assert_eq!(album.track_count, 2);
+    let mut out = Vec::new();
+    c.download(&rref(&c, "p9"), &mut out, &mut |_, _| true)
+        .unwrap();
+    assert_eq!(out, b"SOLO");
+    let err = c
+        .download(&rref(&c, "p1"), &mut Vec::new(), &mut |_, _| true)
+        .unwrap_err();
+    assert_eq!(err, SourceError::NotFound);
+}
+
+const SUMMARY: &str = "/api/fan/2/collection_summary";
+
+#[test]
+fn fan_id_falls_back_to_collection_summary() {
+    let fake = collection_fake();
+    fake.route("GET", "/", |_| Reply::html("<html>no blob</html>"));
+    fake.route("GET", SUMMARY, |_| {
+        Reply::json(r#"{"fan_id":42,"collection_summary":{"fan_id":42}}"#)
+    });
+    let c = client(&fake);
+    c.ping().unwrap();
+    let summary = fake.requests().into_iter().find(|r| r.path == SUMMARY);
+    assert_eq!(
+        summary.unwrap().cookie.as_deref(),
+        Some(&format!("identity={COOKIE}")[..])
+    );
+    // la collection est chargée avec ce fan_id (vérifié par la route POST)
+    assert_eq!(c.artists().unwrap().len(), 4);
+    // ni la page ni le résumé : session expirée
+    let fake = Fake::start();
+    fake.route("GET", "/", |_| Reply::html("<html>no blob</html>"));
+    fake.route("GET", SUMMARY, |_| Reply::json(r#"{"error":true}"#));
+    assert_eq!(client(&fake).ping().unwrap_err().to_string(), AUTH);
+}
+
+#[test]
+fn challenge_on_homepage_does_not_try_the_summary() {
+    let fake = Fake::start();
+    fake.route("GET", "/", |_| {
+        Reply::html("<title>Client Challenge</title>")
+    });
+    fake.route("GET", SUMMARY, |_| Reply::json(r#"{"fan_id":42}"#));
+    assert_eq!(client(&fake).ping().unwrap_err().to_string(), CHALLENGE);
+    assert!(fake.requests().iter().all(|r| r.path != SUMMARY));
+}
+
+#[test]
+fn resolve_keeps_relative_locations_relative() {
+    let base = "https://bandcamp.com/a/b?x=1";
+    for (loc, want) in [
+        (
+            "/login?from=https://x",
+            "https://bandcamp.com/login?from=https://x",
+        ),
+        ("https://other.tld/x", "https://other.tld/x"),
+        ("HTTPS://Other.tld/x", "HTTPS://Other.tld/x"),
+        ("Http://other.tld/x", "Http://other.tld/x"),
+        ("//cdn.tld/f?u=http://x", "https://cdn.tld/f?u=http://x"),
+        (
+            "next?u=https://x",
+            "https://bandcamp.com/a/next?u=https://x",
+        ),
+    ] {
+        assert_eq!(resolve(base, loc), want, "{loc}");
+    }
+    assert_eq!(
+        resolve("https://bandcamp.com/a/b?q=c/d", "n"),
+        "https://bandcamp.com/a/n"
+    );
+    assert_eq!(
+        resolve("https://bandcamp.com", "n"),
+        "https://bandcamp.com/n"
+    );
+    // `//hôte` : nouvelle autorité, le cookie n'y va pas
+    let site = "https://bandcamp.com";
+    assert!(!same_origin(
+        site,
+        &resolve("https://bandcamp.com/x", "//evil.tld/x")
+    ));
+    assert!(same_origin(
+        site,
+        &resolve("https://bandcamp.com/x", "//bandcamp.com/y")
+    ));
+}
+
+#[test]
+fn relative_redirect_with_url_in_query_is_followed_on_same_origin() {
+    let fake = Fake::start();
+    fake.route("GET", "/img/a77_2.jpg", |_| {
+        Reply::redirect("/img/moved.jpg?from=https://elsewhere.tld/x")
+    });
+    fake.route("GET", "/img/moved.jpg", |_| Reply::html("img"));
+    let c = client(&fake);
+    assert_eq!(c.cover("77", 300).unwrap(), b"img");
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[1].cookie.is_some());
+}
+
+fn count(fake: &Fake, method: &str, path: &str) -> usize {
+    fake.requests()
+        .iter()
+        .filter(|r| r.method == method && r.path == path)
+        .count()
+}
+
+#[test]
+fn expired_session_on_redownload_page_is_auth_and_drops_cache() {
+    for reply in [
+        || Reply::redirect("/login?from=https://bandcamp.com/download"),
+        || Reply::status(403, "forbidden"),
+        || Reply::status(401, "nope"),
+    ] {
+        let dl = dl_fakes();
+        let c = dl_client(&dl, None);
+        c.artists().unwrap();
+        dl.site.route("GET", "/dl-a1", move |_| reply());
+        let root = tempfile::tempdir().unwrap();
+        let err = get_album(&c, "p1", root.path(), &HashSet::new()).unwrap_err();
+        assert_eq!(err.to_string(), AUTH);
+        assert!(listing(root.path()).is_empty());
+        // fan_id et collection oubliés : tout est relu
+        let (homes, posts) = (count(&dl.site, "GET", "/"), count(&dl.site, "POST", COLL));
+        c.artists().unwrap();
+        assert_eq!(count(&dl.site, "GET", "/"), homes + 1);
+        assert!(count(&dl.site, "POST", COLL) > posts);
+    }
+}
+
+const COLL: &str = "/api/fancollection/1/collection_items";
+
+#[test]
+fn expired_session_on_collection_is_auth() {
+    let dl = dl_fakes();
+    let c = dl_client(&dl, None);
+    c.ping().unwrap();
+    let cases: [fn() -> Reply; 4] = [
+        || Reply::json(r#"{"error":true,"error_message":"No auth: please log in"}"#),
+        || Reply::status(401, "nope"),
+        || Reply::status(403, "nope"),
+        || Reply::redirect("/login?from=https://bandcamp.com/x"),
+    ];
+    for (n, reply) in cases.into_iter().enumerate() {
+        dl.site.route("POST", COLL, move |_| reply());
+        assert_eq!(c.artists().unwrap_err().to_string(), AUTH, "cas {n}");
+        // fan_id oublié : relu au prochain essai
+        assert_eq!(count(&dl.site, "GET", "/"), n + 1);
+    }
+    // une autre erreur JSON reste une réponse invalide
+    dl.site.route("POST", COLL, |_| {
+        Reply::json(r#"{"error":true,"error_message":"busy"}"#)
+    });
+    assert_eq!(
+        c.artists().unwrap_err(),
+        SourceError::Server("réponse invalide".into())
+    );
 }

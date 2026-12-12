@@ -55,6 +55,17 @@ impl Reply {
         }
     }
 
+    /// Redirection 302 vers `location`.
+    pub fn redirect(location: impl Into<String>) -> Self {
+        Self {
+            status: 302,
+            body: Vec::new(),
+            content_type: "text/html",
+            location: Some(location.into()),
+            headers: Vec::new(),
+        }
+    }
+
     pub fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.into(), value.into()));
         self

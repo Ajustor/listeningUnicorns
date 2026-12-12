@@ -38,13 +38,16 @@ Ce comportement a été relevé dans bandcampsync (meeb/bandcampsync). Il n'est 
   1. `GET https://bandcamp.com/` ;
   2. lire `<div id="HomepageApp" data-blob="…">` ;
   3. décoder les entités HTML, puis le JSON ;
-  4. le fan_id est à `pageContext.identity.fanId` (un entier > 0). S'il est absent, l'utilisateur n'est pas connecté.
+  4. le fan_id est à `pageContext.identity.fanId` (un entier > 0) ;
+  5. sinon (page qui n'est pas le défi anti-robots), `GET https://bandcamp.com/api/fan/2/collection_summary` avec le cookie, et lire `fan_id` dans le JSON. Si les deux échouent, l'utilisateur n'est pas connecté.
+  - En cours de route, un 401/403, une redirection vers `/login` ou une erreur JSON qui parle de connexion (collection, page de re-téléchargement) signale une session expirée : fan_id et collection sont oubliés.
 - **Collection :**
   - `POST https://bandcamp.com/api/fancollection/1/collection_items` avec le corps JSON `{"fan_id", "count": 100, "older_than_token"}`.
   - Le premier jeton vaut `"<unix_now>:0:a::"`.
   - On passe à la page suivante avec le `token` du dernier élément. On s'arrête quand la page est vide ou que le jeton ne change plus.
   - La réponse contient `items` et `redownload_urls`, cette dernière indexée par `"<sale_item_type><sale_item_id>"`.
   - Champs utiles d'un élément : `band_name`, `item_title`, `item_id`, `item_type`/`tralbum_type` (album ou titre), `item_art_id`, `sale_item_type`, `sale_item_id`, `token`.
+  - `sale_item_type` vaut en pratique `p` (paiement) : un titre acheté seul se reconnaît à `item_type == "track"` ou `tralbum_type == "t"`, jamais au préfixe de la clé.
   - À ignorer : `item_type == "package"` (achat physique), `is_preorder`, `hidden`.
 - **Pochettes :** `https://f4.bcbits.com/img/a<item_art_id>_<taille>.jpg`. La taille est un code Bandcamp, par exemple 2 pour 350 px et 10 pour 1200 px. Le constructeur choisit le code le plus proche de la taille demandée.
 - **Liste des titres d'un album :**

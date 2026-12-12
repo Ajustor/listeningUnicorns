@@ -67,6 +67,39 @@ pub(super) fn fan_id(html: &str) -> Option<u64> {
         .filter(|id| *id > 0)
 }
 
+/// `fan_id` de la réponse de `/api/fan/2/collection_summary` (entier > 0).
+pub(super) fn summary_fan_id(json: &str) -> Option<u64> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    v["fan_id"]
+        .as_u64()
+        .or_else(|| v.pointer("/collection_summary/fan_id")?.as_u64())
+        .filter(|id| *id > 0)
+}
+
+/// Réponse JSON d'erreur qui signale une session absente (`no auth`, `login`…).
+pub(super) fn auth_error(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    if v.get("error").is_none_or(|e| e.is_null() || e == false) {
+        return false;
+    }
+    let text = v.to_string().to_lowercase();
+    [
+        "no auth",
+        "no-auth",
+        "no_auth",
+        "noauth",
+        "login",
+        "log in",
+        "logged",
+        "unauthorized",
+        "not authorized",
+    ]
+    .iter()
+    .any(|w| text.contains(w))
+}
+
 /// Titre d'un album, d'après `tracklists` ou la page de l'album.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct TrackInfo {
@@ -100,13 +133,14 @@ pub(super) fn album_page_tracks(html: &str) -> Option<Vec<TrackInfo>> {
 /// Achat de la collection (album ou titre seul).
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Item {
-    /// `<sale_item_type><sale_item_id>`, ex. `a123`.
+    /// `<sale_item_type><sale_item_id>`, ex. `p123` (`sale_item_type` vaut `p`).
     pub key: String,
     /// `item_id` Bandcamp (album ou titre), celui de `digital_items`.
     pub item_id: Option<u64>,
     pub band: String,
     pub title: String,
     pub art_id: Option<u64>,
+    /// Titre acheté seul : `item_type == "track"` ou `tralbum_type == "t"`.
     pub single: bool,
     pub item_url: Option<String>,
     pub token: String,
@@ -120,6 +154,9 @@ struct RawItem {
     item_title: String,
     #[serde(default)]
     item_type: String,
+    #[serde(default)]
+    tralbum_type: String,
+    tralbum_id: Option<u64>,
     #[serde(default)]
     sale_item_type: String,
     sale_item_id: Option<u64>,
@@ -154,7 +191,16 @@ pub(super) fn parse_page(json: &str) -> Option<Page> {
         .collect();
     let raw_count = v["items"].as_array()?.len();
     let last_token = raw.last().map(|i| i.token.clone());
-    let items = raw
+    // titres rangés sous `<tralbum_type><tralbum_id>` : recopiés sous la clé de l'achat
+    let tralbum_keys: Vec<(String, String)> = raw
+        .iter()
+        .filter_map(|i| {
+            let id = i.tralbum_id?;
+            let key = format!("{}{}", i.sale_item_type, i.sale_item_id?);
+            Some((key, format!("{}{id}", i.tralbum_type)))
+        })
+        .collect();
+    let items: Vec<Item> = raw
         .into_iter()
         .filter(|i| {
             i.item_type != "package"
@@ -164,7 +210,7 @@ pub(super) fn parse_page(json: &str) -> Option<Page> {
         })
         .map(|i| Item {
             key: format!("{}{}", i.sale_item_type, i.sale_item_id.unwrap_or_default()),
-            single: i.sale_item_type.starts_with('t'),
+            single: i.item_type == "track" || i.tralbum_type == "t",
             item_id: i.item_id,
             band: i.band_name,
             title: i.item_title,
@@ -173,7 +219,7 @@ pub(super) fn parse_page(json: &str) -> Option<Page> {
             token: i.token,
         })
         .collect();
-    let tracklists = v["tracklists"]
+    let mut tracklists: HashMap<String, Vec<TrackInfo>> = v["tracklists"]
         .as_object()
         .map(|m| {
             m.iter()
@@ -181,6 +227,13 @@ pub(super) fn parse_page(json: &str) -> Option<Page> {
                 .collect()
         })
         .unwrap_or_default();
+    for (key, alt) in tralbum_keys {
+        if !tracklists.contains_key(&key) {
+            if let Some(list) = tracklists.get(&alt).cloned() {
+                tracklists.insert(key, list);
+            }
+        }
+    }
     let redownload_urls = v["redownload_urls"]
         .as_object()
         .map(|m| {
