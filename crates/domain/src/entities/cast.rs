@@ -5,7 +5,16 @@ use serde::{Deserialize, Serialize};
 /// Version du protocole de cast.
 pub const CAST_PROTO: u32 = 1;
 
-/// Un appareil listeningUnicorns découvert sur le réseau.
+/// Nature d'un appareil de diffusion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceKind {
+    #[default]
+    Unicorns,
+    Chromecast,
+}
+
+/// Un appareil de diffusion découvert sur le réseau.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CastDevice {
     pub id: String,
@@ -13,6 +22,8 @@ pub struct CastDevice {
     pub host: String,
     pub port: u16,
     pub proto: u32,
+    #[serde(default)]
+    pub kind: DeviceKind,
 }
 
 /// Demande d'appairage envoyée par l'appareil émetteur.
@@ -83,6 +94,13 @@ pub struct CastStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_without_kind_is_unicorns() {
+        let d: CastDevice =
+            serde_json::from_str(r#"{"id":"a","name":"n","host":"h","port":1,"proto":1}"#).unwrap();
+        assert_eq!(d.kind, DeviceKind::Unicorns);
+    }
 
     #[test]
     fn control_action_serializes_lowercase() {

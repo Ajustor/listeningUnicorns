@@ -1,7 +1,7 @@
 //! Cast between devices: the « Diffuser sur… » sheet, the pairing question
 //! of the receiver and its « Diffusé depuis » banner.
 
-use domain::entities::cast::CAST_PROTO;
+use domain::entities::cast::{DeviceKind, CAST_PROTO};
 use rune::{Color, Drag, El, Icon, Phase, ScrollSpec, Transition, Tx, col, el, icon, row, text};
 
 use super::theme::{BOUNCY, Palette, SMOOTH, SNAPPY, WIDE, font};
@@ -168,9 +168,12 @@ pub fn sheet(s: &App, p: &Palette, w: f32, h: f32, safe: [f32; 4]) -> Option<El>
         );
     }
     for d in devices {
-        let enabled = d.proto == CAST_PROTO;
+        let chromecast = d.kind == DeviceKind::Chromecast;
+        let enabled = chromecast || d.proto == CAST_PROTO;
         let on = s.casting_to.as_deref() == Some(d.name.as_str());
-        let sub = if !enabled {
+        let sub = if chromecast {
+            Some(if on { "Diffusion en cours" } else { "Chromecast" }.to_string())
+        } else if !enabled {
             Some("Mise à jour nécessaire".to_string())
         } else if s.cast_waiting.as_deref() == Some(d.id.as_str()) {
             Some("En attente d'acceptation…".to_string())

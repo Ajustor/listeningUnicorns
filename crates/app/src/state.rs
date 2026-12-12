@@ -2046,6 +2046,7 @@ impl App {
             host: "192.168.1.20".into(),
             port: 4242,
             proto,
+            kind: domain::entities::cast::DeviceKind::Unicorns,
         };
         self.demo_devices = vec![
             device("salon", "Salon", domain::entities::cast::CAST_PROTO),

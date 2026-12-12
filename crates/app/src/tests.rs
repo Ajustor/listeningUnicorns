@@ -1959,7 +1959,7 @@ mod cast {
     use application::cast::SwitchableAudio;
     use application::ports::audio_port::AudioPort;
     use application::usecases::player_usecase::PlayerUseCase;
-    use domain::entities::cast::{CAST_PROTO, CastDevice};
+    use domain::entities::cast::{CAST_PROTO, CastDevice, DeviceKind};
     use domain::entities::player_state::PlaybackStatus;
     use domain::entities::track::Track;
     use domain::errors::DomainError;
@@ -2095,6 +2095,7 @@ mod cast {
                 host: "127.0.0.1".into(),
                 port: self.hub.port(),
                 proto: CAST_PROTO,
+                kind: DeviceKind::Unicorns,
             }
         }
 
@@ -2854,7 +2855,7 @@ mod cast {
 
 /// The « Diffuser sur… » sheet, the pairing question and the banner.
 mod cast_ui {
-    use domain::entities::cast::{CAST_PROTO, CastDevice};
+    use domain::entities::cast::{CAST_PROTO, CastDevice, DeviceKind};
     use rune::Runtime;
 
     use super::{runtime, tap};
@@ -2868,6 +2869,7 @@ mod cast_ui {
             host: "192.168.1.20".into(),
             port: 4242,
             proto,
+            kind: DeviceKind::Unicorns,
         }
     }
 
@@ -2912,6 +2914,10 @@ mod cast_ui {
         rt.state.demo_devices = vec![
             device("salon", "Salon", CAST_PROTO),
             device("vieux", "Vieux PC", CAST_PROTO + 1),
+            CastDevice {
+                kind: DeviceKind::Chromecast,
+                ..device("tv", "Télé", 0)
+            },
         ];
         assert!(rt.find("cast/sheet").is_none());
         tap(&mut rt, "cast/open");
@@ -2931,6 +2937,8 @@ mod cast_ui {
             shown.iter().any(|t| t == "Mise à jour nécessaire"),
             "{shown:?}"
         );
+        assert!(shown.iter().any(|t| t == "Chromecast"), "{shown:?}");
+        assert!(rt.find("cast/device/tv").is_some());
         tap(&mut rt, "cast/device/vieux");
         assert!(
             rt.state.cast_sheet,

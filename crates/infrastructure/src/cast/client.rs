@@ -150,6 +150,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: server.port(),
             proto: 1,
+            kind: Default::default(),
         };
         (server, fake, dev)
     }

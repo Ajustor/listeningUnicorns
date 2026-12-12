@@ -22,7 +22,7 @@ use application::cast::{MediaPublisher, RemoteAudio, RemoteEvent, SwitchableAudi
 use application::ports::audio_port::AudioPort;
 use application::ports::cast_port::CastReceiverPort;
 use application::usecases::player_usecase::PlayerUseCase;
-use domain::entities::cast::{CAST_PROTO, CastDevice, PairRequest};
+use domain::entities::cast::{CAST_PROTO, CastDevice, DeviceKind, PairRequest};
 use domain::entities::player_state::PlaybackStatus;
 use domain::entities::track::{Track, TrackId};
 use domain::errors::DomainError;
@@ -330,6 +330,14 @@ impl Inner {
         let stopping = lock(&self.stopping).take();
         if let Some(stop) = stopping {
             let _ = stop.join();
+        }
+        if device.kind == DeviceKind::Chromecast {
+            // Provisional until the Chromecast path lands.
+            self.send(Msg::CastFailed(format!(
+                "Diffusion sur {} impossible : bientôt disponible",
+                device.name
+            )));
+            return;
         }
         if device.proto != CAST_PROTO {
             self.send(Msg::CastFailed(format!(
