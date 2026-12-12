@@ -178,8 +178,14 @@ pub fn spec() -> AppSpec<state::App> {
 
 pub fn start() {
     install_services();
+    // Rune ends the process once the app has quit: nothing after `run`
+    // runs, so the cast is stopped from its last step.
+    rune::fast_exit(stop_cast_on_exit);
     App::new(spec()).media_keys().run();
-    // The window is closed: a cast in progress stops (1 s at most).
+}
+
+/// The window is closed: a cast in progress stops (1 s at most).
+fn stop_cast_on_exit() {
     cast::stop_on_exit(std::time::Duration::from_secs(1));
 }
 
