@@ -112,6 +112,18 @@ struct State {
     loading_since: Option<Instant>,
     /// Dernier volume rapporté par le récepteur.
     volume: Option<f32>,
+    /// Incrémenté à chaque LOAD (et arrêt) : un suivant demandé avant est
+    /// déjà parti avec elle, ou n'a plus lieu d'être.
+    loads: u64,
+    /// Suivant à transmettre au récepteur (le plus récent seulement).
+    pending_next: Option<PendingNext>,
+}
+
+/// Un suivant en attente d'envoi : `media` (`None` : plus de suivant),
+/// demandé quand `loads` valait cette valeur.
+struct PendingNext {
+    media: Option<CastMedia>,
+    loads: u64,
 }
 
 #[derive(Clone)]
@@ -139,6 +151,14 @@ pub struct RemoteAudio {
     stop_flag: AtomicBool,
     /// Un morceau refusé est sauté au lieu d'arrêter la diffusion.
     refusals: AtomicBool,
+    this: Weak<RemoteAudio>,
+    /// Le suivant part dans l'appel même (tests) plutôt que sur un fil.
+    sync_next: bool,
+    /// Un fil envoie les suivants en attente.
+    next_worker: AtomicBool,
+    /// Tenu pendant l'envoi d'une LOAD ou d'un suivant : ils ne se
+    /// croisent pas sur le récepteur.
+    io: Mutex<()>,
 }
 
 impl RemoteAudio {
@@ -149,13 +169,21 @@ impl RemoteAudio {
         info: Arc<dyn TrackInfo>,
         events: Box<dyn Fn(RemoteEvent) + Send + Sync>,
     ) -> Arc<RemoteAudio> {
-        let this = Self::without_thread(client, publisher, info, events, Arc::new(Instant::now));
+        let this = Self::build(
+            client,
+            publisher,
+            info,
+            events,
+            Arc::new(Instant::now),
+            false,
+        );
         let weak: Weak<RemoteAudio> = Arc::downgrade(&this);
         std::thread::spawn(move || poll_loop(weak));
         this
     }
 
-    /// Variante sans fil d'interrogation, avec horloge injectable : pour les tests.
+    /// Variante sans fil d'interrogation, avec horloge injectable : pour les
+    /// tests. Le suivant y est transmis dans l'appel même.
     #[doc(hidden)]
     pub fn without_thread(
         client: Arc<dyn CastClientPort>,
@@ -164,8 +192,19 @@ impl RemoteAudio {
         events: Box<dyn Fn(RemoteEvent) + Send + Sync>,
         clock: Clock,
     ) -> Arc<RemoteAudio> {
+        Self::build(client, publisher, info, events, clock, true)
+    }
+
+    fn build(
+        client: Arc<dyn CastClientPort>,
+        publisher: Arc<dyn MediaPublisher>,
+        info: Arc<dyn TrackInfo>,
+        events: Box<dyn Fn(RemoteEvent) + Send + Sync>,
+        clock: Clock,
+        sync_next: bool,
+    ) -> Arc<RemoteAudio> {
         let now = clock();
-        Arc::new(RemoteAudio {
+        Arc::new_cyclic(|this| RemoteAudio {
             client,
             publisher,
             info,
@@ -189,10 +228,60 @@ impl RemoteAudio {
                 refused: false,
                 loading_since: None,
                 volume: None,
+                loads: 0,
+                pending_next: None,
             }),
             stop_flag: AtomicBool::new(false),
             refusals: AtomicBool::new(false),
+            this: this.clone(),
+            sync_next,
+            next_worker: AtomicBool::new(false),
+            io: Mutex::new(()),
         })
+    }
+
+    /// Transmet le suivant en attente, s'il est toujours d'actualité : ni
+    /// remplacé (seul le dernier reste en attente), ni dépassé par une LOAD
+    /// (elle l'a emporté). Jamais sous le verrou de l'état.
+    fn flush_next(&self) {
+        loop {
+            let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+            let media = {
+                let mut s = self.lock();
+                let Some(p) = s.pending_next.take() else {
+                    return;
+                };
+                if p.loads != s.loads || s.dead {
+                    continue;
+                }
+                p.media
+            };
+            // En cas d'échec, le récepteur finit simplement le morceau.
+            let _ = self.client.set_next(media.as_ref());
+        }
+    }
+
+    /// Lance le fil qui transmet les suivants, s'il ne tourne pas déjà.
+    fn spawn_next_worker(&self) {
+        if self.next_worker.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(this) = self.this.upgrade() else {
+            self.next_worker.store(false, Ordering::Release);
+            return;
+        };
+        std::thread::spawn(move || {
+            loop {
+                this.flush_next();
+                this.next_worker.store(false, Ordering::Release);
+                // Demandé entre la fin de l'envoi et ici : on continue.
+                if this.lock().pending_next.is_none()
+                    || this.next_worker.swap(true, Ordering::AcqRel)
+                {
+                    return;
+                }
+            }
+        });
     }
 
     /// Mode refus (Chromecast) : un morceau en erreur est sauté
@@ -560,6 +649,14 @@ impl AudioPort for RemoteAudio {
             }
         };
         let url = media.url.clone();
+        // Les suivants en attente tombent (la LOAD emporte le suivant) ;
+        // un suivant en cours d'envoi passe avant.
+        {
+            let mut s = self.lock();
+            s.loads += 1;
+            s.pending_next = None;
+        }
+        let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
         {
             // Avant d'envoyer : le récepteur peut déjà répondre avec la nouvelle URL.
             let mut s = self.lock();
@@ -620,6 +717,8 @@ impl AudioPort for RemoteAudio {
         let result = self.send(ControlAction::Stop, None, true);
         let mut s = self.lock();
         s.generation += 1;
+        s.loads += 1;
+        s.pending_next = None;
         s.state = CastState::Stopped;
         s.position_ms = 0;
         s.last_url = None;
@@ -696,14 +795,26 @@ impl AudioPort for RemoteAudio {
             }
             // Seulement si un morceau à nous est là-bas : sinon la prochaine
             // LOAD emporte le suivant. Fini sans enchaînement : un `play` arrive.
-            !s.dead
+            let forward = !s.dead
                 && !s.casting
                 && s.last_url.is_some()
-                && (s.state != CastState::Ended || s.adopted.is_some())
+                && (s.state != CastState::Ended || s.adopted.is_some());
+            if forward {
+                s.pending_next = Some(PendingNext {
+                    media: slot.map(|n| n.media),
+                    loads: s.loads,
+                });
+            }
+            forward
         };
+        // Plusieurs allers-retours sur un Chromecast : hors de l'appel (le
+        // lecteur est verrouillé), sauf en test.
         if forward {
-            // En cas d'échec, le récepteur finit simplement le morceau.
-            let _ = self.client.set_next(slot.as_ref().map(|n| &n.media));
+            if self.sync_next {
+                self.flush_next();
+            } else {
+                self.spawn_next_worker();
+            }
         }
     }
 }

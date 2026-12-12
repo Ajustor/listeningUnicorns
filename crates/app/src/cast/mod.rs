@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -395,9 +395,11 @@ impl Inner {
                 return;
             }
             let client = Arc::new(HttpCastClient::new(&device, token));
-            match self.switch_to(&device, client, false) {
-                Ok(()) => {
-                    self.send(Msg::CastStarted(device.name.clone()));
+            match self.switch_to(&device, client, false, ticket) {
+                Ok(started) => {
+                    if started {
+                        self.send(Msg::CastStarted(device.name.clone()));
+                    }
                     return;
                 }
                 Err(e) if attempt == 0 && e.contains("unauthorized") => {
@@ -432,8 +434,9 @@ impl Inner {
             client.close();
             return;
         }
-        match self.switch_to(&device, client.clone(), true) {
-            Ok(()) => self.send(Msg::CastStarted(device.name.clone())),
+        match self.switch_to(&device, client.clone(), true, ticket) {
+            Ok(true) => self.send(Msg::CastStarted(device.name.clone())),
+            Ok(false) => client.close(),
             Err(e) => {
                 client.close();
                 self.send(failed(e));
@@ -466,13 +469,16 @@ impl Inner {
 
     /// Pauses the current output, starts the track on `device` where it was,
     /// then makes the remote the player's output. `chromecast`: only its
-    /// formats are sent, and a refused track is skipped.
+    /// formats are sent, and a refused track is skipped. `Ok(false)`: the
+    /// cast was called off meanwhile (`ticket` no longer the last one: back
+    /// here, the app closing…); the remote stops, the player is paused here.
     fn switch_to(
         self: &Arc<Self>,
         device: &CastDevice,
         client: Arc<dyn CastClientPort>,
         chromecast: bool,
-    ) -> Result<(), String> {
+        ticket: u64,
+    ) -> Result<bool, String> {
         let id = self.next_cast.fetch_add(1, Ordering::SeqCst) + 1;
         let publisher = Arc::new(SharePublisher {
             media: self.media.clone(),
@@ -551,9 +557,22 @@ impl Inner {
             }
         }
         let previous = {
-            let _p = lock(self.ctx.player);
+            let mut p = lock(self.ctx.player);
+            let mut casting = lock(&self.casting);
+            // Checked under the lock `cast_back` and `stop_now` take the
+            // cast with, after bumping the generation.
+            if self.cast_gen.load(Ordering::SeqCst) != ticket {
+                drop(casting);
+                if p.get_state().status == PlaybackStatus::Playing {
+                    let _ = p.toggle_play_pause();
+                }
+                drop(p);
+                let _ = out.stop();
+                out.remote.shutdown();
+                return Ok(false);
+            }
             audio.set_output(out.clone());
-            lock(&self.casting).replace(Casting {
+            casting.replace(Casting {
                 id,
                 device: device.clone(),
                 out,
@@ -569,7 +588,7 @@ impl Inner {
             let _ = old.out.stop();
             old.out.remote.shutdown();
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Tells the remote of a cast taken off to stop, on its own thread; a new
@@ -585,17 +604,39 @@ impl Inner {
         wait
     }
 
-    /// See [`CastHub::stop_now`]. No lock is held while waiting.
+    /// See [`CastHub::stop_now`]. The remote is told first; nothing waits
+    /// past `budget`, not even for the player's lock (another thread may
+    /// hold it over a request to the remote).
     fn stop_now(&self, budget: Duration) {
         let end = Instant::now() + budget;
         self.cast_gen.fetch_add(1, Ordering::SeqCst);
         let Some(c) = lock(&self.casting).take() else {
             return;
         };
-        self.back_to_local(c.out.position(), true);
         platform::set_casting(false);
         let stopped = self.stop_remote(c);
+        self.local_paused_until(end);
         let _ = stopped.recv_timeout(end.saturating_duration_since(Instant::now()));
+    }
+
+    /// The app is closing: the local output is the player's again, paused,
+    /// without playing anything there. Given up if the player stays busy
+    /// until `end`.
+    fn local_paused_until(&self, end: Instant) {
+        let mut p = loop {
+            match self.ctx.player.try_lock() {
+                Ok(p) => break p,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(TryLockError::WouldBlock) if Instant::now() >= end => return,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let audio = &self.ctx.audio;
+        audio.set_output(audio.local());
+        restore_local_volume(&mut p);
+        if p.get_state().status == PlaybackStatus::Playing {
+            let _ = p.toggle_play_pause();
+        }
     }
 
     /// The janitor's look at the cast: the remote's first volume reading is

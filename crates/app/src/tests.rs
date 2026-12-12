@@ -3145,6 +3145,46 @@ mod cast {
     }
 
     #[test]
+    fn stop_now_does_not_wait_for_a_busy_player() {
+        let fake = FakeChromecast::start();
+        let dir = super::config_dir().join("music");
+        let tracks = vec![file_song(&dir, "Sel", "mp3")];
+        let a = casting_chromecast(&fake, &tracks);
+        // Another thread holds the player (a request to the Chromecast).
+        let (held, wait) = channel();
+        let player = a.player;
+        let holder = std::thread::spawn(move || {
+            let _p = player.lock().unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        wait.recv().unwrap();
+        let t = Instant::now();
+        a.hub.stop_now(Duration::from_secs(1));
+        assert!(
+            t.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(fake.received().iter().any(|v| v["type"] == "STOP"));
+        assert!(a.hub.casting_to().is_none());
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn stop_now_does_not_play_here() {
+        let fake = FakeChromecast::start();
+        let dir = super::config_dir().join("music");
+        let tracks = vec![file_song(&dir, "Sel", "mp3")];
+        let a = casting_chromecast(&fake, &tracks);
+        let plays = a.local.plays().len();
+        a.hub.stop_now(Duration::from_secs(1));
+        assert_eq!(a.local.plays().len(), plays, "nothing played on exit");
+        assert!(!a.local.is_playing());
+        assert!(!a.audio.is_remote());
+    }
+
+    #[test]
     fn chromecast_volume_change_is_followed() {
         let fake = FakeChromecast::start();
         let dir = super::config_dir().join("music");
@@ -3156,7 +3196,12 @@ mod cast {
         until("the player follows the volume", || {
             (a.player.lock().unwrap().get_state().volume - 0.3).abs() < 0.01
         });
-        assert!((fake.volume() - 0.3).abs() < 0.01, "nothing sent back");
+        let set_volume = fake
+            .received()
+            .iter()
+            .filter(|v| v["type"] == "SET_VOLUME")
+            .count();
+        assert_eq!(set_volume, 0, "nothing sent back");
     }
 }
 

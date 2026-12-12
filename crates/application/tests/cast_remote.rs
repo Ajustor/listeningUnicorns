@@ -924,3 +924,102 @@ fn unsupported_play_keeps_the_chained_track() {
     r.audio.poll_once();
     assert!(events(&r).is_empty(), "no false TakenOver");
 }
+
+/// A device whose queue requests take a while (a Chromecast: several round
+/// trips); it always plays the last media loaded.
+#[derive(Default)]
+struct SlowQueueClient {
+    casts: Mutex<Vec<CastMedia>>,
+    nexts: Mutex<Vec<Option<String>>>,
+}
+impl CastClientPort for SlowQueueClient {
+    fn cast(&self, m: &CastMedia) -> Result<(), String> {
+        self.casts.lock().unwrap().push(m.clone());
+        Ok(())
+    }
+    fn control(&self, _: &CastControl) -> Result<(), String> {
+        Ok(())
+    }
+    fn status(&self) -> Result<CastStatus, String> {
+        let url = self.casts.lock().unwrap().last().map(|m| m.url.clone());
+        Ok(CastStatus {
+            state: CastState::Playing,
+            position_ms: 0,
+            volume: 1.0,
+            track_url: url,
+            error: None,
+        })
+    }
+    fn set_next(&self, next: Option<&CastMedia>) -> Result<(), String> {
+        std::thread::sleep(Duration::from_millis(300));
+        self.nexts.lock().unwrap().push(next.map(|m| m.url.clone()));
+        Ok(())
+    }
+}
+
+fn slow_rig() -> (Arc<RemoteAudio>, Arc<SlowQueueClient>) {
+    let client = Arc::new(SlowQueueClient::default());
+    let audio = RemoteAudio::new(
+        client.clone(),
+        Arc::new(TokenPublisher(AtomicUsize::new(0))),
+        Arc::new(FakeInfo),
+        Box::new(|_| {}),
+    );
+    (audio, client)
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < end, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn set_next_does_not_wait_for_the_device_and_the_last_wins() {
+    let (audio, client) = slow_rig();
+    audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    let t = Instant::now();
+    audio.set_next(Some(Path::new("/m/b.mp3")));
+    audio.set_next(Some(Path::new("/m/c.mp3")));
+    audio.set_next(Some(Path::new("/m/d.mp3")));
+    assert!(
+        t.elapsed() < Duration::from_millis(200),
+        "{:?}",
+        t.elapsed()
+    );
+    wait_for("the last next", || {
+        let nexts = client.nexts.lock().unwrap();
+        nexts
+            .last()
+            .is_some_and(|u| u.as_deref().is_some_and(|u| u.contains("d.mp3")))
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    let nexts = client.nexts.lock().unwrap().clone();
+    // b may have left before being replaced; c never does; d is the last.
+    assert!(nexts.len() <= 2, "{nexts:?}");
+    assert!(
+        !nexts.iter().flatten().any(|u| u.contains("c.mp3")),
+        "{nexts:?}"
+    );
+    assert!(nexts.last().unwrap().as_deref().unwrap().contains("d.mp3"));
+}
+
+#[test]
+fn next_requested_before_a_load_leaves_with_it() {
+    let (audio, client) = slow_rig();
+    audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    audio.set_next(Some(Path::new("/m/b.mp3")));
+    // b on its way, c waiting: the LOAD of x carries c, which is not sent alone.
+    std::thread::sleep(Duration::from_millis(50));
+    audio.set_next(Some(Path::new("/m/c.mp3")));
+    audio.play(Path::new("/m/x.mp3"), Duration::ZERO).unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    let nexts = client.nexts.lock().unwrap().clone();
+    assert_eq!(nexts.len(), 1, "{nexts:?}");
+    let casts = client.casts.lock().unwrap();
+    assert_eq!(casts.len(), 2);
+    let c_url = casts[1].next_url.clone().expect("c goes with the LOAD");
+    assert!(c_url.contains("c.mp3"), "{c_url}");
+}
