@@ -20,6 +20,7 @@ md-5 = "0.10"
 rand = "0.8"
 tiny_http = "0.12"
 mdns-sd = "0.22"
+zip = { version = "9", default-features = false, features = ["deflate"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = { version = "0.13", optional = true, default-features = false, features = ["ring", "pem"] }
 

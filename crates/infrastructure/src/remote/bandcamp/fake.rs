@@ -19,6 +19,8 @@ pub struct Reply {
     pub body: Vec<u8>,
     pub content_type: &'static str,
     pub location: Option<String>,
+    /// En-têtes supplémentaires (ex. `Content-Disposition`).
+    pub headers: Vec<(String, String)>,
 }
 
 impl Reply {
@@ -28,6 +30,7 @@ impl Reply {
             body: body.into().into_bytes(),
             content_type: "text/html",
             location: None,
+            headers: Vec::new(),
         }
     }
 
@@ -37,7 +40,24 @@ impl Reply {
             body: body.into().into_bytes(),
             content_type: "application/json",
             location: None,
+            headers: Vec::new(),
         }
+    }
+
+    /// Fichier binaire (ZIP, audio) avec son type.
+    pub fn bytes(content_type: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            status: 200,
+            body,
+            content_type,
+            location: None,
+            headers: Vec::new(),
+        }
+    }
+
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
     }
 
     pub fn status(status: u16, body: impl Into<String>) -> Self {
@@ -46,6 +66,7 @@ impl Reply {
             body: body.into().into_bytes(),
             content_type: "text/html",
             location: None,
+            headers: Vec::new(),
         }
     }
 }
@@ -94,9 +115,16 @@ impl Fake {
                 let ct = Header::from_bytes("Content-Type", reply.content_type).unwrap();
                 let mut response = Response::from_data(reply.body)
                     .with_status_code(reply.status)
-                    .with_header(ct);
+                    .with_header(ct)
+                    // toujours un Content-Length, comme Bandcamp
+                    .with_chunked_threshold(usize::MAX);
                 if let Some(loc) = reply.location {
                     response = response.with_header(Header::from_bytes("Location", loc).unwrap());
+                }
+                for (name, value) in &reply.headers {
+                    response = response.with_header(
+                        Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap(),
+                    );
                 }
                 let _ = request.respond(response);
             }

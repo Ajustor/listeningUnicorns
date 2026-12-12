@@ -2,6 +2,8 @@ use super::fake::{Fake, Reply};
 use super::parse::decode_entities;
 use super::*;
 use domain::entities::source::SourceKind;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 const COOKIE: &str = "s3cr3t%09cookie";
 
@@ -333,6 +335,7 @@ fn redirect_to_another_origin_drops_the_cookie() {
         body: Vec::new(),
         content_type: "text/html",
         location: Some(target.clone()),
+        headers: Vec::new(),
     });
     let c = client(&fake);
     assert_eq!(c.cover("77", 300).unwrap(), b"img");
@@ -350,7 +353,526 @@ fn redirect_loop_is_cut() {
         body: Vec::new(),
         content_type: "text/html",
         location: Some(format!("{me}/img/a77_2.jpg")),
+        headers: Vec::new(),
     });
     assert!(client(&fake).cover("77", 300).is_err());
     assert_eq!(fake.hits(), 6);
+}
+
+// ----- Téléchargement -----
+
+/// Paramètres secrets des URLs de téléchargement : ne sortent dans aucune erreur.
+const SECRET_Q: &str = "sig=SIGSECRET&token=TOKSECRET";
+const STAT_OK: &str =
+    r#"if ( window.Downloads ) { Downloads.statResult ( {"result":"ok","retry_url":null} ) };"#;
+
+fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, data) in entries {
+        w.start_file(*name, opts).unwrap();
+        w.write_all(data).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+fn album_zip() -> Vec<u8> {
+    zip_of(&[
+        ("beta - First - 02 Two.flac", b"TWO"),
+        ("beta - First - 01 One.flac", b"ONE"),
+        ("cover.jpg", b"JPG"),
+        ("notes.txt", b"TXT"),
+    ])
+}
+
+fn pagedata(item_id: u64, downloads: &str) -> String {
+    let blob = format!(
+        r#"{{"digital_items":[{{"item_id":999,"downloads":{{}}}},{{"item_id":{item_id},"downloads":{downloads}}}]}}"#
+    )
+    .replace('&', "&amp;")
+    .replace('"', "&quot;");
+    format!(r#"<html><div id="pagedata" data-blob="{blob}"></div></html>"#)
+}
+
+/// Site Bandcamp (collection, pages de re-téléchargement) et hôte de fichiers distinct.
+struct Dl {
+    site: Fake,
+    cdn: Fake,
+}
+
+fn dl_fakes() -> Dl {
+    let site = Fake::start();
+    let cdn = Fake::start();
+    site.route("GET", "/", |_| Reply::html(home("42")));
+    let base = site.base.clone();
+    site.route("POST", "/api/fancollection/1/collection_items", move |req| {
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        if body["older_than_token"] == "z9" {
+            return Reply::json(r#"{"items":[],"redownload_urls":{}}"#);
+        }
+        Reply::json(format!(
+            r#"{{"items":[{},{}],"tracklists":{{"a1":[{{"title":"One","track_num":1}},{{"title":"Two","track_num":2}}]}},"redownload_urls":{{"a1":"{base}/dl-a1?{SECRET_Q}","t9":"{base}/dl-t9?{SECRET_Q}"}}}}"#,
+            item("beta", "First", "a", 1, "z1", r#","item_id":501"#),
+            item("Beta", "Solo Song", "t", 9, "z9", r#","item_id":509"#),
+        ))
+    });
+    let cdn_base = cdn.base.clone();
+    site.route("GET", "/dl-a1", move |_| {
+        Reply::html(pagedata(
+            501,
+            &format!(
+                r#"{{"flac":{{"url":"{cdn_base}/download/album?id=501&{SECRET_Q}"}},"mp3-320":{{"url":"{cdn_base}/download/album?enc=mp3&{SECRET_Q}"}}}}"#
+            ),
+        ))
+    });
+    let cdn_base = cdn.base.clone();
+    site.route("GET", "/dl-t9", move |_| {
+        Reply::html(pagedata(
+            509,
+            &format!(r#"{{"flac":{{"url":"{cdn_base}/download/track?id=509&{SECRET_Q}"}}}}"#),
+        ))
+    });
+    for path in ["/statdownload/album", "/statdownload/track"] {
+        cdn.route("GET", path, |_| {
+            Reply::bytes("text/javascript", STAT_OK.as_bytes().to_vec())
+        });
+    }
+    cdn.route("GET", "/download/album", |_| {
+        Reply::bytes("application/zip", album_zip())
+    });
+    cdn.route("GET", "/download/track", |_| {
+        Reply::bytes("audio/flac", b"SOLO".to_vec()).header(
+            "Content-Disposition",
+            r#"attachment; filename="Beta - Solo Song.flac""#,
+        )
+    });
+    Dl { site, cdn }
+}
+
+fn dl_client(dl: &Dl, format: Option<&str>) -> BandcampClient {
+    let mut src = source();
+    src.format = format.map(str::to_string);
+    BandcampClient::with_bases(&src, COOKIE.into(), &dl.site.base, &dl.site.base)
+}
+
+/// Contenu d'un dossier : (nom, octets), trié ; vide s'il n'existe pas.
+fn listing(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut v: Vec<_> = rd
+        .map(|e| {
+            let e = e.unwrap();
+            let bytes = std::fs::read(e.path()).unwrap_or_default();
+            (e.file_name().to_string_lossy().into_owned(), bytes)
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    listing(dir).into_iter().map(|(n, _)| n).collect()
+}
+
+fn get_album(
+    c: &BandcampClient,
+    item: &str,
+    dir: &Path,
+    skip: &HashSet<RemoteRef>,
+) -> Result<Vec<(String, PathBuf)>, SourceError> {
+    let files = c.download_album(&rref(c, item), dir, skip, &mut |_, _| true)?;
+    let mut files: Vec<_> = files.into_iter().map(|(r, p)| (r.item, p)).collect();
+    files.sort();
+    Ok(files)
+}
+
+fn assert_no_secret(err: &SourceError) {
+    let msg = format!("{err} {err:?}");
+    assert!(!msg.contains("SECRET"), "{msg}");
+}
+
+#[test]
+fn album_zip_is_extracted_and_mapped_by_track_number() {
+    let dl = dl_fakes();
+    let c = dl_client(&dl, None);
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("beta").join("First");
+    let mut calls = Vec::new();
+    let files = c
+        .download_album(&rref(&c, "a1"), &dir, &HashSet::new(), &mut |d, t| {
+            calls.push((d, t));
+            true
+        })
+        .unwrap();
+    let mut files: Vec<_> = files.into_iter().map(|(r, p)| (r.item, p)).collect();
+    files.sort();
+    assert_eq!(
+        files,
+        vec![
+            ("a1#1".to_string(), dir.join("01 - One.flac")),
+            ("a1#2".to_string(), dir.join("02 - Two.flac")),
+        ]
+    );
+    assert_eq!(std::fs::read(dir.join("01 - One.flac")).unwrap(), b"ONE");
+    assert_eq!(std::fs::read(dir.join("02 - Two.flac")).unwrap(), b"TWO");
+    assert_eq!(
+        names(&dir),
+        vec!["01 - One.flac", "02 - Two.flac", "cover.jpg"]
+    );
+    let total = album_zip().len() as u64;
+    assert!(calls.contains(&(total, Some(total))), "{calls:?}");
+    // le cookie va à la page de re-téléchargement, jamais à l'hôte des fichiers
+    let page = dl.site.requests().into_iter().find(|r| r.path == "/dl-a1");
+    assert!(page.unwrap().cookie.is_some());
+    let cdn = dl.cdn.requests();
+    assert_eq!(cdn.len(), 2);
+    assert!(cdn.iter().all(|r| r.cookie.is_none()));
+    assert_eq!(cdn[0].path, "/statdownload/album");
+}
+
+#[test]
+fn statdownload_redirect_url_is_followed() {
+    let dl = dl_fakes();
+    let other = format!("{}/get/other.zip?{SECRET_Q}", dl.cdn.base);
+    let json = format!(
+        r#"{{"result":"err","download_url":"{}"}}"#,
+        other.replace('/', "\\/")
+    );
+    dl.cdn.route("GET", "/statdownload/album", move |_| {
+        Reply::bytes(
+            "text/javascript",
+            format!("Downloads.statResult ( {json} )").into_bytes(),
+        )
+    });
+    dl.cdn
+        .route("GET", "/download/album", |_| Reply::status(500, "non"));
+    dl.cdn.route("GET", "/get/other.zip", |_| {
+        Reply::bytes("application/zip", album_zip())
+    });
+    let c = dl_client(&dl, None);
+    let root = tempfile::tempdir().unwrap();
+    let files = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap();
+    assert_eq!(files.len(), 2);
+    let paths: Vec<_> = dl.cdn.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, vec!["/statdownload/album", "/get/other.zip"]);
+}
+
+#[test]
+fn single_track_purchase_downloads_one_file() {
+    let dl = dl_fakes();
+    let c = dl_client(&dl, None);
+    let root = tempfile::tempdir().unwrap();
+    let files = get_album(&c, "t9", root.path(), &HashSet::new()).unwrap();
+    assert_eq!(
+        files,
+        vec![("t9".to_string(), root.path().join("Solo Song.flac"))]
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("Solo Song.flac")).unwrap(),
+        b"SOLO"
+    );
+    assert_eq!(names(root.path()), vec!["Solo Song.flac"]);
+    // `download` : le titre seul dans `out`, un titre d'album introuvable
+    let mut out = Vec::new();
+    c.download(&rref(&c, "t9"), &mut out, &mut |_, _| true)
+        .unwrap();
+    assert_eq!(out, b"SOLO");
+    let err = c
+        .download(&rref(&c, "a1#1"), &mut Vec::new(), &mut |_, _| true)
+        .unwrap_err();
+    assert_eq!(err, SourceError::NotFound);
+}
+
+#[test]
+fn single_track_extension_falls_back_to_format_table() {
+    let dl = dl_fakes();
+    let cdn_base = dl.cdn.base.clone();
+    dl.site.route("GET", "/dl-t9", move |_| {
+        Reply::html(pagedata(
+            509,
+            &format!(r#"{{"aac-hi":{{"url":"{cdn_base}/download/track?{SECRET_Q}"}}}}"#),
+        ))
+    });
+    dl.cdn.route("GET", "/download/track", |_| {
+        Reply::bytes("audio/mp4", b"AAC".to_vec())
+    });
+    let c = dl_client(&dl, Some("aac-hi"));
+    let root = tempfile::tempdir().unwrap();
+    let files = get_album(&c, "t9", root.path(), &HashSet::new()).unwrap();
+    assert_eq!(files[0].1, root.path().join("Solo Song.m4a"));
+}
+
+#[test]
+fn skip_leaves_downloaded_titles_alone() {
+    let dl = dl_fakes();
+    let c = dl_client(&dl, None);
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("01 - One.flac"), b"OLD").unwrap();
+    let skip: HashSet<_> = [rref(&c, "a1#1")].into();
+    let files = get_album(&c, "a1", root.path(), &skip).unwrap();
+    assert_eq!(
+        files,
+        vec![("a1#2".to_string(), root.path().join("02 - Two.flac"))]
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("01 - One.flac")).unwrap(),
+        b"OLD"
+    );
+    assert_eq!(
+        names(root.path()),
+        vec!["01 - One.flac", "02 - Two.flac", "cover.jpg"]
+    );
+}
+
+#[test]
+fn name_collision_gets_suffix() {
+    let dl = dl_fakes();
+    let c = dl_client(&dl, None);
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("02 - Two.flac"), b"OTHER").unwrap();
+    std::fs::write(root.path().join("cover.jpg"), b"MINE").unwrap();
+    let files = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap();
+    assert_eq!(
+        files[1],
+        ("a1#2".to_string(), root.path().join("02 - Two (2).flac"))
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("02 - Two.flac")).unwrap(),
+        b"OTHER"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("02 - Two (2).flac")).unwrap(),
+        b"TWO"
+    );
+    // une pochette déjà là n'est pas remplacée
+    assert_eq!(
+        std::fs::read(root.path().join("cover.jpg")).unwrap(),
+        b"MINE"
+    );
+}
+
+#[test]
+fn entries_without_numbers_map_in_alphabetical_order() {
+    let dl = dl_fakes();
+    dl.cdn.route("GET", "/download/album", |_| {
+        Reply::bytes(
+            "application/zip",
+            zip_of(&[("b.flac", b"SECOND"), ("a.flac", b"FIRST")]),
+        )
+    });
+    let c = dl_client(&dl, None);
+    let root = tempfile::tempdir().unwrap();
+    let files = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap();
+    assert_eq!(files[0].1, root.path().join("01 - One.flac"));
+    assert_eq!(std::fs::read(&files[0].1).unwrap(), b"FIRST");
+    assert_eq!(std::fs::read(&files[1].1).unwrap(), b"SECOND");
+}
+
+#[test]
+fn zip_slip_entry_is_rejected_and_dir_untouched() {
+    for bad in [
+        "../evil.flac",
+        "a/b.flac",
+        "/abs.flac",
+        "C:evil.flac",
+        "x\\evil.flac",
+        "..",
+    ] {
+        let dl = dl_fakes();
+        let zip = zip_of(&[("beta - First - 01 One.flac", b"ONE"), (bad, b"EVIL")]);
+        // l'archive se lit : c'est bien le nom de l'entrée qui est refusé
+        let ar = zip::ZipArchive::new(std::io::Cursor::new(zip.clone())).unwrap();
+        assert_eq!(ar.name_for_index(1).unwrap().unwrap(), bad);
+        dl.cdn.route("GET", "/download/album", move |_| {
+            Reply::bytes("application/zip", zip.clone())
+        });
+        let c = dl_client(&dl, None);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Album");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("keep.txt"), b"KEEP").unwrap();
+        let before = (listing(&dir), listing(root.path()));
+        let err = get_album(&c, "a1", &dir, &HashSet::new()).unwrap_err();
+        assert_eq!(err, SourceError::Server("archive invalide".into()), "{bad}");
+        assert_eq!((listing(&dir), listing(root.path())), before, "{bad}");
+        assert!(!root.path().join("evil.flac").exists());
+        // dossier créé par l'appel : supprimé
+        let fresh = root.path().join("New").join("Album");
+        get_album(&c, "a1", &fresh, &HashSet::new()).unwrap_err();
+        assert!(!root.path().join("New").exists(), "{bad}");
+    }
+}
+
+#[test]
+fn dots_inside_a_title_are_not_a_path() {
+    let dl = dl_fakes();
+    dl.cdn.route("GET", "/download/album", |_| {
+        Reply::bytes(
+            "application/zip",
+            zip_of(&[
+                ("beta - First - 01 Wait....flac", b"ONE"),
+                ("beta - First - 02 Two.flac", b"TWO"),
+            ]),
+        )
+    });
+    let c = dl_client(&dl, None);
+    let root = tempfile::tempdir().unwrap();
+    let files = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap();
+    assert_eq!(files[0].1, root.path().join("01 - One.flac"));
+}
+
+#[test]
+fn cancel_mid_zip_restores_dir() {
+    let dl = dl_fakes();
+    let c = dl_client(&dl, None);
+    let root = tempfile::tempdir().unwrap();
+    // dossier existant : le premier titre déjà renommé est retiré
+    std::fs::write(root.path().join("keep.txt"), b"KEEP").unwrap();
+    let before = listing(root.path());
+    let mut n = 0;
+    let err = c
+        .download_album(
+            &rref(&c, "a1"),
+            root.path(),
+            &HashSet::new(),
+            &mut |_, _| {
+                n += 1;
+                n == 1
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err, SourceError::Cancelled);
+    assert!(n >= 2);
+    assert_eq!(listing(root.path()), before);
+    // dossier créé par l'appel : supprimé
+    let dir = root.path().join("New");
+    let mut n = 0;
+    let err = c
+        .download_album(&rref(&c, "a1"), &dir, &HashSet::new(), &mut |_, _| {
+            n += 1;
+            n == 1
+        })
+        .unwrap_err();
+    assert_eq!(err, SourceError::Cancelled);
+    assert!(!dir.exists());
+    assert_eq!(listing(root.path()), before);
+}
+
+#[test]
+fn cancel_during_transfer_reports_per_chunk() {
+    let dl = dl_fakes();
+    let big = vec![7u8; 300 * 1024];
+    let zip = zip_of(&[("beta - First - 01 One.flac", &big)]);
+    let len = zip.len() as u64;
+    dl.cdn.route("GET", "/download/album", move |_| {
+        Reply::bytes("application/zip", zip.clone())
+    });
+    let c = dl_client(&dl, None);
+    let root = tempfile::tempdir().unwrap();
+    let before = listing(root.path());
+    let mut calls = Vec::new();
+    let err = c
+        .download_album(
+            &rref(&c, "a1"),
+            root.path(),
+            &HashSet::new(),
+            &mut |d, t| {
+                calls.push((d, t));
+                calls.len() < 3
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err, SourceError::Cancelled);
+    assert_eq!(calls.len(), 3);
+    assert!(calls
+        .iter()
+        .all(|(d, t)| *d <= 64 * 1024 * 3 && *t == Some(len)));
+    assert_eq!(listing(root.path()), before);
+}
+
+#[test]
+fn missing_format_message() {
+    let dl = dl_fakes();
+    let c = dl_client(&dl, Some("mp3-v0"));
+    let root = tempfile::tempdir().unwrap();
+    let err = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap_err();
+    assert_eq!(err.to_string(), "format MP3 V0 indisponible sur Bandcamp");
+    assert!(listing(root.path()).is_empty());
+}
+
+#[test]
+fn expired_link_message_and_cache_dropped() {
+    let dl = dl_fakes();
+    dl.cdn.route("GET", "/download/album", |_| {
+        Reply::html(r#"<div class="email-reauth-error">expired</div>"#)
+    });
+    let c = dl_client(&dl, None);
+    let root = tempfile::tempdir().unwrap();
+    let err = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Lien Bandcamp expiré : recharge la collection"
+    );
+    assert!(listing(root.path()).is_empty());
+    let posts = |dl: &Dl| {
+        dl.site
+            .requests()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count()
+    };
+    let before = posts(&dl);
+    c.artists().unwrap();
+    assert!(posts(&dl) > before, "la collection est rechargée");
+}
+
+#[test]
+fn bad_file_responses_are_errors_without_urls() {
+    let cases: [(Reply, SourceError); 3] = [
+        (
+            Reply::html("<html>oops</html>"),
+            SourceError::Server("réponse inattendue".into()),
+        ),
+        (
+            Reply::bytes("application/zip", Vec::new()),
+            SourceError::Server("fichier vide".into()),
+        ),
+        (
+            Reply::status(500, "boom"),
+            SourceError::Server("HTTP 500".into()),
+        ),
+    ];
+    for (reply, want) in cases {
+        let dl = dl_fakes();
+        let reply = std::sync::Mutex::new(Some(reply));
+        dl.cdn.route("GET", "/download/album", move |_| {
+            reply
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(Reply::status(404, ""))
+        });
+        let c = dl_client(&dl, None);
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("Album");
+        let err = get_album(&c, "a1", &dir, &HashSet::new()).unwrap_err();
+        assert_eq!(err, want);
+        assert_no_secret(&err);
+        assert!(!dir.exists());
+    }
+    // hôte injoignable : l'erreur ne montre pas l'URL
+    let dl = dl_fakes();
+    dl.site.route("GET", "/dl-a1", |_| {
+        Reply::html(pagedata(
+            501,
+            &format!(r#"{{"flac":{{"url":"http://127.0.0.1:1/download/album?{SECRET_Q}"}}}}"#),
+        ))
+    });
+    let c = dl_client(&dl, None);
+    let root = tempfile::tempdir().unwrap();
+    let err = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap_err();
+    assert!(matches!(err, SourceError::Unreachable(_)), "{err:?}");
+    assert_no_secret(&err);
 }

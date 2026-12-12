@@ -3,6 +3,7 @@
 //! ou un `Debug`.
 
 mod parse;
+mod unzip;
 
 #[cfg(test)]
 mod fake;
@@ -13,8 +14,10 @@ use domain::entities::source::{
 };
 use domain::errors::SourceError;
 use parse::{Item, TrackInfo};
-use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +34,10 @@ const MAX_PAGES: usize = 500;
 
 pub const CHALLENGE: &str = "Bandcamp a bloqué la connexion, réessaie plus tard";
 pub const AUTH: &str = "Session Bandcamp expirée : reconnecte-toi";
+pub const EXPIRED: &str = "Lien Bandcamp expiré : recharge la collection";
+/// Taille des lectures d'un téléchargement : `progress` est appelé au moins à ce rythme.
+const CHUNK: usize = 64 * 1024;
+const REAUTH: &str = "email-reauth-error";
 
 /// (clé Bandcamp, libellé, extension), `flac` d'abord (défaut).
 pub const FORMATS: [(&str, &str, &str); 8] = [
@@ -63,6 +70,8 @@ fn format_ext(key: &str) -> &'static str {
 struct Collection {
     items: Vec<Item>,
     tracks: HashMap<String, Vec<TrackInfo>>,
+    /// Pages de re-téléchargement, par `<sale_item_type><sale_item_id>`.
+    redownload_urls: HashMap<String, String>,
 }
 
 pub struct BandcampClient {
@@ -291,6 +300,7 @@ impl BandcampClient {
                 .ok_or_else(|| SourceError::Server("réponse invalide".into()))?;
             col.items.extend(page.items);
             col.tracks.extend(page.tracklists);
+            col.redownload_urls.extend(page.redownload_urls);
             match page.last_token {
                 Some(next) if page.raw_count > 0 && next != token => token = next,
                 _ => break,
@@ -388,6 +398,182 @@ impl BandcampClient {
         }
         Ok((item, tracks))
     }
+
+    /// Lien expiré : la collection (et ses liens) sera relue au prochain accès.
+    fn expired(&self) -> SourceError {
+        *self.collection.lock().unwrap() = None;
+        plain(EXPIRED)
+    }
+
+    /// Réponse portant le fichier d'un achat : page de re-téléchargement, lien du format,
+    /// statdownload, puis le fichier. Aucune URL n'apparaît dans les erreurs.
+    fn file_response(&self, item: &Item) -> Result<ureq::Response, SourceError> {
+        let page_url = self
+            .with_collection(|c| c.redownload_urls.get(&item.key).cloned())?
+            .ok_or(SourceError::NotFound)?;
+        let html = self.get_text(&page_url)?;
+        if html.contains(REAUTH) {
+            return Err(self.expired());
+        }
+        let urls = parse::download_urls(&html, item.item_id).ok_or(SourceError::NotFound)?;
+        let url = urls.get(&self.format).ok_or_else(|| {
+            plain(&format!(
+                "format {} indisponible sur Bandcamp",
+                format_label(&self.format)
+            ))
+        })?;
+        let file_url = if url.contains("/download/") {
+            let stat = self.get_text(&url.replacen("/download/", "/statdownload/", 1))?;
+            match parse::stat(&stat) {
+                parse::Stat::Ok => url.clone(),
+                parse::Stat::Url(u) => u,
+                parse::Stat::Unknown => {
+                    return Err(SourceError::Server("réponse inattendue".into()))
+                }
+            }
+        } else {
+            url.clone()
+        };
+        let resp = self.send("GET", &file_url, None)?;
+        if resp.content_type() == "text/html" {
+            let mut text = String::new();
+            let _ = resp
+                .into_reader()
+                .take(1024 * 1024)
+                .read_to_string(&mut text);
+            return Err(if text.contains(REAUTH) {
+                self.expired()
+            } else if parse::is_challenge(&text) {
+                plain(CHALLENGE)
+            } else {
+                SourceError::Server("réponse inattendue".into())
+            });
+        }
+        Ok(resp)
+    }
+
+    fn file_ext(&self, resp: &ureq::Response) -> String {
+        resp.header("Content-Disposition")
+            .and_then(parse::disposition_ext)
+            .unwrap_or_else(|| format_ext(&self.format).to_string())
+    }
+
+    /// Titre acheté seul : écrit en direct dans `dir/<Titre>.<ext>.part`, puis renommé.
+    fn land_single(
+        &self,
+        item: &Item,
+        dir: &Path,
+        progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
+    ) -> Result<Vec<(RemoteRef, PathBuf)>, SourceError> {
+        let resp = self.file_response(item)?;
+        let ext = self.file_ext(&resp);
+        let mut rollback = unzip::Rollback::prepare(dir)?;
+        let target = unzip::free_name(dir, &application::offline_path::sanitize(&item.title), &ext);
+        let part = unzip::part_of(&target);
+        rollback.track(&part);
+        let mut out = BufWriter::new(File::create(&part).map_err(unzip::io)?);
+        copy_progress(resp, &mut out, progress)?;
+        out.flush().map_err(unzip::io)?;
+        drop(out);
+        unzip::rename_into(&part, &target, &mut rollback)?;
+        rollback.commit();
+        Ok(vec![(self.rref(item.key.clone()), target)])
+    }
+
+    /// Album : l'archive passe par `dir/.bandcamp-<item>.zip.part`, puis est extraite.
+    fn land_album(
+        &self,
+        item: &Item,
+        tracks: &[TrackInfo],
+        dir: &Path,
+        skip: &HashSet<RemoteRef>,
+        progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
+    ) -> Result<Vec<(RemoteRef, PathBuf)>, SourceError> {
+        let resp = self.file_response(item)?;
+        let ext = self.file_ext(&resp);
+        let mut rollback = unzip::Rollback::prepare(dir)?;
+        let tmp = unzip::part_of(&unzip::free_name(
+            dir,
+            &format!(".bandcamp-{}", item.key),
+            "zip",
+        ));
+        rollback.track(&tmp);
+        let mut out = BufWriter::new(File::create(&tmp).map_err(unzip::io)?);
+        let (done, total) = {
+            let mut last = (0, None);
+            copy_progress(resp, &mut out, &mut |d, t| {
+                last = (d, t);
+                progress(d, t)
+            })?;
+            last
+        };
+        out.flush().map_err(unzip::io)?;
+        drop(out);
+        let mut magic = [0u8; 4];
+        let is_zip = File::open(&tmp)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok()
+            && magic == *b"PK\x03\x04";
+        let skipped = |n: u32| skip.contains(&self.rref(format!("{}#{n}", item.key)));
+        let landed = if is_zip {
+            let mut tick = || progress(done, total);
+            unzip::extract(&tmp, dir, tracks, &skipped, &mut rollback, &mut tick)?
+        } else if let [only] = tracks {
+            // album d'un seul titre servi sans archive
+            if skipped(only.number) {
+                Vec::new()
+            } else {
+                let stem = format!(
+                    "{:02} - {}",
+                    only.number,
+                    application::offline_path::sanitize(&only.title)
+                );
+                let target = unzip::free_name(dir, &stem, &ext);
+                unzip::rename_into(&tmp, &target, &mut rollback)?;
+                vec![(only.number, target)]
+            }
+        } else {
+            return Err(SourceError::Server("archive invalide".into()));
+        };
+        let _ = std::fs::remove_file(&tmp);
+        rollback.commit();
+        Ok(landed
+            .into_iter()
+            .map(|(n, p)| (self.rref(format!("{}#{n}", item.key)), p))
+            .collect())
+    }
+}
+
+/// Recopie `resp` dans `out` par blocs de 64 Kio ; `progress` reçoit (octets reçus,
+/// `Content-Length`) après chaque bloc. Un corps vide est une erreur.
+fn copy_progress(
+    resp: ureq::Response,
+    out: &mut dyn Write,
+    progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
+) -> Result<u64, SourceError> {
+    let total = resp
+        .header("Content-Length")
+        .and_then(|v| v.trim().parse().ok());
+    let mut reader = resp.into_reader();
+    let mut buf = vec![0; CHUNK];
+    let mut done = 0u64;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(SourceError::Unreachable(read_detail(e.kind()).into())),
+        };
+        out.write_all(&buf[..n]).map_err(unzip::io)?;
+        done += n as u64;
+        if !progress(done, total) {
+            return Err(SourceError::Cancelled);
+        }
+    }
+    if done == 0 {
+        return Err(SourceError::Server("fichier vide".into()));
+    }
+    Ok(done)
 }
 
 /// `a123#4` → (`a123`, Some(4)) ; `a123` → (`a123`, None).
@@ -500,13 +686,41 @@ impl MusicSourcePort for BandcampClient {
         Ok(bytes)
     }
 
+    /// Seuls les titres achetés seuls (`t…`) se téléchargent un par un.
     fn download(
         &self,
-        _track: &RemoteRef,
-        _out: &mut dyn Write,
-        _progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
+        track: &RemoteRef,
+        out: &mut dyn Write,
+        progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
     ) -> Result<(), SourceError> {
-        Err(SourceError::NotFound)
+        if track.item.contains('#') {
+            return Err(SourceError::NotFound);
+        }
+        let key = track.item.as_str();
+        let item = self
+            .with_collection(|c| c.items.iter().find(|i| i.key == key).cloned())?
+            .filter(|i| i.single)
+            .ok_or(SourceError::NotFound)?;
+        let resp = self.file_response(&item)?;
+        copy_progress(resp, out, progress).map(|_| ())
+    }
+
+    fn download_album(
+        &self,
+        album: &RemoteRef,
+        dir: &Path,
+        skip: &HashSet<RemoteRef>,
+        progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
+    ) -> Result<Vec<(RemoteRef, PathBuf)>, SourceError> {
+        let (key, _) = split_item(&album.item);
+        let (item, tracks) = self.tracks_of(key)?;
+        if item.single {
+            if skip.contains(&self.rref(item.key.clone())) {
+                return Ok(Vec::new());
+            }
+            return self.land_single(&item, dir, progress);
+        }
+        self.land_album(&item, &tracks, dir, skip, progress)
     }
 
     fn whole_albums(&self) -> bool {

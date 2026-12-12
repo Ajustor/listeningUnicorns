@@ -102,6 +102,8 @@ pub(super) fn album_page_tracks(html: &str) -> Option<Vec<TrackInfo>> {
 pub(super) struct Item {
     /// `<sale_item_type><sale_item_id>`, ex. `a123`.
     pub key: String,
+    /// `item_id` Bandcamp (album ou titre), celui de `digital_items`.
+    pub item_id: Option<u64>,
     pub band: String,
     pub title: String,
     pub art_id: Option<u64>,
@@ -121,6 +123,7 @@ struct RawItem {
     #[serde(default)]
     sale_item_type: String,
     sale_item_id: Option<u64>,
+    item_id: Option<u64>,
     item_art_id: Option<u64>,
     item_url: Option<String>,
     #[serde(default)]
@@ -138,6 +141,8 @@ pub(super) struct Page {
     pub last_token: Option<String>,
     pub items: Vec<Item>,
     pub tracklists: HashMap<String, Vec<TrackInfo>>,
+    /// Pages de re-téléchargement, par `<sale_item_type><sale_item_id>`.
+    pub redownload_urls: HashMap<String, String>,
 }
 
 pub(super) fn parse_page(json: &str) -> Option<Page> {
@@ -160,6 +165,7 @@ pub(super) fn parse_page(json: &str) -> Option<Page> {
         .map(|i| Item {
             key: format!("{}{}", i.sale_item_type, i.sale_item_id.unwrap_or_default()),
             single: i.sale_item_type.starts_with('t'),
+            item_id: i.item_id,
             band: i.band_name,
             title: i.item_title,
             art_id: i.item_art_id,
@@ -175,10 +181,80 @@ pub(super) fn parse_page(json: &str) -> Option<Page> {
                 .collect()
         })
         .unwrap_or_default();
+    let redownload_urls = v["redownload_urls"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, u)| Some((k.clone(), u.as_str()?.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
     Some(Page {
         raw_count,
         last_token,
         items,
         tracklists,
+        redownload_urls,
     })
+}
+
+/// Liens de téléchargement (clé de format → URL) de l'achat `item_id`, lus dans
+/// `pagedata` → `digital_items` de la page de re-téléchargement. `None` si l'achat
+/// n'y figure pas.
+pub(super) fn download_urls(html: &str, item_id: Option<u64>) -> Option<HashMap<String, String>> {
+    let page = blob(html, "pagedata")?;
+    let items = page["digital_items"].as_array()?;
+    let entry = match item_id {
+        Some(id) => items.iter().find(|i| i["item_id"].as_u64() == Some(id)),
+        None if items.len() == 1 => items.first(),
+        None => None,
+    }?;
+    Some(
+        entry["downloads"]
+            .as_object()?
+            .iter()
+            .filter_map(|(k, d)| Some((k.clone(), d["url"].as_str()?.to_string())))
+            .collect(),
+    )
+}
+
+/// Réponse de statdownload.
+#[derive(Debug, PartialEq)]
+pub(super) enum Stat {
+    /// Le lien d'origine est prêt.
+    Ok,
+    /// Lien de remplacement (`"download_url"`).
+    Url(String),
+    Unknown,
+}
+
+pub(super) fn stat(body: &str) -> Stat {
+    let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains(r#""result":"ok""#) || compact.contains("result:'ok'") {
+        return Stat::Ok;
+    }
+    let url = body.find(r#""download_url""#).and_then(|at| {
+        let rest = body[at + 14..].trim_start().strip_prefix(':')?.trim_start();
+        serde_json::Deserializer::from_str(rest)
+            .into_iter::<String>()
+            .next()?
+            .ok()
+    });
+    match url {
+        Some(u) if !u.is_empty() => Stat::Url(u),
+        _ => Stat::Unknown,
+    }
+}
+
+/// Extension (minuscules) du nom de fichier de `Content-Disposition`.
+pub(super) fn disposition_ext(header: &str) -> Option<String> {
+    let name = header.split(';').map(str::trim).find_map(|p| {
+        p.strip_prefix("filename*=")
+            .map(|v| v.rsplit("''").next().unwrap_or(v))
+            .or_else(|| p.strip_prefix("filename="))
+    })?;
+    let (_, ext) = name.trim_matches('"').rsplit_once('.')?;
+    let ext = ext.to_ascii_lowercase();
+    let ok = !ext.is_empty() && ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric());
+    ok.then_some(ext)
 }
