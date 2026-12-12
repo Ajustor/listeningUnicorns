@@ -2,7 +2,7 @@
 //! "now playing" sheet.
 
 use domain::entities::player_state::RepeatMode;
-use rune::{Color, Cx, Drag, El, Phase, Transition, Tx, col, el, row, text};
+use rune::{Color, Cx, Drag, El, Phase, Transition, Tx, col, el, icon, row, text};
 
 use super::theme::{BOUNCY, Palette, SMOOTH, SNAPPY, font};
 use super::widgets::{artwork, icon_button, play_button, slider};
@@ -158,12 +158,17 @@ pub fn bar(s: &App, cx: &mut Cx<App>, p: &Palette) -> El {
         .layout_size("bar/seek-wrap")
         .map(|[w, _]| w)
         .unwrap_or(400.0);
-    let (title, artist) = match cur {
-        Some(t) => (s.tracks[t].title.clone(), s.tracks[t].artist.clone()),
-        None => (
+    let (title, artist) = match (cur, &s.player.external) {
+        (Some(t), _) => (s.tracks[t].title.clone(), s.tracks[t].artist.clone()),
+        (None, Some((title, artist))) => (title.clone(), artist.clone()),
+        (None, None) => (
             "Rien en lecture".to_string(),
             "Choisis un titre pour commencer".to_string(),
         ),
+    };
+    let (artist, artist_color) = match super::cast::target(s) {
+        Some(on) => (on, p.accent),
+        None => (artist, p.dim),
     };
     let left = row()
         .key("bar/left")
@@ -189,7 +194,12 @@ pub fn bar(s: &App, cx: &mut Cx<App>, p: &Palette) -> El {
                 .min_w(0.0)
                 .gap(3.0)
                 .child(text(title).font(font::BODY).color(p.text).truncate())
-                .child(text(artist).font(font::SMALL).color(p.dim).truncate()),
+                .child(
+                    text(artist)
+                        .font(font::SMALL)
+                        .color(artist_color)
+                        .truncate(),
+                ),
         );
     let center = col()
         .key("bar/center")
@@ -227,6 +237,7 @@ pub fn bar(s: &App, cx: &mut Cx<App>, p: &Palette) -> El {
         .gap(6.0)
         .center_y()
         .justify_end()
+        .child(super::cast::open_button(s, p, "bar/cast", 18.0))
         .child(icon_button(
             "bar/queue",
             &icons::QUEUE,
@@ -310,12 +321,13 @@ pub fn mini(s: &App, cx: &mut Cx<App>, p: &Palette) -> El {
                         .color(p.text)
                         .truncate(),
                 )
-                .child(
-                    text(tr.artist.clone())
+                .child(match super::cast::target(s) {
+                    Some(on) => text(on).font(font::SMALL).color(p.accent).truncate(),
+                    None => text(tr.artist.clone())
                         .font(font::SMALL)
                         .color(p.dim)
                         .truncate(),
-                ),
+                }),
         )
         .child(icon_button(
             "mini/play",
@@ -477,8 +489,15 @@ pub fn now_playing(s: &App, cx: &mut Cx<App>, p: &Palette, w: f32, h: f32, safe:
             "Fermer",
             |s: &mut App| s.now_playing = false,
         ))
-        .child(text("EN LECTURE").font(font::NAV).color(p.dim))
-        .child(el().size(48.0, 48.0));
+        .child(match super::cast::target(s) {
+            Some(on) => row()
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::CAST, 14.0).color(p.accent))
+                .child(text(on).font(font::BODY).color(p.accent)),
+            None => row().child(text("EN LECTURE").font(font::NAV).color(p.dim)),
+        })
+        .child(super::cast::open_button(s, p, "cast/open", 22.0));
 
     let main: El = if s.show_queue && !wide {
         col()

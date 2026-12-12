@@ -2040,7 +2040,11 @@ mod cast {
 
     impl Device {
         fn new(name: &str, tracks: Vec<Track>) -> Device {
-            let config = super::config_dir();
+            Device::new_in(super::config_dir(), name, tracks)
+        }
+
+        /// A device on this configuration folder (prepared by the caller).
+        fn new_in(config: PathBuf, name: &str, tracks: Vec<Track>) -> Device {
             std::fs::create_dir_all(&config).unwrap();
             let repo: Arc<RwLock<dyn TrackRepository>> =
                 Arc::new(RwLock::new(InMemoryTrackRepository::new()));
@@ -2433,5 +2437,206 @@ mod cast {
             m,
             Msg::CastSkipped(_)
         )));
+    }
+
+    // ── Interface ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn trusted_devices_can_be_removed() {
+        use infrastructure::persistence::cast_store::TrustStore;
+        let config = super::config_dir();
+        let trusted = config.join("cast-trusted.json");
+        let mut t = TrustStore::load(trusted.clone());
+        t.insert("pixel".into(), "Pixel 8".into(), "jeton-a".into());
+        t.insert("tablette".into(), "Tablette".into(), "jeton-b".into());
+        t.save().unwrap();
+        let d = Device::new_in(config, "Salon", Vec::new());
+
+        let mut rt = super::runtime((1200.0, 1800.0));
+        rt.state.view = crate::state::View::Settings;
+        rt.state.cast = Some(d.hub);
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("settings/trusted/pixel/remove").is_some());
+        super::tap(&mut rt, "settings/trusted/tablette/remove");
+
+        let ids: Vec<_> = rt
+            .state
+            .trusted_devices()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(ids, ["pixel"]);
+        let saved: Vec<_> = TrustStore::load(trusted)
+            .list()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert_eq!(saved, ["pixel"], "the removal is saved");
+        assert!(rt.find("settings/trusted/tablette/remove").is_none());
+        assert!(rt.find("settings/trusted/pixel/remove").is_some());
+    }
+}
+
+/// The « Diffuser sur… » sheet, the pairing question and the banner.
+mod cast_ui {
+    use domain::entities::cast::{CAST_PROTO, CastDevice};
+    use rune::Runtime;
+
+    use super::{runtime, tap};
+    use crate::cast::PairAsk;
+    use crate::state::App;
+
+    fn device(id: &str, name: &str, proto: u32) -> CastDevice {
+        CastDevice {
+            id: id.into(),
+            name: name.into(),
+            host: "192.168.1.20".into(),
+            port: 4242,
+            proto,
+        }
+    }
+
+    /// The texts on screen.
+    fn texts(rt: &Runtime<App>) -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .collect()
+    }
+
+    /// Redraws, then lets the entering panels finish sliding in.
+    fn settle(rt: &mut Runtime<App>) {
+        rt.invalidate();
+        rt.frame(0.0);
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn y(rt: &Runtime<App>, key: &str) -> f32 {
+        rt.find(key)
+            .unwrap_or_else(|| panic!("{key} is on screen"))
+            .1
+    }
+
+    /// A phone with the full player open.
+    fn playing() -> Runtime<App> {
+        let mut rt = runtime((390.0, 844.0));
+        // The files do not exist: the player is shown as if it played.
+        rt.state.player.current = Some(rt.state.tracks[0].id.clone());
+        rt.state.player.status = domain::entities::player_state::PlaybackStatus::Playing;
+        rt.state.now_playing = true;
+        settle(&mut rt);
+        rt
+    }
+
+    #[test]
+    fn cast_button_opens_device_sheet_with_this_device_first() {
+        let mut rt = playing();
+        rt.state.demo_devices = vec![
+            device("salon", "Salon", CAST_PROTO),
+            device("vieux", "Vieux PC", CAST_PROTO + 1),
+        ];
+        assert!(rt.find("cast/sheet").is_none());
+        tap(&mut rt, "cast/open");
+        assert!(rt.state.cast_sheet);
+        assert!(rt.find("cast/sheet").is_some());
+        let here = y(&rt, "cast/here");
+        assert!(
+            here < y(&rt, "cast/device/salon"),
+            "this device comes first"
+        );
+        assert!(here < y(&rt, "cast/device/vieux"));
+        let shown = texts(&rt);
+        assert!(shown.iter().any(|t| t == "Cet appareil"), "{shown:?}");
+        assert!(shown.iter().any(|t| t == "Salon"));
+        // A device on another version is listed, greyed, and does nothing.
+        assert!(
+            shown.iter().any(|t| t == "Mise à jour nécessaire"),
+            "{shown:?}"
+        );
+        tap(&mut rt, "cast/device/vieux");
+        assert!(
+            rt.state.cast_sheet,
+            "an incompatible device cannot be chosen"
+        );
+        tap(&mut rt, "cast/here");
+        assert!(!rt.state.cast_sheet);
+    }
+
+    #[test]
+    fn empty_device_list_explains_why() {
+        let mut rt = playing();
+        tap(&mut rt, "cast/open");
+        assert!(rt.find("cast/here").is_some());
+        let shown = texts(&rt);
+        assert!(
+            shown
+                .iter()
+                .any(|t| t.starts_with("Aucun appareil trouvé") && t.contains("même Wi-Fi")),
+            "{shown:?}"
+        );
+        assert!(shown.iter().any(|t| t == "Recherche…"), "{shown:?}");
+    }
+
+    #[test]
+    fn pair_sheet_accept_answers_true() {
+        let mut rt = runtime((390.0, 844.0));
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        rt.state.pair_ask = Some(PairAsk {
+            id: "pixel".into(),
+            name: "Pixel 8".into(),
+            reply,
+        });
+        settle(&mut rt);
+        assert!(rt.find("cast/pair/refuse").is_some());
+        let shown = texts(&rt);
+        assert!(
+            shown.iter().any(|t| t == "Accepter « Pixel 8 » ?"),
+            "{shown:?}"
+        );
+        tap(&mut rt, "cast/pair/accept");
+        assert_eq!(answer.try_recv(), Ok(true));
+        assert!(rt.state.pair_ask.is_none());
+        assert!(rt.find("cast/pair/accept").is_none());
+    }
+
+    #[test]
+    fn pair_sheet_refuse_answers_false() {
+        let mut rt = runtime((1200.0, 800.0));
+        let (reply, answer) = std::sync::mpsc::sync_channel(1);
+        rt.state.pair_ask = Some(PairAsk {
+            id: "pixel".into(),
+            name: "Pixel 8".into(),
+            reply,
+        });
+        settle(&mut rt);
+        tap(&mut rt, "cast/pair/refuse");
+        assert_eq!(answer.try_recv(), Ok(false));
+        assert!(rt.state.pair_ask.is_none());
+    }
+
+    #[test]
+    fn casting_shows_target_and_receiving_shows_banner() {
+        let mut rt = playing();
+        rt.state.casting_to = Some("Salon".into());
+        settle(&mut rt);
+        assert!(texts(&rt).iter().any(|t| t == "Sur Salon"));
+        rt.state.now_playing = false;
+        settle(&mut rt);
+        assert!(
+            texts(&rt).iter().any(|t| t == "Sur Salon"),
+            "the mini player too"
+        );
+
+        rt.state.casting_to = None;
+        rt.state.receiving_from = Some("Pixel 8".into());
+        settle(&mut rt);
+        assert!(texts(&rt).iter().any(|t| t == "Diffusé depuis Pixel 8"));
+        tap(&mut rt, "cast/stop");
+        assert!(rt.state.receiving_from.is_none());
+        assert!(rt.find("cast/stop").is_none());
     }
 }

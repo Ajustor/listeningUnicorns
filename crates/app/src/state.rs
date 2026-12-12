@@ -363,6 +363,8 @@ pub struct PlayerSnap {
     pub repeat: RepeatMode,
     pub queue: Vec<TrackId>,
     pub queue_index: Option<usize>,
+    /// Title and artist of a track cast here (not in the library).
+    pub external: Option<(String, String)>,
 }
 
 impl PlayerSnap {
@@ -379,6 +381,7 @@ impl PlayerSnap {
             repeat: s.repeat,
             queue: p.queue().tracks().to_vec(),
             queue_index: p.queue().current_index(),
+            external: p.external().map(|t| (t.title.clone(), t.artist.clone())),
         }
     }
 
@@ -738,6 +741,10 @@ pub struct App {
     pub receiving_from: Option<String>,
     /// A device waiting to be accepted.
     pub pair_ask: Option<PairAsk>,
+    /// The device cast to that has not accepted yet (its name).
+    pub cast_waiting: Option<String>,
+    /// Devices listed without a hub (previews and tests).
+    pub demo_devices: Vec<CastDevice>,
     /// The configuration folder, if there is one.
     config_dir: Option<PathBuf>,
 }
@@ -852,6 +859,8 @@ impl App {
             casting_to: None,
             receiving_from: None,
             pair_ask: None,
+            cast_waiting: None,
+            demo_devices: Vec::new(),
             config_dir,
         }
     }
@@ -1123,7 +1132,10 @@ impl App {
 
     /// The devices the « Diffuser sur… » sheet lists.
     pub fn cast_devices(&self) -> Vec<CastDevice> {
-        self.cast.as_ref().map(CastHub::devices).unwrap_or_default()
+        match &self.cast {
+            Some(hub) => hub.devices(),
+            None => self.demo_devices.clone(),
+        }
     }
 
     /// Moves playback onto `device` (the answer comes as a message).
@@ -2015,6 +2027,30 @@ impl App {
     }
 
     /// Preview scene: a few downloads in flight, the panel open.
+    /// Previews: the « Diffuser sur… » sheet with two devices found, one of
+    /// them on another version.
+    pub fn demo_cast(&mut self) {
+        let device = |id: &str, name: &str, proto| CastDevice {
+            id: id.into(),
+            name: name.into(),
+            host: "192.168.1.20".into(),
+            port: 4242,
+            proto,
+        };
+        self.demo_devices = vec![
+            device("salon", "Salon", domain::entities::cast::CAST_PROTO),
+            device("bureau", "Bureau", domain::entities::cast::CAST_PROTO + 1),
+        ];
+        self.now_playing = true;
+        self.cast_sheet = true;
+    }
+
+    /// Previews: a device asks to cast here.
+    pub fn demo_pair(&mut self) {
+        let (reply, _) = std::sync::mpsc::sync_channel(1);
+        self.pair_ask = Some(PairAsk { id: "pixel".into(), name: "Pixel 8".into(), reply });
+    }
+
     pub fn demo_downloads(&mut self) {
         let rows = [
             (
@@ -2646,13 +2682,20 @@ fn drain_messages(s: &mut App) -> bool {
                 Err(e) => s.toast(format!("Téléchargement impossible : {e}")),
             },
             Msg::OfflineReady(root, source, tracks) => s.queue_tracks(&root, source, tracks),
-            Msg::CastWaiting(name) => s.toast(format!("En attente d'acceptation sur {name}…")),
+            Msg::CastWaiting(name) => {
+                s.toast(format!("En attente d'acceptation sur {name}…"));
+                s.cast_waiting = Some(name);
+            }
             Msg::CastStarted(name) => {
+                s.cast_waiting = None;
                 s.cast_sheet = false;
                 s.casting_to = Some(name);
                 s.refresh();
             }
-            Msg::CastFailed(reason) => s.toast(reason),
+            Msg::CastFailed(reason) => {
+                s.cast_waiting = None;
+                s.toast(reason);
+            }
             Msg::CastLost(name) => {
                 s.casting_to = None;
                 s.toast(format!("Connexion perdue avec {name}"));
@@ -2840,6 +2883,11 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
     if s.scanning {
         tx.wake_after(Duration::from_millis(300));
+    }
+    // The devices found come and go: the open sheet follows them.
+    if s.cast_sheet {
+        changed = true;
+        tx.wake_after(Duration::from_secs(1));
     }
     changed
 }
@@ -3052,6 +3100,7 @@ pub fn demo_scene(s: &mut App) {
             repeat: RepeatMode::All,
             queue: list.iter().map(|&i| s.tracks[i].id.clone()).collect(),
             queue_index: Some(1),
+            external: None,
         };
         s.eq_phase = 3;
         s.request_current_cover();

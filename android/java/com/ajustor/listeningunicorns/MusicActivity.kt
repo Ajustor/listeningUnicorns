@@ -13,6 +13,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -62,6 +63,12 @@ class MusicActivity : RuneActivity() {
         super.onResume()
         report() // the permission may have changed in the system settings
         reportVolume()
+        nativeForeground(true)
+    }
+
+    override fun onPause() {
+        nativeForeground(false)
+        super.onPause()
     }
 
     override fun onRequestPermissionsResult(
@@ -98,6 +105,33 @@ class MusicActivity : RuneActivity() {
                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
                     .setData(Uri.fromParts("package", packageName, null)),
             )
+        }
+    }
+
+    // ── Cast ─────────────────────────────────────────────────────────────────
+
+    /** Called from Rust: the name the other devices see. */
+    fun deviceName(): String =
+        Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
+            ?.takeIf { it.isNotBlank() } ?: Build.MODEL
+
+    private val multicastLock by lazy {
+        (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager)
+            .createMulticastLock("listeningUnicorns:cast")
+            .apply { setReferenceCounted(false) }
+    }
+
+    /** Called from Rust, on any thread: lets mDNS packets reach the app. */
+    @Synchronized
+    fun setMulticast(on: Boolean) {
+        try {
+            if (on && !multicastLock.isHeld) {
+                multicastLock.acquire()
+            } else if (!on && multicastLock.isHeld) {
+                multicastLock.release()
+            }
+        } catch (_: RuntimeException) {
+            // No Wi-Fi service: discovery simply finds nothing.
         }
     }
 
@@ -326,6 +360,7 @@ class MusicActivity : RuneActivity() {
 
     override fun onDestroy() {
         contentResolver.unregisterContentObserver(volumeObserver)
+        if (isFinishing) setMulticast(false)
         releaseAudio()
         super.onDestroy()
         // Closed (not rotated or recreated): stop everything.
@@ -345,6 +380,8 @@ class MusicActivity : RuneActivity() {
     private external fun nativeAudioFocus(change: Int)
 
     private external fun nativeVolume(level: Float)
+
+    private external fun nativeForeground(on: Boolean)
 
     companion object {
         private const val REQUEST = 0x4d50

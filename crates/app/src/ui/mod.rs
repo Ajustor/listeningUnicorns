@@ -3,6 +3,7 @@
 //! depending on the window width.
 
 pub mod album_artist;
+pub mod cast;
 pub mod downloads;
 pub mod folders;
 pub mod library;
@@ -42,6 +43,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
                     .child(nav::sidebar(s, &p))
                     .child(content),
             )
+            .child(cast::banner(s, &p).unwrap_or_else(el))
             .child(player::bar(s, cx, &p))
     } else {
         col()
@@ -52,6 +54,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             .pl(left)
             .pr(right)
             .child(content)
+            .child(cast::banner(s, &p).unwrap_or_else(el))
             .child(
                 row()
                     .key("shell/dock")
@@ -66,6 +69,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let mut root = el().key("root").w_full().h_full().fill(p.bg).child(body);
     if s.now_playing {
         root = root.child(player::now_playing(s, cx, &p, w, h, safe));
+    }
+    if let Some(sheet) = cast::sheet(s, &p, w, h, safe) {
+        root = root.child(sheet);
     }
     if s.show_downloads {
         root = root.child(downloads::panel(s, &p, w, h, safe));
@@ -83,6 +89,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         && let Some(sheet) = album_artist::sheet(s, sheet, &p, w, h, safe)
     {
         root = root.child(sheet);
+    }
+    if let Some(d) = cast::pair_dialog(s, &p, w, h) {
+        root = root.child(d);
     }
     if let Some(banner) = update::banner(s, &p, w, top, wide) {
         root = root.child(banner);
@@ -117,6 +126,14 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
 
 /// Window-wide keyboard shortcuts (ignored while typing in a field).
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.pair_ask.is_some() && ev.key == Key::Escape {
+        s.answer_pair(false);
+        return true;
+    }
+    if s.cast_sheet && ev.key == Key::Escape {
+        s.close_cast_sheet();
+        return true;
+    }
     if s.show_downloads && ev.key == Key::Escape {
         s.show_downloads = false;
         return true;

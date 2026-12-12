@@ -80,15 +80,51 @@ pub fn is_foreground() -> bool {
     FOREGROUND.load(Ordering::Acquire)
 }
 
-/// The name this device shows to the others: the machine's name.
+/// Android reports whether the activity is on screen.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn set_foreground(on: bool) {
+    FOREGROUND.store(on, Ordering::Release);
+}
+
+/// Whether the cast wants multicast (mDNS) to reach the app.
+static MULTICAST: AtomicBool = AtomicBool::new(false);
+
+/// Lets multicast packets (mDNS discovery) reach the app: Android filters
+/// them unless a `WifiManager.MulticastLock` is held. Nothing elsewhere.
+pub fn set_multicast(on: bool) {
+    MULTICAST.store(on, Ordering::Release);
+    #[cfg(target_os = "android")]
+    android::call_bool("setMulticast", on);
+}
+
+/// The name this device shows to the others: the device's name on Android,
+/// the machine's name elsewhere.
 pub fn device_name() -> String {
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .ok()
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "listeningUnicorns".into())
+    #[cfg(target_os = "android")]
+    {
+        // The activity may not be attached yet: the model's name then.
+        android::call_string("deviceName")
+            .or_else(|| {
+                std::process::Command::new("/system/bin/getprop")
+                    .arg("ro.product.model")
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            })
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Android".into())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .ok()
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "listeningUnicorns".into())
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -397,6 +433,26 @@ mod android {
         super::set_access(granted != 0);
     }
 
+    /// `onResume` / `onPause`. Back on screen, the multicast lock is taken
+    /// again if the cast wants it (an earlier call may have come before the
+    /// activity was attached).
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_ajustor_listeningunicorns_MusicActivity_nativeForeground(
+        mut env: JNIEnv,
+        this: JObject,
+        on: jboolean,
+    ) {
+        super::set_foreground(on != 0);
+        if on != 0 && super::MULTICAST.load(std::sync::atomic::Ordering::Acquire) {
+            let ok = env
+                .call_method(&this, "setMulticast", "(Z)V", &[JValue::Bool(1)])
+                .is_ok();
+            if !ok {
+                let _ = env.exception_clear();
+            }
+        }
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_ajustor_listeningunicorns_MusicActivity_nativeAudioFocus(
         _env: JNIEnv,
@@ -511,6 +567,11 @@ mod android {
     /// Calls a `(F)V` method of the running MusicActivity.
     pub fn call_float(method: &str, value: f32) -> bool {
         call_with(method, "(F)V", &[jni::objects::JValue::Float(value)])
+    }
+
+    /// Calls a `(Z)V` method of the running MusicActivity.
+    pub fn call_bool(method: &str, value: bool) -> bool {
+        call_with(method, "(Z)V", &[JValue::Bool(value as jboolean)])
     }
 
     /// Calls a `(Ljava/lang/String;)V` method of the running MusicActivity.

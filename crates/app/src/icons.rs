@@ -133,3 +133,13 @@ icon!(
     "download",
     r#"<path d="M12 4v10m0 0l-4-4m4 4l4-4M5 19h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
 );
+icon!(
+    CAST,
+    "cast",
+    r#"<path d="M3.5 8.5V6.5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M3.5 12.5a7 7 0 0 1 7 7M3.5 16a3.5 3.5 0 0 1 3.5 3.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="3.9" cy="19.1" r="1.2" fill="currentColor"/>"#
+);
+icon!(
+    SPEAKER,
+    "speaker",
+    r#"<rect x="6" y="3" width="12" height="18" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="14.5" r="3" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="7.5" r="1.1" fill="currentColor"/>"#
+);

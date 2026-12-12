@@ -149,6 +149,14 @@ pub fn spec() -> AppSpec<state::App> {
                 s.go(state::View::Album(0));
                 s.open_album_artist_sheet(0);
             }),
+            ("cast", |s| {
+                state::demo_scene(s);
+                s.demo_cast();
+            }),
+            ("pair", |s| {
+                state::demo_scene(s);
+                s.demo_pair();
+            }),
             ("access", |s| {
                 s.demo = true;
                 s.loaded = true;

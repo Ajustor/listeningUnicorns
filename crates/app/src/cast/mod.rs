@@ -139,7 +139,13 @@ impl CastHub {
                     .map(|a| a.data)
             }),
         };
-        Self::start_with(config_dir, default_name, tx, ctx, CastOptions::default())
+        // Android: multicast (mDNS) reaches the app only under a lock.
+        platform::set_multicast(true);
+        let hub = Self::start_with(config_dir, default_name, tx, ctx, CastOptions::default());
+        if hub.is_none() {
+            platform::set_multicast(false);
+        }
+        hub
     }
 
     pub(crate) fn start_with(
@@ -278,6 +284,7 @@ impl Drop for CastHub {
     fn drop(&mut self) {
         if let Some(d) = self.discovery.take() {
             d.stop();
+            platform::set_multicast(false);
         }
         if let Some(c) = lock(&self.inner.casting).take() {
             c.out.remote.shutdown();
