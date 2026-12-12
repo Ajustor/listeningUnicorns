@@ -9,6 +9,8 @@ on:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -42,6 +44,24 @@ jobs:
         with:
           name: ${{ matrix.asset }}
           path: out/${{ matrix.asset }}
+      # Windows : un installateur .msi en plus de l'exe (que la mise à jour
+      # automatique continue de télécharger).
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' crates/app/Cargo.toml | cut -d'"' -f2)
+          dotnet tool install --global wix --version 5.0.2
+          wix build -arch x64 \
+            -d Version="$version" \
+            -d ExePath="target/release/${{ matrix.bin }}" \
+            -d IconPath="assets/icon.ico" \
+            -o out/listening-unicorns-windows-x86_64.msi \
+            packaging/windows/listening-unicorns.wxs
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: listening-unicorns-windows-x86_64.msi
+          path: out/listening-unicorns-windows-x86_64.msi
 
   android:
     name: listening-unicorns-android-arm64.apk
@@ -79,8 +99,13 @@ jobs:
 
   publish:
     needs: [desktop, android]
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
+      - id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           path: assets
@@ -89,3 +114,12 @@ jobs:
         with:
           files: assets/*
           generate_release_notes: true
+
+  # Page de téléchargement sur GitHub Pages, comme pour les autres logiciels.
+  pages:
+    needs: [publish]
+    uses: Ajustor/workflows/.github/workflows/pages-deploy.yml@master
+    with:
+      package_name: listeningUnicorns
+      version: ${{ needs.publish.outputs.version }}
+      is_repo_public: true

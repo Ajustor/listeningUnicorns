@@ -1,0 +1,40 @@
+<!-- Installateur Windows (WiX 5) : installation par utilisateur, sans droits
+     administrateur, pour que la mise à jour automatique puisse remplacer l'exe. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="listeningUnicorns"
+           Manufacturer="Ajustor"
+           Version="$(var.Version)"
+           UpgradeCode="8bcde864-e5b5-4486-aa21-62c4e6ddf273"
+           Scope="perUser"
+           Compressed="yes">
+    <MajorUpgrade DowngradeErrorMessage="Une version plus récente de listeningUnicorns est déjà installée." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="listeningUnicorns" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main">
+      <Component Id="AppExe" Directory="INSTALLFOLDER">
+        <File Id="AppExe" Source="$(var.ExePath)" Name="listening-unicorns.exe" KeyPath="no" />
+        <RegistryValue Root="HKCU" Key="Software\Ajustor\listeningUnicorns"
+                       Name="installed" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
+      </Component>
+      <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder">
+        <Shortcut Id="StartMenuShortcut" Name="listeningUnicorns"
+                  Target="[INSTALLFOLDER]listening-unicorns.exe"
+                  WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" />
+        <RegistryValue Root="HKCU" Key="Software\Ajustor\listeningUnicorns"
+                       Name="shortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>
