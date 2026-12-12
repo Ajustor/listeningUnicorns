@@ -51,6 +51,9 @@ pub struct CastMedia {
     pub position_ms: u64,
     pub playing: bool,
     pub cover_url: Option<String>,
+    /// Type MIME du fichier (Chromecast) ; absent → `audio/mpeg`.
+    #[serde(default)]
+    pub content_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +82,8 @@ pub enum CastState {
     Ended,
     Stopped,
     Error,
+    /// L'appareil fait autre chose (autre app ou autre session).
+    TakenOver,
 }
 
 /// État de lecture rapporté par le récepteur.

@@ -17,4 +17,8 @@ pub trait CastClientPort: Send + Sync {
     fn cast(&self, media: &CastMedia) -> Result<(), String>;
     fn control(&self, c: &CastControl) -> Result<(), String>;
     fn status(&self) -> Result<CastStatus, String>;
+    /// Annonce le morceau suivant (`None` : plus de suivant). Ignoré par défaut.
+    fn set_next(&self, _next: Option<&CastMedia>) -> Result<(), String> {
+        Ok(())
+    }
 }

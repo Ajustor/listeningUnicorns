@@ -25,6 +25,7 @@ ring = "0.17"
 
 [dev-dependencies]
 tempfile = "3"
+infrastructure = { path = "../infrastructure", features = ["cast-fake"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 self-replace = "1"
