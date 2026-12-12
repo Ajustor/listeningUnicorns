@@ -1,4 +1,7 @@
-use application::cast::{MediaPublisher, RemoteAudio, RemoteEvent, SwitchableAudio, TrackInfo};
+use application::cast::{
+    content_type_of, MediaPublisher, RemoteAudio, RemoteEvent, SwitchableAudio, TrackInfo,
+    UNSUPPORTED,
+};
 use application::ports::audio_port::AudioPort;
 use application::ports::cast_port::CastClientPort;
 use domain::entities::cast::{CastControl, CastMedia, CastState, CastStatus};
@@ -21,6 +24,8 @@ struct FakeClient {
     cast_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Appelé au milieu de `status()`, après avoir pris la réponse.
     hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// URL de chaque suivant annoncé (`None` : plus de suivant).
+    nexts: Mutex<Vec<Option<String>>>,
 }
 impl CastClientPort for FakeClient {
     fn cast(&self, m: &CastMedia) -> Result<(), String> {
@@ -51,6 +56,10 @@ impl CastClientPort for FakeClient {
             h();
         }
         r
+    }
+    fn set_next(&self, next: Option<&CastMedia>) -> Result<(), String> {
+        self.nexts.lock().unwrap().push(next.map(|m| m.url.clone()));
+        Err("ignored".into())
     }
 }
 
@@ -531,4 +540,303 @@ fn status_in_flight_during_our_pause_is_not_reported() {
     r.audio.poll_once();
     assert!(r.events.lock().unwrap().is_empty());
     assert!(r.audio.is_paused(), "our pause stands");
+}
+
+/// Publisher façon Chromecast : une URL par fichier, formats de la table seulement.
+struct PathPublisher;
+impl MediaPublisher for PathPublisher {
+    fn publish(&self, p: &Path) -> Option<(String, Option<String>)> {
+        Some((url_of(p.to_str().unwrap()), None))
+    }
+    fn clear(&self) {}
+    fn content_type(&self, p: &Path) -> Option<String> {
+        content_type_of(p).map(Into::into)
+    }
+}
+fn url_of(p: &str) -> String {
+    format!("http://a/media{p}")
+}
+
+fn chained(refusals: bool) -> Rig {
+    let client = Arc::new(FakeClient::default());
+    let now = Arc::new(Mutex::new(Instant::now()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (n, e) = (now.clone(), events.clone());
+    let audio = RemoteAudio::without_thread(
+        client.clone(),
+        Arc::new(PathPublisher),
+        Arc::new(FakeInfo),
+        Box::new(move |ev| e.lock().unwrap().push(ev)),
+        Arc::new(move || *n.lock().unwrap()),
+    );
+    audio.set_refusals(refusals);
+    Rig {
+        clears: Arc::new(AtomicUsize::new(0)),
+        audio,
+        client,
+        now,
+        events,
+    }
+}
+fn push(r: &Rig, state: CastState, path: &str) {
+    r.client
+        .statuses
+        .lock()
+        .unwrap()
+        .push_back(Ok(status(state, 1_000, &url_of(path))));
+}
+fn events(r: &Rig) -> Vec<RemoteEvent> {
+    r.events.lock().unwrap().clone()
+}
+
+#[test]
+fn content_types_follow_the_table() {
+    for (f, t) in [
+        ("a.MP3", Some("audio/mpeg")),
+        ("a.m4a", Some("audio/mp4")),
+        ("a.aac", Some("audio/mp4")),
+        ("a.flac", Some("audio/flac")),
+        ("a.ogg", Some("audio/ogg")),
+        ("a.oga", Some("audio/ogg")),
+        ("a.Opus", Some("audio/ogg")),
+        ("a.wav", Some("audio/wav")),
+        ("a.wma", None),
+        ("a", None),
+    ] {
+        assert_eq!(content_type_of(Path::new(f)), t, "{f}");
+    }
+}
+
+#[test]
+fn play_sends_the_known_next() {
+    let r = chained(false);
+    r.audio.set_next(Some(Path::new("/m/b.flac")));
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    let c = r.client.casts.lock().unwrap();
+    assert_eq!(c[0].url, url_of("/m/a.mp3"));
+    assert_eq!(c[0].content_type.as_deref(), Some("audio/mpeg"));
+    assert_eq!(c[0].next_url, Some(url_of("/m/b.flac")));
+    assert_eq!(c[0].next_content_type.as_deref(), Some("audio/flac"));
+}
+
+#[test]
+fn listening_unicorns_publisher_accepts_everything() {
+    let r = rig();
+    r.audio.set_next(Some(Path::new("/m/b.wma")));
+    r.audio.play(Path::new("/m/a.xyz"), Duration::ZERO).unwrap();
+    let c = r.client.casts.lock().unwrap();
+    assert_eq!(c[0].content_type.as_deref(), Some("audio/mpeg"));
+    assert_eq!(c[0].next_content_type.as_deref(), Some("audio/mpeg"));
+}
+
+#[test]
+fn set_next_forwards_to_the_client() {
+    let r = chained(false);
+    // Rien de chargé : gardé pour la LOAD, pas transmis.
+    r.audio.set_next(Some(Path::new("/m/b.mp3")));
+    assert!(r.client.nexts.lock().unwrap().is_empty());
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    r.audio.set_next(Some(Path::new("/m/c.mp3")));
+    r.audio.set_next(Some(Path::new("/m/x.wma")));
+    r.audio.set_next(None);
+    assert_eq!(
+        *r.client.nexts.lock().unwrap(),
+        vec![Some(url_of("/m/c.mp3")), None, None]
+    );
+}
+
+#[test]
+fn device_advancing_to_next_is_not_a_takeover() {
+    let r = chained(false);
+    r.audio.set_next(Some(Path::new("/m/b.mp3")));
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    push(&r, CastState::Playing, "/m/a.mp3");
+    r.audio.poll_once();
+    push(&r, CastState::Playing, "/m/b.mp3");
+    r.audio.poll_once();
+    push(&r, CastState::Playing, "/m/b.mp3");
+    r.audio.poll_once();
+    assert!(events(&r).is_empty());
+    assert!(r.audio.is_finished());
+}
+
+#[test]
+fn play_of_that_next_is_adopted_without_sending() {
+    let r = chained(false);
+    r.audio.set_next(Some(Path::new("/m/b.mp3")));
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    push(&r, CastState::Playing, "/m/b.mp3");
+    r.audio.poll_once();
+    // Le lecteur annonce le suivant du suivant, puis joue le suivant.
+    r.audio.set_next(Some(Path::new("/m/c.mp3")));
+    r.audio.play(Path::new("/m/b.mp3"), Duration::ZERO).unwrap();
+    assert_eq!(r.client.casts.lock().unwrap().len(), 1, "no LOAD");
+    assert_eq!(
+        *r.client.nexts.lock().unwrap(),
+        vec![Some(url_of("/m/c.mp3"))]
+    );
+    assert!(r.audio.is_playing() && !r.audio.is_finished());
+    push(&r, CastState::Playing, "/m/b.mp3");
+    r.audio.poll_once();
+    assert!(events(&r).is_empty());
+    // Et b enchaîne à son tour sur c.
+    push(&r, CastState::Playing, "/m/c.mp3");
+    r.audio.poll_once();
+    assert!(events(&r).is_empty());
+    assert!(r.audio.is_finished());
+}
+
+#[test]
+fn skipping_while_next_is_queued_loads_the_chosen_track() {
+    let r = chained(false);
+    r.audio.set_next(Some(Path::new("/m/b.mp3")));
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    r.audio.set_next(Some(Path::new("/m/e.mp3")));
+    r.audio.play(Path::new("/m/d.mp3"), Duration::ZERO).unwrap();
+    {
+        let c = r.client.casts.lock().unwrap();
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[1].url, url_of("/m/d.mp3"));
+        assert_eq!(c[1].next_url, Some(url_of("/m/e.mp3")));
+    }
+    // Le récepteur est passé à e tout seul, puis on choisit f : LOAD de f.
+    push(&r, CastState::Playing, "/m/e.mp3");
+    r.audio.poll_once();
+    r.audio.set_next(None);
+    r.audio.play(Path::new("/m/f.mp3"), Duration::ZERO).unwrap();
+    let c = r.client.casts.lock().unwrap();
+    assert_eq!(c.len(), 3);
+    assert_eq!(c[2].url, url_of("/m/f.mp3"));
+    assert_eq!(c[2].next_url, None);
+    drop(c);
+    // e n'est plus « déjà joué là-bas » : le revoir est une prise.
+    push(&r, CastState::Playing, "/m/e.mp3");
+    r.audio.poll_once();
+    assert_eq!(events(&r), vec![RemoteEvent::TakenOver]);
+}
+
+#[test]
+fn unsupported_format_fails_before_sending() {
+    let r = chained(false);
+    match r.audio.play(Path::new("/m/a.wma"), Duration::ZERO) {
+        Err(DomainError::Audio(m)) => assert_eq!(m, UNSUPPORTED),
+        other => panic!("{other:?}"),
+    }
+    assert!(r.client.casts.lock().unwrap().is_empty());
+    // Un suivant non diffusable n'est pas annoncé.
+    r.audio.set_next(Some(Path::new("/m/b.wma")));
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    let c = r.client.casts.lock().unwrap();
+    assert_eq!(c[0].next_url, None);
+    assert_eq!(c[0].next_content_type, None);
+}
+
+#[test]
+fn taken_over_state_is_a_takeover() {
+    let r = chained(false);
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    push(&r, CastState::TakenOver, "/m/a.mp3");
+    r.audio.poll_once();
+    r.audio.poll_once();
+    assert_eq!(events(&r), vec![RemoteEvent::TakenOver]);
+    assert!(r.audio.pause().is_err());
+}
+
+#[test]
+fn refusal_skips_then_three_stop() {
+    let r = chained(true);
+    for (i, p) in ["/m/a.mp3", "/m/b.mp3"].into_iter().enumerate() {
+        r.audio.play(Path::new(p), Duration::ZERO).unwrap();
+        push(&r, CastState::Error, p);
+        r.audio.poll_once();
+        // Le récepteur redit l'erreur : un seul refus par morceau.
+        push(&r, CastState::Error, p);
+        r.audio.poll_once();
+        assert_eq!(events(&r), vec![RemoteEvent::Refused; i + 1]);
+        assert!(r.audio.is_finished());
+    }
+    r.audio.play(Path::new("/m/c.mp3"), Duration::ZERO).unwrap();
+    push(&r, CastState::Error, "/m/c.mp3");
+    r.audio.poll_once();
+    assert_eq!(
+        events(&r),
+        vec![
+            RemoteEvent::Refused,
+            RemoteEvent::Refused,
+            RemoteEvent::Failed
+        ]
+    );
+    assert!(!r.audio.is_finished());
+    assert!(r.audio.pause().is_err());
+}
+
+#[test]
+fn playing_resets_the_refusal_count() {
+    let r = chained(true);
+    let refuse = |p: &str| {
+        r.audio.play(Path::new(p), Duration::ZERO).unwrap();
+        push(&r, CastState::Error, p);
+        r.audio.poll_once();
+    };
+    refuse("/m/a.mp3");
+    refuse("/m/b.mp3");
+    r.audio.play(Path::new("/m/c.mp3"), Duration::ZERO).unwrap();
+    push(&r, CastState::Playing, "/m/c.mp3");
+    r.audio.poll_once();
+    refuse("/m/d.mp3");
+    refuse("/m/e.mp3");
+    assert_eq!(events(&r), vec![RemoteEvent::Refused; 4]);
+}
+
+#[test]
+fn loading_too_long_is_a_refusal() {
+    let r = chained(true);
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    advance(&r, Duration::from_secs(20));
+    push(&r, CastState::Loading, "/m/a.mp3");
+    r.audio.poll_once();
+    assert!(events(&r).is_empty());
+    advance(&r, Duration::from_secs(11));
+    push(&r, CastState::Loading, "/m/a.mp3");
+    r.audio.poll_once();
+    assert_eq!(events(&r), vec![RemoteEvent::Refused]);
+    assert!(r.audio.is_finished());
+}
+
+#[test]
+fn loading_too_long_fails_without_refusals() {
+    let r = chained(false);
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    advance(&r, Duration::from_secs(31));
+    push(&r, CastState::Loading, "/m/a.mp3");
+    r.audio.poll_once();
+    assert_eq!(events(&r), vec![RemoteEvent::Failed]);
+}
+
+#[test]
+fn buffering_after_playing_is_not_bounded() {
+    let r = chained(true);
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    push(&r, CastState::Playing, "/m/a.mp3");
+    r.audio.poll_once();
+    advance(&r, Duration::from_secs(60));
+    push(&r, CastState::Loading, "/m/a.mp3");
+    r.audio.poll_once();
+    assert!(events(&r).is_empty());
+}
+
+#[test]
+fn reported_volume_follows_status() {
+    let r = chained(false);
+    assert_eq!(r.audio.reported_volume(), None);
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    for v in [0.5, 0.505, 0.8] {
+        let mut s = status(CastState::Playing, 1_000, &url_of("/m/a.mp3"));
+        s.volume = v;
+        r.client.statuses.lock().unwrap().push_back(Ok(s));
+        r.audio.poll_once();
+        assert_eq!(r.audio.reported_volume(), Some(v));
+    }
+    // Le premier relevé sert de base ; 0,005 est sous le seuil.
+    assert_eq!(events(&r), vec![RemoteEvent::Volume]);
 }

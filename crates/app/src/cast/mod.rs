@@ -497,6 +497,9 @@ impl Inner {
             self.follow_remote(id);
             return;
         }
+        if event == RemoteEvent::Volume {
+            return;
+        }
         let c = {
             let mut g = lock(&self.casting);
             match g.as_ref() {
@@ -513,9 +516,11 @@ impl Inner {
             RemoteEvent::Lost => Msg::CastLost(name),
             RemoteEvent::TakenOver => Msg::CastTakenOver(name),
             RemoteEvent::Stopped => Msg::CastStopped(format!("{name} a arrêté la lecture")),
-            RemoteEvent::Failed | RemoteEvent::Paused | RemoteEvent::Resumed => {
-                Msg::CastStopped(format!("{name} n'a pas pu lire le morceau"))
-            }
+            RemoteEvent::Failed
+            | RemoteEvent::Refused
+            | RemoteEvent::Paused
+            | RemoteEvent::Resumed
+            | RemoteEvent::Volume => Msg::CastStopped(format!("{name} n'a pas pu lire le morceau")),
         });
     }
 

@@ -3,5 +3,7 @@
 mod remote_audio;
 mod switchable_audio;
 
-pub use remote_audio::{MediaPublisher, RemoteAudio, RemoteEvent, TrackInfo};
+pub use remote_audio::{
+    content_type_of, MediaPublisher, RemoteAudio, RemoteEvent, TrackInfo, UNSUPPORTED,
+};
 pub use switchable_audio::SwitchableAudio;

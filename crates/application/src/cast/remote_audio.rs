@@ -3,7 +3,7 @@ use crate::ports::cast_port::CastClientPort;
 use domain::entities::cast::{CastControl, CastMedia, CastState, CastStatus, ControlAction};
 use domain::entities::track::Track;
 use domain::errors::DomainError;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -12,11 +12,39 @@ use std::time::{Duration, Instant};
 const MAX_FAILED_POLLS: u32 = 3;
 const POLL_PERIOD: Duration = Duration::from_secs(1);
 const POLL_STEP: Duration = Duration::from_millis(100);
+/// Au-delà, un morceau toujours en chargement est tenu pour refusé.
+const LOADING_LIMIT: Duration = Duration::from_secs(30);
+/// Refus consécutifs qui arrêtent la diffusion.
+const MAX_REFUSALS: u32 = 3;
+/// Écart de volume rapporté en dessous duquel rien n'est signalé.
+const VOLUME_STEP: f32 = 0.01;
+
+/// Motif de l'échec de `play` pour un format que l'appareil ne lit pas.
+pub const UNSUPPORTED: &str = "format non pris en charge";
+
+/// Type MIME d'un fichier d'après son extension (insensible à la casse) ;
+/// `None` : format qu'un Chromecast ne lit pas.
+pub fn content_type_of(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "mp3" => "audio/mpeg",
+        "m4a" | "aac" => "audio/mp4",
+        "flac" => "audio/flac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        _ => return None,
+    })
+}
 
 /// Rend un fichier local accessible à l'appareil distant : URL du média et de la pochette.
 pub trait MediaPublisher: Send + Sync {
     fn publish(&self, path: &Path) -> Option<(String, Option<String>)>;
     fn clear(&self);
+    /// Type MIME envoyé pour `path` ; `None` : format que l'appareil ne lit
+    /// pas. Par défaut tout est accepté.
+    fn content_type(&self, path: &Path) -> Option<String> {
+        Some(content_type_of(path).unwrap_or("audio/mpeg").into())
+    }
 }
 
 /// Informations à afficher sur le morceau.
@@ -41,6 +69,11 @@ pub enum RemoteEvent {
     Paused,
     /// Relancé sur le récepteur.
     Resumed,
+    /// Le récepteur a refusé notre morceau (mode refus) : il est tenu pour
+    /// fini, la suite peut être jouée.
+    Refused,
+    /// Le volume rapporté a changé : voir [`RemoteAudio::reported_volume`].
+    Volume,
 }
 
 type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
@@ -63,6 +96,33 @@ struct State {
     /// Incrémenté avant et après chaque pause ou reprise : un statut demandé
     /// pendant l'une d'elles ne dit rien de l'état voulu.
     commands: u64,
+    /// Suivant annoncé, publié, prêt à partir avec la prochaine LOAD.
+    next: Option<Next>,
+    /// Suivant que le récepteur a enchaîné de lui-même : le `play` de ce
+    /// chemin l'adopte sans rien envoyer.
+    adopted: Option<Adopted>,
+    /// Refus consécutifs ; remis à zéro dès qu'un morceau joue.
+    refusals: u32,
+    /// Le morceau courant a déjà été compté comme refusé.
+    refused: bool,
+    /// Depuis quand notre morceau est envoyé sans avoir encore quitté le chargement.
+    loading_since: Option<Instant>,
+    /// Dernier volume rapporté par le récepteur.
+    volume: Option<f32>,
+}
+
+#[derive(Clone)]
+struct Next {
+    path: PathBuf,
+    media: CastMedia,
+}
+
+struct Adopted {
+    path: PathBuf,
+    url: String,
+    duration_ms: u64,
+    position_ms: u64,
+    at: Instant,
 }
 
 /// Sortie audio qui pilote un autre appareil listeningUnicorns.
@@ -74,6 +134,8 @@ pub struct RemoteAudio {
     clock: Clock,
     state: Mutex<State>,
     stop_flag: AtomicBool,
+    /// Un morceau refusé est sauté au lieu d'arrêter la diffusion.
+    refusals: AtomicBool,
 }
 
 impl RemoteAudio {
@@ -117,9 +179,79 @@ impl RemoteAudio {
                 casting: false,
                 dead: false,
                 commands: 0,
+                next: None,
+                adopted: None,
+                refusals: 0,
+                refused: false,
+                loading_since: None,
+                volume: None,
             }),
             stop_flag: AtomicBool::new(false),
+            refusals: AtomicBool::new(false),
         })
+    }
+
+    /// Mode refus (Chromecast) : un morceau en erreur est sauté
+    /// (`RemoteEvent::Refused`) ; le troisième de suite arrête la diffusion.
+    /// À appeler juste après la création. Désactivé par défaut.
+    pub fn set_refusals(&self, on: bool) {
+        self.refusals.store(on, Ordering::SeqCst);
+    }
+
+    /// Dernier volume rapporté par le récepteur, s'il en a rapporté un.
+    pub fn reported_volume(&self) -> Option<f32> {
+        self.lock().volume
+    }
+
+    /// Le média à envoyer pour `path`, sans suivant.
+    fn media(
+        &self,
+        path: &Path,
+        url: String,
+        cover_url: Option<String>,
+        content_type: String,
+        start_ms: u64,
+    ) -> CastMedia {
+        let track = self.info.info(path);
+        CastMedia {
+            url,
+            next_url: None,
+            title: track.as_ref().map(|t| t.title.clone()).unwrap_or_default(),
+            artist: track.as_ref().map(|t| t.artist.clone()).unwrap_or_default(),
+            album: track.as_ref().map(|t| t.album.clone()).unwrap_or_default(),
+            duration_ms: track
+                .as_ref()
+                .and_then(|t| t.duration)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            position_ms: start_ms,
+            playing: true,
+            cover_url,
+            content_type: Some(content_type),
+            next_content_type: None,
+        }
+    }
+
+    /// Le `play` de `path` reprend le morceau que le récepteur a déjà
+    /// enchaîné ? Alors il est adopté, sans envoi. Un autre chemin oublie
+    /// le morceau enchaîné.
+    fn adopt(&self, path: &Path) -> bool {
+        let mut s = self.lock();
+        let Some(a) = s.adopted.take() else {
+            return false;
+        };
+        if a.path != path {
+            return false;
+        }
+        s.generation += 1;
+        s.last_url = Some(a.url);
+        s.state = CastState::Playing;
+        s.position_ms = a.position_ms;
+        s.at = a.at;
+        s.duration_ms = a.duration_ms;
+        s.refused = false;
+        s.loading_since = Some((self.clock)());
+        true
     }
 
     /// Arrête le fil d'interrogation. Idempotent.
@@ -182,7 +314,7 @@ impl RemoteAudio {
             (s.generation, s.commands)
         };
         let result = self.client.status();
-        let event = {
+        let events = {
             let mut s = self.lock();
             if s.dead || s.casting || s.generation != generation {
                 // Une commande ou un changement de morceau a eu lieu pendant
@@ -193,20 +325,31 @@ impl RemoteAudio {
                 Ok(status) => {
                     s.failed_polls = 0;
                     let settled = s.commands == commands;
-                    self.apply_status(&mut s, status, settled)
+                    let volume = status.volume;
+                    let event = self.apply_status(&mut s, status, settled);
+                    let mut events = Vec::new();
+                    if !s.dead {
+                        // Le premier relevé sert de base, sans événement.
+                        let before = s.volume.replace(volume);
+                        if before.is_some_and(|v| (v - volume).abs() > VOLUME_STEP) {
+                            events.push(RemoteEvent::Volume);
+                        }
+                    }
+                    events.extend(event);
+                    events
                 }
                 Err(_) => {
                     s.failed_polls += 1;
                     if s.failed_polls >= MAX_FAILED_POLLS {
                         s.dead = true;
-                        Some(RemoteEvent::Lost)
+                        vec![RemoteEvent::Lost]
                     } else {
-                        None
+                        Vec::new()
                     }
                 }
             }
         };
-        if let Some(e) = event {
+        for e in events {
             (self.events)(e);
         }
     }
@@ -230,18 +373,39 @@ impl RemoteAudio {
         status: CastStatus,
         settled: bool,
     ) -> Option<RemoteEvent> {
-        if let Some(ours) = &s.last_url {
+        if let Some(ours) = s.last_url.clone() {
+            let foreign = status.track_url.as_deref().filter(|theirs| *theirs != ours);
+            if let Some(theirs) = foreign.filter(|_| status.state != CastState::TakenOver) {
+                if let Some(event) = self.chained(s, theirs, &status) {
+                    return event;
+                }
+            }
+            let now = (self.clock)();
+            let stuck = status.state == CastState::Loading
+                && s.loading_since
+                    .is_some_and(|t| now.saturating_duration_since(t) > LOADING_LIMIT);
+            if status.state != CastState::Loading {
+                s.loading_since = None;
+            }
             let end = match &status.track_url {
-                Some(theirs) if theirs != ours => Some(RemoteEvent::TakenOver),
+                _ if status.state == CastState::TakenOver => Some(RemoteEvent::TakenOver),
+                Some(theirs) if *theirs != ours => Some(RemoteEvent::TakenOver),
                 // Plus rien de reçu, ou notre morceau abandonné là-bas.
                 None => Some(RemoteEvent::Stopped),
+                // Déjà compté comme refusé : le lecteur passe à la suite.
+                Some(_) if s.refused => return None,
                 Some(_) if status.state == CastState::Stopped => Some(RemoteEvent::Stopped),
-                Some(_) if status.state == CastState::Error => Some(RemoteEvent::Failed),
+                Some(_) if status.state == CastState::Error || stuck => {
+                    return self.refuse(s);
+                }
                 Some(_) => None,
             };
             if end.is_some() {
                 s.dead = true;
                 return end;
+            }
+            if status.state == CastState::Playing {
+                s.refusals = 0;
             }
         }
         if !settled {
@@ -261,6 +425,59 @@ impl RemoteAudio {
             }
             _ => None,
         }
+    }
+
+    /// Le récepteur joue `theirs`, qui n'est pas notre morceau : est-ce le
+    /// suivant annoncé, qu'il a enchaîné ? Alors notre morceau est fini et
+    /// ce suivant est « déjà joué là-bas ». `None` : ce n'est pas lui.
+    fn chained(
+        &self,
+        s: &mut State,
+        theirs: &str,
+        status: &CastStatus,
+    ) -> Option<Option<RemoteEvent>> {
+        let known = s.adopted.as_ref().is_some_and(|a| a.url == theirs);
+        if !known {
+            let next = s.next.take_if(|n| n.media.url == theirs)?;
+            s.adopted = Some(Adopted {
+                path: next.path,
+                url: next.media.url,
+                duration_ms: next.media.duration_ms,
+                position_ms: 0,
+                at: (self.clock)(),
+            });
+        }
+        if let Some(a) = s.adopted.as_mut() {
+            a.position_ms = status.position_ms;
+            a.at = (self.clock)();
+        }
+        if status.state == CastState::Playing {
+            s.refusals = 0;
+        }
+        if s.state != CastState::Ended {
+            s.position_ms = self.extrapolated_ms(s);
+            s.state = CastState::Ended;
+            s.at = (self.clock)();
+        }
+        Some(None)
+    }
+
+    /// Notre morceau est en erreur ou bloqué au chargement.
+    fn refuse(&self, s: &mut State) -> Option<RemoteEvent> {
+        if !self.refusals.load(Ordering::SeqCst) {
+            s.dead = true;
+            return Some(RemoteEvent::Failed);
+        }
+        s.refusals += 1;
+        if s.refusals >= MAX_REFUSALS {
+            s.dead = true;
+            return Some(RemoteEvent::Failed);
+        }
+        s.refused = true;
+        s.loading_since = None;
+        s.state = CastState::Ended;
+        s.at = (self.clock)();
+        Some(RemoteEvent::Refused)
     }
 }
 
@@ -292,35 +509,29 @@ impl Drop for RemoteAudio {
 impl AudioPort for RemoteAudio {
     fn play(&self, path: &Path, start_position: Duration) -> Result<(), DomainError> {
         self.ensure_alive()?;
+        if self.adopt(path) {
+            return Ok(());
+        }
+        let content_type = self
+            .publisher
+            .content_type(path)
+            .ok_or_else(|| DomainError::Audio(UNSUPPORTED.into()))?;
         let (url, cover_url) = self
             .publisher
             .publish(path)
             .ok_or_else(|| DomainError::NotFound(path.display().to_string()))?;
-        let track = self.info.info(path);
         let start_ms = start_position.as_millis() as u64;
-        let media = CastMedia {
-            url: url.clone(),
-            next_url: None,
-            title: track.as_ref().map(|t| t.title.clone()).unwrap_or_default(),
-            artist: track.as_ref().map(|t| t.artist.clone()).unwrap_or_default(),
-            album: track.as_ref().map(|t| t.album.clone()).unwrap_or_default(),
-            duration_ms: track
-                .as_ref()
-                .and_then(|t| t.duration)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
-            position_ms: start_ms,
-            playing: true,
-            cover_url,
-            content_type: None,
-            next_content_type: None,
-        };
+        let mut media = self.media(path, url.clone(), cover_url, content_type, start_ms);
         {
             // Avant d'envoyer : le récepteur peut déjà répondre avec la nouvelle URL.
             let mut s = self.lock();
             s.generation += 1;
             s.casting = true;
             s.last_url = Some(url);
+            if let Some(next) = &s.next {
+                media.next_url = Some(next.media.url.clone());
+                media.next_content_type = next.media.content_type.clone();
+            }
         }
         if let Err(e) = self.client.cast(&media) {
             self.publisher.clear();
@@ -328,15 +539,20 @@ impl AudioPort for RemoteAudio {
             s.generation += 1;
             s.casting = false;
             s.last_url = None;
+            // Publications effacées : le suivant n'est plus joignable.
+            s.next = None;
             return Err(DomainError::Audio(e));
         }
+        let now = (self.clock)();
         let mut s = self.lock();
         s.generation += 1;
         s.casting = false;
         s.state = CastState::Playing;
         s.position_ms = start_ms;
         s.duration_ms = media.duration_ms;
-        s.at = (self.clock)();
+        s.at = now;
+        s.refused = false;
+        s.loading_since = Some(now);
         Ok(())
     }
 
@@ -366,6 +582,10 @@ impl AudioPort for RemoteAudio {
         s.state = CastState::Stopped;
         s.position_ms = 0;
         s.last_url = None;
+        s.next = None;
+        s.adopted = None;
+        s.refused = false;
+        s.loading_since = None;
         s.at = (self.clock)();
         result
     }
@@ -401,5 +621,36 @@ impl AudioPort for RemoteAudio {
     fn is_finished(&self) -> bool {
         let s = self.lock();
         !s.dead && s.state == CastState::Ended
+    }
+
+    fn set_next(&self, next: Option<&Path>) {
+        let known = {
+            let s = self.lock();
+            s.next.clone().filter(|n| next == Some(n.path.as_path()))
+        };
+        let slot = known.or_else(|| {
+            let path = next?;
+            // Format non diffusable : pas de suivant annoncé.
+            let content_type = self.publisher.content_type(path)?;
+            let (url, cover_url) = self.publisher.publish(path)?;
+            Some(Next {
+                path: path.to_path_buf(),
+                media: self.media(path, url, cover_url, content_type, 0),
+            })
+        });
+        let forward = {
+            let mut s = self.lock();
+            s.next = slot.clone();
+            // Seulement si un morceau à nous est là-bas : sinon la prochaine
+            // LOAD emporte le suivant. Fini sans enchaînement : un `play` arrive.
+            !s.dead
+                && !s.casting
+                && s.last_url.is_some()
+                && (s.state != CastState::Ended || s.adopted.is_some())
+        };
+        if forward {
+            // En cas d'échec, le récepteur finit simplement le morceau.
+            let _ = self.client.set_next(slot.as_ref().map(|n| &n.media));
+        }
     }
 }
