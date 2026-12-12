@@ -2067,6 +2067,7 @@ mod cast {
                 player,
                 audio: audio.clone(),
                 tracks: repo,
+                cover: Arc::new(|_| None),
             };
             let opts = CastOptions {
                 discovery: false,
@@ -2772,6 +2773,72 @@ mod cast {
         assert_eq!(saved, ["pixel"], "the removal is saved");
         assert!(rt.find("settings/trusted/tablette/remove").is_none());
         assert!(rt.find("settings/trusted/pixel/remove").is_some());
+    }
+
+    /// A receiver that accepts nothing: only the media routes are used.
+    struct NoReceiver;
+
+    impl application::ports::cast_port::CastReceiverPort for NoReceiver {
+        fn pair(
+            &self,
+            _: domain::entities::cast::PairRequest,
+        ) -> Result<domain::entities::cast::PairReply, String> {
+            Err("no".into())
+        }
+        fn authorized(&self, _: &str) -> bool {
+            false
+        }
+        fn cast(&self, _: domain::entities::cast::CastMedia) -> Result<(), String> {
+            Err("no".into())
+        }
+        fn control(&self, _: domain::entities::cast::CastControl) {}
+        fn status(&self) -> domain::entities::cast::CastStatus {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn cover_is_shared_and_removed() {
+        use application::cast::MediaPublisher;
+        use infrastructure::cast::server::{CastServer, MediaShare};
+
+        let media = MediaShare::new();
+        let server = CastServer::start(Arc::new(NoReceiver), media.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("a.mp3");
+        std::fs::write(&audio, b"AUDIO").unwrap();
+        let covers = dir.path().join("covers");
+        let publisher = crate::cast::SharePublisher::new(
+            media,
+            "127.0.0.1".into(),
+            server.port(),
+            Arc::new(|_| Some(b"IMG".to_vec())),
+            covers.clone(),
+        );
+        let (url, cover) = publisher.publish(&audio).expect("published");
+        assert!(url.contains("/media/"));
+        let cover = cover.expect("cover url");
+        assert_eq!(
+            ureq::get(&cover).call().unwrap().into_string().unwrap(),
+            "IMG"
+        );
+        assert_eq!(std::fs::read_dir(&covers).unwrap().count(), 1);
+        publisher.clear();
+        assert!(matches!(
+            ureq::get(&cover).call(),
+            Err(ureq::Error::Status(404, _))
+        ));
+        assert_eq!(std::fs::read_dir(&covers).unwrap().count(), 0);
+
+        // No picture: no cover URL.
+        let none = crate::cast::SharePublisher::new(
+            MediaShare::new(),
+            "127.0.0.1".into(),
+            server.port(),
+            Arc::new(|_| None),
+            covers,
+        );
+        assert_eq!(none.publish(&audio).expect("published").1, None);
     }
 }
 

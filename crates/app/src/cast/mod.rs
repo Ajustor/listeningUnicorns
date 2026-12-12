@@ -43,6 +43,8 @@ const TRUSTED_FILE: &str = "cast-trusted.json";
 const PAIRED_FILE: &str = "cast-paired.json";
 /// Downloads of the receiver (emptied when the cast ends).
 const CACHE_DIR: &str = "cast-cache";
+/// Covers shared with the receivers, inside the cache.
+const COVERS_DIR: &str = "covers";
 
 /// The toast shown when a queued title cannot be cast.
 pub fn skipped_message(title: &str) -> String {
@@ -54,7 +56,12 @@ pub struct CastContext {
     pub player: &'static Mutex<PlayerUseCase>,
     pub audio: Arc<SwitchableAudio>,
     pub tracks: Arc<RwLock<dyn TrackRepository>>,
+    /// The embedded picture of a file, if it has one (shared with the receiver).
+    pub cover: CoverSource,
 }
+
+/// Looks up the embedded picture of an audio file.
+pub type CoverSource = Arc<dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync>;
 
 pub struct CastOptions {
     /// Announce and browse with mDNS (off in tests).
@@ -144,6 +151,14 @@ impl CastHub {
             player: &s.player,
             audio: s.audio.clone(),
             tracks: s.repository.clone(),
+            cover: Arc::new(|path| {
+                services()
+                    .library
+                    .artwork(&TrackId::from_path(path))
+                    .ok()
+                    .flatten()
+                    .map(|a| a.data)
+            }),
         };
         // Android: multicast (mDNS) reaches the app only under a lock.
         platform::set_multicast(true);
@@ -391,7 +406,11 @@ impl Inner {
                 .clone()
                 .unwrap_or_else(|| local_ip_towards(&device.host, device.port).to_string()),
             port: self.port.load(Ordering::SeqCst),
-            tokens: Mutex::new(Vec::new()),
+            cover: self.ctx.cover.clone(),
+            covers: self.cache.join(COVERS_DIR),
+            cast_id: id,
+            next_file: AtomicU64::new(0),
+            shared: Mutex::new(Vec::new()),
         });
         let weak: Weak<Inner> = Arc::downgrade(self);
         let remote = RemoteAudio::new(
@@ -666,16 +685,42 @@ fn file_stem(path: &Path) -> String {
 
 /// Shares the files of one cast through this device's server. Clearing
 /// withdraws this cast's files only: the next cast's stay shared.
-struct SharePublisher {
+pub(crate) struct SharePublisher {
     media: MediaShare,
     /// This device's address as the receiver reaches it.
     host: String,
     port: u16,
-    /// The tokens of the files shared for this cast.
-    tokens: Mutex<Vec<String>>,
+    cover: CoverSource,
+    /// Where the cover files are written.
+    covers: PathBuf,
+    /// Tells the cover files of this cast from those of the others.
+    cast_id: u64,
+    next_file: AtomicU64,
+    /// What was shared for this cast: the token and the cover file, if any.
+    shared: Mutex<Vec<(String, Option<PathBuf>)>>,
 }
 
 impl SharePublisher {
+    #[cfg(test)]
+    pub(crate) fn new(
+        media: MediaShare,
+        host: String,
+        port: u16,
+        cover: CoverSource,
+        covers: PathBuf,
+    ) -> Self {
+        SharePublisher {
+            media,
+            host,
+            port,
+            cover,
+            covers,
+            cast_id: 0,
+            next_file: AtomicU64::new(0),
+            shared: Mutex::new(Vec::new()),
+        }
+    }
+
     fn base(&self) -> String {
         let port = self.port;
         if self.host.contains(':') {
@@ -684,6 +729,16 @@ impl SharePublisher {
             format!("http://{}:{port}", self.host)
         }
     }
+
+    /// Writes the picture of `path` to a file of its own, if it has one.
+    fn write_cover(&self, path: &Path) -> Option<PathBuf> {
+        let data = (self.cover)(path).filter(|d| !d.is_empty())?;
+        fs::create_dir_all(&self.covers).ok()?;
+        let n = self.next_file.fetch_add(1, Ordering::SeqCst);
+        let file = self.covers.join(format!("{}-{n}.img", self.cast_id));
+        fs::write(&file, data).ok()?;
+        Some(file)
+    }
 }
 
 impl MediaPublisher for SharePublisher {
@@ -691,16 +746,21 @@ impl MediaPublisher for SharePublisher {
         if !path.is_file() {
             return None;
         }
-        // No cover: the receiver does not fetch it yet.
-        let token = self.media.share(path.to_path_buf(), None);
-        let url = format!("{}/media/{token}", self.base());
-        lock(&self.tokens).push(token);
-        Some((url, None))
+        let cover = self.write_cover(path);
+        let token = self.media.share(path.to_path_buf(), cover.clone());
+        let base = self.base();
+        let url = format!("{base}/media/{token}");
+        let cover_url = cover.is_some().then(|| format!("{base}/cover/{token}"));
+        lock(&self.shared).push((token, cover));
+        Some((url, cover_url))
     }
 
     fn clear(&self) {
-        for token in lock(&self.tokens).drain(..) {
+        for (token, cover) in lock(&self.shared).drain(..) {
             self.media.remove(&token);
+            if let Some(file) = cover {
+                let _ = fs::remove_file(file);
+            }
         }
     }
 }

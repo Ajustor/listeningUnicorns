@@ -197,7 +197,8 @@ fn handle(
     let method = req.method().clone();
     let url = req.url().split('?').next().unwrap_or("").to_string();
 
-    if method == Method::Get {
+    // `HEAD` : tiny_http n'envoie pas le corps, les en-têtes sont ceux de `GET`.
+    if method == Method::Get || method == Method::Head {
         if let Some(token) = url.strip_prefix("/media/") {
             return match media.lookup(token) {
                 Some((path, _)) => serve_file(req, &path),
@@ -279,29 +280,54 @@ fn mime(path: &Path) -> &'static str {
     }
 }
 
-/// Interprète `bytes=a-b`, `bytes=a-` ou `bytes=-n` ; `None` si illisible ou hors du fichier.
-fn parse_range(value: &str, len: u64) -> Option<(u64, u64)> {
-    let spec = value.trim().strip_prefix("bytes=")?;
-    let (a, b) = spec.split_once('-')?;
-    if len == 0 {
-        return None;
-    }
-    let (start, end) = if a.is_empty() {
-        let n: u64 = b.parse().ok()?;
-        if n == 0 {
-            return None;
-        }
-        (len.saturating_sub(n), len - 1)
-    } else {
-        let start: u64 = a.parse().ok()?;
-        let end = if b.is_empty() {
-            len - 1
-        } else {
-            b.parse::<u64>().ok()?.min(len - 1)
-        };
-        (start, end)
+/// Ce que demande l'en-tête `Range`.
+#[derive(Debug, PartialEq)]
+enum RangeSpec {
+    /// Absente, mal formée, à plusieurs plages ou inversée : le fichier entier.
+    Whole,
+    /// Une plage bien formée, bornes comprises.
+    Part(u64, u64),
+    /// Une plage bien formée mais hors du fichier.
+    Unsatisfiable,
+}
+
+/// Interprète `bytes=a-b`, `bytes=a-` ou `bytes=-n` ; tout ce qu'un lecteur
+/// tolérant ignorerait (Chromecast) donne le fichier entier.
+fn parse_range(value: &str, len: u64) -> RangeSpec {
+    let Some(spec) = value.trim().strip_prefix("bytes=") else {
+        return RangeSpec::Whole;
     };
-    (start <= end && start < len).then_some((start, end))
+    let Some((a, b)) = spec.split_once('-') else {
+        return RangeSpec::Whole;
+    };
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() {
+        let Ok(n) = b.parse::<u64>() else {
+            return RangeSpec::Whole;
+        };
+        if n == 0 || len == 0 {
+            return RangeSpec::Unsatisfiable;
+        }
+        return RangeSpec::Part(len.saturating_sub(n), len - 1);
+    }
+    let Ok(start) = a.parse::<u64>() else {
+        return RangeSpec::Whole;
+    };
+    let end = if b.is_empty() {
+        None
+    } else {
+        match b.parse::<u64>() {
+            Ok(e) => Some(e),
+            Err(_) => return RangeSpec::Whole,
+        }
+    };
+    if end.is_some_and(|e| e < start) {
+        return RangeSpec::Whole;
+    }
+    if start >= len {
+        return RangeSpec::Unsatisfiable;
+    }
+    RangeSpec::Part(start, end.map_or(len - 1, |e| e.min(len - 1)))
 }
 
 fn serve_file(req: Request, path: &Path) -> io::Result<()> {
@@ -322,11 +348,12 @@ fn serve_file(req: Request, path: &Path) -> io::Result<()> {
     let (code, start, count) = match range {
         None => (200, 0, len),
         Some(r) => match parse_range(&r, len) {
-            Some((s, e)) => {
+            RangeSpec::Whole => (200, 0, len),
+            RangeSpec::Part(s, e) => {
                 headers.push(header("Content-Range", &format!("bytes {s}-{e}/{len}")));
                 (206, s, e - s + 1)
             }
-            None => {
+            RangeSpec::Unsatisfiable => {
                 return req.respond(
                     Response::from_string("range not satisfiable")
                         .with_status_code(416)
@@ -607,9 +634,42 @@ mod tests {
             status_of(ranged(&base, &t, "bytes=1000-").map_err(|e| *e)),
             416
         );
+        let r = ranged(&base, &t, "bytes=500-100").unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(body_of(r), data);
+    }
+
+    #[test]
+    fn multi_range_serves_the_whole_file() {
+        let (_s, _f, media, base) = start(false);
+        let (_d, data, t) = shared_1000(&media);
+        let r = ranged(&base, &t, "bytes=0-10,20-30").unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(body_of(r), data);
+    }
+
+    #[test]
+    fn garbage_range_serves_the_whole_file() {
+        let (_s, _f, media, base) = start(false);
+        let (_d, data, t) = shared_1000(&media);
+        let r = ranged(&base, &t, "items=1-2").unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(body_of(r), data);
+    }
+
+    #[test]
+    fn head_gives_headers_without_body() {
+        let (_s, _f, media, base) = start(false);
+        let (_d, _data, t) = shared_1000(&media);
+        let r = ureq::head(&format!("{base}/media/{t}")).call().unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.header("Content-Length"), Some("1000"));
+        assert_eq!(r.header("Accept-Ranges"), Some("bytes"));
+        assert_eq!(r.header("Content-Type"), Some("audio/mpeg"));
+        assert!(body_of(r).is_empty());
         assert_eq!(
-            status_of(ranged(&base, &t, "bytes=500-100").map_err(|e| *e)),
-            416
+            status_of(ureq::head(&format!("{base}/media/inconnu")).call()),
+            404
         );
     }
 
