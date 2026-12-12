@@ -17,15 +17,20 @@ struct FakeAudio {
     finished: Mutex<bool>,
     heals: Mutex<usize>,
     played: Mutex<Vec<PathBuf>>,
+    starts: Mutex<Vec<Duration>>,
+    paused: Mutex<bool>,
 }
 
 impl AudioPort for FakeAudio {
-    fn play(&self, path: &Path, _: Duration) -> Result<(), DomainError> {
+    fn play(&self, path: &Path, start: Duration) -> Result<(), DomainError> {
         self.played.lock().unwrap().push(path.to_path_buf());
+        self.starts.lock().unwrap().push(start);
         *self.finished.lock().unwrap() = false;
+        *self.paused.lock().unwrap() = false;
         Ok(())
     }
     fn pause(&self) -> Result<(), DomainError> {
+        *self.paused.lock().unwrap() = true;
         Ok(())
     }
     fn resume(&self) -> Result<(), DomainError> {
@@ -237,14 +242,64 @@ fn external_track_end_stops_without_advancing() {
 
 #[test]
 fn end_external_forgets_it() {
-    let (mut p, _, ids) = setup(2);
+    let (mut p, _, _) = setup(2);
     p.end_external(); // no-op
-    p.play_queue(ids.clone(), 1).unwrap();
     p.play_external(external("cast"), Duration::ZERO, true)
         .unwrap();
     p.end_external();
     assert!(p.external().is_none());
     assert_eq!(p.get_state().status, PlaybackStatus::Stopped);
     assert!(p.current_track().is_none());
+}
+
+#[test]
+fn end_external_gives_back_the_local_track_paused_where_it_was() {
+    let (mut p, audio, ids) = setup(2);
+    p.play_queue(ids.clone(), 1).unwrap();
+    p.seek(Duration::from_secs(40)).unwrap();
+    p.play_external(external("cast"), Duration::from_secs(5), true)
+        .unwrap();
+    p.play_external(external("next"), Duration::ZERO, true)
+        .unwrap();
+    p.end_external();
+    assert!(p.external().is_none());
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert_eq!(p.get_state().status, PlaybackStatus::Paused);
+    assert_eq!(p.get_state().position, Duration::from_secs(40));
     assert_eq!(p.queue().current(), Some(&ids[1]));
+    // Loaded where it was, paused: play resumes it.
+    assert_eq!(
+        audio.played.lock().unwrap().last().unwrap(),
+        &PathBuf::from("/m/1.mp3")
+    );
+    assert_eq!(
+        audio.starts.lock().unwrap().last(),
+        Some(&Duration::from_secs(40))
+    );
+    assert!(*audio.paused.lock().unwrap());
+    p.toggle_play_pause().unwrap();
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+}
+
+#[test]
+fn local_track_played_during_the_cast_is_kept_after_it() {
+    let (mut p, _, ids) = setup(2);
+    p.play_queue(ids.clone(), 0).unwrap();
+    p.play_external(external("cast"), Duration::ZERO, true)
+        .unwrap();
+    p.play_track(&ids[1]).unwrap();
+    p.end_external(); // no cast track any more: nothing to do
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+}
+
+#[test]
+fn ended_external_track_is_rewound() {
+    let (mut p, audio, _) = setup(1);
+    p.play_external(external("cast"), Duration::from_secs(5), true)
+        .unwrap();
+    *audio.finished.lock().unwrap() = true;
+    p.tick();
+    assert_eq!(p.get_state().status, PlaybackStatus::Stopped);
+    assert_eq!(p.get_state().position, Duration::ZERO);
 }

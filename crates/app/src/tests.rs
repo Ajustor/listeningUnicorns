@@ -2463,6 +2463,40 @@ mod cast {
     }
 
     #[test]
+    fn receiver_gets_its_own_track_back_paused_after_the_cast() {
+        let dir = super::config_dir().join("music");
+        let mine = song(&dir.join("salon"), "Houle", true);
+        let tracks = vec![song(&dir, "Sel", true)];
+        let a = Device::new("Pixel 8", tracks.clone());
+        let b = Device::new("Salon", vec![mine.clone()]);
+        {
+            let mut p = b.player.lock().unwrap();
+            p.play_queue(vec![mine.id.clone()], 0).unwrap();
+            p.seek(Duration::from_secs(25)).unwrap();
+        }
+        a.player
+            .lock()
+            .unwrap()
+            .play_queue(vec![tracks[0].id.clone()], 0)
+            .unwrap();
+        a.hub.cast_to(b.device());
+        b.answer_pair(true);
+        assert_eq!(a.started(), "Salon");
+        until("the receiver plays the cast", || {
+            b.player.lock().unwrap().external().is_some()
+        });
+        b.hub.stop_receiving();
+        let p = b.player.lock().unwrap();
+        assert_eq!(p.get_state().current_track_id.as_ref(), Some(&mine.id));
+        assert_eq!(p.get_state().status, PlaybackStatus::Paused);
+        drop(p);
+        let (path, start) = b.local.plays().last().cloned().unwrap();
+        assert_eq!(path, mine.path);
+        assert_eq!(start, Duration::from_secs(25));
+        assert!(b.local.is_paused());
+    }
+
+    #[test]
     fn switching_directly_to_another_device_plays_there() {
         let dir = super::config_dir().join("music");
         let tracks = vec![song(&dir, "Sel", true)];

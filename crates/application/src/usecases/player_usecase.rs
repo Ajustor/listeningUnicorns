@@ -14,6 +14,9 @@ pub struct PlayerUseCase {
     state: PlayerState,
     /// Track cast from another device: played, but not part of the library.
     external: Option<Track>,
+    /// What was current before the cast tracks: track, position, duration
+    /// and status, given back when the cast ends.
+    before_external: Option<(TrackId, Duration, Duration, PlaybackStatus)>,
 }
 
 impl PlayerUseCase {
@@ -25,6 +28,7 @@ impl PlayerUseCase {
             queue: Queue::new(),
             state,
             external: None,
+            before_external: None,
         }
     }
 
@@ -38,6 +42,7 @@ impl PlayerUseCase {
 
         self.audio.play(&track.path, Duration::ZERO)?;
         self.external = None;
+        self.before_external = None;
         self.state.current_track_id = Some(id.clone());
         self.state.status = PlaybackStatus::Playing;
         self.state.duration = track.duration.unwrap_or(Duration::ZERO);
@@ -69,6 +74,7 @@ impl PlayerUseCase {
     pub fn stop(&mut self) -> Result<(), DomainError> {
         self.audio.stop()?;
         self.external = None;
+        self.before_external = None;
         self.state.status = PlaybackStatus::Stopped;
         self.state.current_track_id = None;
         self.state.position = Duration::ZERO;
@@ -166,6 +172,7 @@ impl PlayerUseCase {
                     // A cast track never advances the queue.
                     let _ = self.audio.stop();
                     self.state.status = PlaybackStatus::Stopped;
+                    self.state.position = Duration::ZERO;
                     return;
                 }
                 let _ = self.handle_finished();
@@ -213,6 +220,12 @@ impl PlayerUseCase {
         if !playing {
             self.audio.pause()?;
         }
+        if self.external.is_none() {
+            // The first cast track: what was here comes back after.
+            self.before_external = self.state.current_track_id.clone().map(|id| {
+                (id, self.state.position, self.state.duration, self.state.status)
+            });
+        }
         self.state.current_track_id = Some(track.id.clone());
         self.state.status = if playing {
             PlaybackStatus::Playing
@@ -243,10 +256,30 @@ impl PlayerUseCase {
         self.external.as_ref()
     }
 
-    /// Stop and forget the cast track (no-op when there is none).
+    /// Stop and forget the cast track (no-op when there is none). The track
+    /// current before it comes back, paused where it was.
     pub fn end_external(&mut self) {
-        if self.external.is_some() {
-            let _ = self.stop();
+        if self.external.is_none() {
+            return;
+        }
+        let before = self.before_external.take();
+        let _ = self.stop();
+        let Some((id, position, duration, status)) = before else {
+            return;
+        };
+        self.state.current_track_id = Some(id);
+        self.state.position = position;
+        self.state.duration = duration;
+        if status == PlaybackStatus::Stopped {
+            return;
+        }
+        // Loaded where it was, paused: play resumes it.
+        let Some(track) = self.current_track() else {
+            return;
+        };
+        let loaded = self.audio.play(&track.path, position);
+        if loaded.and_then(|()| self.audio.pause()).is_ok() {
+            self.state.status = PlaybackStatus::Paused;
         }
     }
 
