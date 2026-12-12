@@ -10,6 +10,13 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.media.MediaMetadata
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.VolumeProvider
+import android.net.wifi.WifiManager
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
@@ -80,6 +87,7 @@ class PlaybackService : Service() {
             )
             isActive = true
         }
+        applyRemote()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -131,6 +139,7 @@ class PlaybackService : Service() {
             getSystemService(NotificationManager::class.java).cancel(ID)
         }
         if (instance === this) instance = null
+        releaseCastLocks()
         session?.release()
         session = null
         super.onDestroy()
@@ -177,7 +186,7 @@ class PlaybackService : Service() {
             )
         }
         val notification = build(state)
-        if (state.playing || forceForeground) {
+        if (state.playing || forceForeground || casting) {
             try {
                 if (Build.VERSION.SDK_INT >= 29) {
                     startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
@@ -199,7 +208,7 @@ class PlaybackService : Service() {
         } else {
             manager.notify(ID, notification)
         }
-        if (!state.playing && foreground) {
+        if (!state.playing && !casting && foreground) {
             // Paused: the notification stays, but can be swiped away.
             stopForeground(STOP_FOREGROUND_DETACH)
             foreground = false
@@ -284,6 +293,22 @@ class PlaybackService : Service() {
             servicePending(action, request),
         ).build()
 
+    /** Routes the volume keys to the cast device while casting, else back to the phone. */
+    private fun applyRemote() {
+        val s = session ?: return
+        if (casting) {
+            val provider = remoteProvider ?: object : VolumeProvider(VOLUME_CONTROL_ABSOLUTE, STEPS, remoteStep) {
+                override fun onSetVolumeTo(volume: Int) = changeRemote(volume)
+                override fun onAdjustVolume(direction: Int) = changeRemote(currentVolume + direction)
+            }.also { remoteProvider = it }
+            s.setPlaybackToRemote(provider)
+        } else {
+            s.setPlaybackToLocal(
+                AudioAttributes.Builder().setLegacyStreamType(AudioManager.STREAM_MUSIC).build(),
+            )
+        }
+    }
+
     private fun stop() {
         // Forgotten now, not at onDestroy: a show() right after starts a
         // fresh service instead of updating this stopping one.
@@ -326,6 +351,17 @@ class PlaybackService : Service() {
         private const val CMD_SEEK = 5
         private const val CMD_STOP = 6
 
+        private const val STEPS = 20
+
+        /** A cast is on: locks held, service in the foreground, remote volume. Main thread only. */
+        private var casting = false
+        private var remoteStep = STEPS / 2
+        private var remoteProvider: VolumeProvider? = null
+        private var wakeLock: PowerManager.WakeLock? = null
+        private var wifiLock: WifiManager.WifiLock? = null
+        private var appContext: Context? = null
+        private val main = Handler(Looper.getMainLooper())
+
         /** Main thread only. */
         private var instance: PlaybackService? = null
 
@@ -334,6 +370,88 @@ class PlaybackService : Service() {
 
         @JvmStatic
         external fun nativeMediaCommand(code: Int, arg: Long)
+
+        @JvmStatic
+        external fun nativeCastStop()
+
+        @JvmStatic
+        external fun nativeRemoteVolume(level: Float)
+
+        /** The activity registers itself to give the casting state a context. Main thread only. */
+        fun attach(activity: MusicActivity) {
+            appContext = activity.applicationContext
+        }
+
+        /** Whether a cast is on (the activity's volume keys follow it). Main thread only. */
+        fun isCasting() = casting
+
+        /** A cast starts or ends (any thread). */
+        @JvmStatic
+        fun casting(on: Boolean) {
+            main.post { applyCasting(on) }
+        }
+
+        /** The cast device's volume, 0..=1 (any thread). */
+        @JvmStatic
+        fun remoteVolume(level: Float) {
+            main.post {
+                remoteStep = Math.round(level.coerceIn(0f, 1f) * STEPS)
+                remoteProvider?.currentVolume = remoteStep
+            }
+        }
+
+        private fun changeRemote(step: Int) {
+            remoteStep = step.coerceIn(0, STEPS)
+            remoteProvider?.currentVolume = remoteStep
+            try {
+                nativeRemoteVolume(remoteStep / STEPS.toFloat())
+            } catch (e: UnsatisfiedLinkError) {
+                Log.w(TAG, "native library not loaded", e)
+            }
+        }
+
+        private fun applyCasting(on: Boolean) {
+            casting = on
+            if (on) acquireCastLocks() else releaseCastLocks()
+            if (!on) remoteProvider = null
+            MusicActivity.current?.applyVolumeStream()
+            val running = instance
+            if (running != null) {
+                running.applyRemote()
+                // Foreground rule changes: re-render what is shown.
+                desired?.let { running.render(it) }
+            }
+        }
+
+        private fun acquireCastLocks() {
+            val context = appContext ?: return
+            if (wakeLock == null) {
+                wakeLock = context.getSystemService(PowerManager::class.java)
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "listeningUnicorns:cast")
+                    .apply {
+                        setReferenceCounted(false)
+                        acquire(MAX_CAST_LOCK_MS)
+                    }
+            }
+            if (wifiLock == null) {
+                val wifi = context.getSystemService(WifiManager::class.java)
+                @Suppress("DEPRECATION")
+                wifiLock = wifi?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "listeningUnicorns:cast")
+                    ?.apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+            }
+        }
+
+        private fun releaseCastLocks() {
+            wakeLock?.let { if (it.isHeld) it.release() }
+            wakeLock = null
+            wifiLock?.let { if (it.isHeld) it.release() }
+            wifiLock = null
+        }
+
+        private const val MAX_CAST_LOCK_MS = 12L * 60 * 60 * 1000
 
         private fun command(code: Int, arg: Long) {
             try {
@@ -356,6 +474,7 @@ class PlaybackService : Service() {
         ) {
             val state = State(title, artist, album, durationMs, positionMs, playing, cover)
             desired = state
+            if (casting) acquireCastLocks() // a restarted service re-takes what it lost
             val running = instance
             if (running != null) {
                 running.render(state)
@@ -373,6 +492,11 @@ class PlaybackService : Service() {
          * the process ends, audio engine included. Main thread only.
          */
         fun closeApp(context: Context) {
+            try {
+                nativeCastStop()
+            } catch (e: UnsatisfiedLinkError) {
+                Log.w(TAG, "native library not loaded", e)
+            }
             command(CMD_STOP, 0)
             hide()
             PlayerWidget.update(context, null, "", false, null)

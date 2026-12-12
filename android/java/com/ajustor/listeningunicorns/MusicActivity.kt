@@ -54,7 +54,9 @@ class MusicActivity : RuneActivity() {
         if (!hasStorage() && !asked()) requestStorage()
         // Volume keys change the media volume even while paused, and the
         // in-app slider follows them.
-        volumeControlStream = AudioManager.STREAM_MUSIC
+        PlaybackService.attach(this)
+        current = this
+        applyVolumeStream()
         contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, volumeObserver)
         reportVolume()
     }
@@ -62,6 +64,7 @@ class MusicActivity : RuneActivity() {
     override fun onResume() {
         super.onResume()
         report() // the permission may have changed in the system settings
+        applyVolumeStream()
         reportVolume()
         nativeForeground(true)
     }
@@ -345,7 +348,17 @@ class MusicActivity : RuneActivity() {
         }
     }
 
+    /** The volume keys drive the cast device's volume while casting, else the media volume. */
+    fun applyVolumeStream() {
+        volumeControlStream = if (PlaybackService.isCasting()) {
+            AudioManager.USE_DEFAULT_STREAM_TYPE
+        } else {
+            AudioManager.STREAM_MUSIC
+        }
+    }
+
     override fun onDestroy() {
+        if (current === this) current = null
         contentResolver.unregisterContentObserver(volumeObserver)
         releaseAudio()
         super.onDestroy()
@@ -370,6 +383,9 @@ class MusicActivity : RuneActivity() {
     private external fun nativeForeground(on: Boolean)
 
     companion object {
+        /** The live activity, if any. Main thread only. */
+        var current: MusicActivity? = null
+
         private const val REQUEST = 0x4d50
         private const val REQUEST_NOTIFICATIONS = 0x4d51
         private const val ASKED = "storage_asked"
