@@ -28,6 +28,7 @@ use infrastructure::persistence::cast_store::TrustedDevice;
 use infrastructure::persistence::download_index::DownloadIndex;
 use infrastructure::persistence::library_index::JsonLibraryIndex;
 use infrastructure::persistence::source_store::SourceStore;
+use infrastructure::remote::bandcamp::{self, BandcampClient};
 use infrastructure::remote::subsonic::SubsonicClient;
 use rune::{Image, ImageCache, TextEdit, Tx, Waker};
 
@@ -165,15 +166,10 @@ fn book_event(book: &Mutex<Book>, event: DownloadEvent) -> Msg {
         }
         DownloadEvent::FinishedAlbum { id, files } => {
             settle_book(book, id);
-            let mut landed = Landed::Indexed;
-            for (path, r#ref) in files {
-                match land(book, &path, r#ref) {
-                    Landed::Dropped => landed = Landed::Dropped,
-                    Landed::Failed(e) if landed == Landed::Indexed => landed = Landed::Failed(e),
-                    _ => {}
-                }
+            Msg::Landed {
+                id,
+                landed: land_album(book, files),
             }
-            Msg::Landed { id, landed }
         }
         DownloadEvent::Failed { id, .. } | DownloadEvent::Cancelled { id } => {
             settle_book(book, id);
@@ -239,6 +235,43 @@ fn land(book: &Mutex<Book>, path: &Path, r#ref: RemoteRef) -> Landed {
         }
         Err(e) => Landed::Failed(e.to_string()),
     }
+}
+
+/// Lands every file of an album (see `land`). One outcome for the album:
+/// `Dropped` when its source was deleted meanwhile (every file is then
+/// deleted, those already indexed too), else the first failure, else `Indexed`.
+fn land_album(book: &Mutex<Book>, files: Vec<(PathBuf, RemoteRef)>) -> Landed {
+    let mut indexed = Vec::new();
+    let mut failed = None;
+    let mut dropped = false;
+    for (path, r#ref) in files {
+        if dropped {
+            let _ = services().library.remove_file(&path);
+            continue;
+        }
+        match land(book, &path, r#ref) {
+            Landed::Indexed => indexed.push(path),
+            Landed::Dropped => dropped = true,
+            Landed::Failed(e) => {
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    if !dropped {
+        return failed.map_or(Landed::Indexed, Landed::Failed);
+    }
+    // The source went away between two files: the earlier ones go too.
+    for path in &indexed {
+        let _ = services().library.remove_file(path);
+    }
+    let mut b = lock_book(book);
+    for path in &indexed {
+        b.index.remove(path);
+    }
+    if !indexed.is_empty() {
+        let _ = b.index.save();
+    }
+    Landed::Dropped
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -427,9 +460,13 @@ pub enum Cover {
 /// printed (see the hand-written `Debug`).
 pub struct SourceForm {
     pub editing: Option<SourceId>,
+    pub kind: SourceKind,
+    /// Bandcamp: the download format's key (see `bandcamp::FORMATS`).
+    pub format: String,
     pub name: TextEdit,
     pub url: TextEdit,
     pub user: TextEdit,
+    /// The password, or Bandcamp's `identity` cookie as pasted.
     pub password: TextEdit,
     pub testing: bool,
     pub result: Option<Result<(), String>>,
@@ -447,13 +484,30 @@ fn origin(url: &str) -> String {
     format!("{scheme}://{host}")
 }
 
+/// Where Bandcamp sources point (there is no address to type).
+const BANDCAMP_URL: &str = "https://bandcamp.com";
+
 impl SourceForm {
     fn new(editing: Option<&Source>, generation: u64) -> Self {
+        let kind = editing.map_or(SourceKind::Subsonic, |s| s.kind.clone());
+        Self::with_kind(editing, kind, generation)
+    }
+
+    fn with_kind(editing: Option<&Source>, kind: SourceKind, generation: u64) -> Self {
         let text =
             |f: fn(&Source) -> &String| TextEdit::new(editing.map(f).cloned().unwrap_or_default());
+        let name = match (editing, &kind) {
+            (None, SourceKind::Bandcamp) => TextEdit::new("Bandcamp"),
+            _ => text(|s| &s.name),
+        };
+        let format = editing
+            .and_then(|s| s.format.clone())
+            .unwrap_or_else(|| bandcamp::FORMATS[0].0.to_string());
         Self {
             editing: editing.map(|s| s.id.clone()),
-            name: text(|s| &s.name),
+            kind,
+            format,
+            name,
             url: text(|s| &s.base_url),
             user: text(|s| &s.user),
             password: TextEdit::new("").secure(),
@@ -467,6 +521,9 @@ impl SourceForm {
     /// The stored password may only be reused for the server it was saved for:
     /// a new host needs the password typed again.
     fn password_required(&self) -> bool {
+        if self.kind == SourceKind::Bandcamp {
+            return self.editing.is_none();
+        }
         match &self.stored_origin {
             None => true,
             Some(stored) => *stored != origin(&self.url.text),
@@ -509,6 +566,8 @@ impl std::fmt::Debug for SourceForm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SourceForm")
             .field("editing", &self.editing)
+            .field("kind", &self.kind)
+            .field("format", &self.format)
             .field("name", &self.name.text)
             .field("url", &self.url.text)
             .field("user", &self.user.text)
@@ -563,10 +622,46 @@ pub(crate) enum RemoteData {
 type CoverRequest = (String, Arc<dyn MusicSourcePort>, String);
 
 /// A download planned but not started yet (held while a scan runs).
-struct Held {
-    source: Arc<dyn MusicSourcePort>,
-    track: RemoteTrack,
-    dest: PathBuf,
+enum Held {
+    Track {
+        source: Arc<dyn MusicSourcePort>,
+        track: RemoteTrack,
+        dest: PathBuf,
+    },
+    /// A whole album, extracted into `dir` (`skip`: titles already here).
+    Album {
+        source: Arc<dyn MusicSourcePort>,
+        album: RemoteAlbum,
+        skip: HashSet<RemoteRef>,
+        dir: PathBuf,
+    },
+}
+
+impl Held {
+    /// The title's or the album's origin.
+    fn origin(&self) -> &RemoteRef {
+        match self {
+            Held::Track { track, .. } => &track.r#ref,
+            Held::Album { album, .. } => &album.r#ref,
+        }
+    }
+
+    /// The title's file or the album's folder.
+    fn dest(&self) -> &Path {
+        match self {
+            Held::Track { dest, .. } => dest,
+            Held::Album { dir, .. } => dir,
+        }
+    }
+}
+
+/// What a source selling whole albums only has to resolve into albums first.
+enum AlbumFetch {
+    /// An album, and the artist whose page it was listed on, if any.
+    Album(RemoteRef, Option<RemoteRef>),
+    Artist(RemoteRef),
+    /// The albums these titles belong to.
+    Tracks(Vec<RemoteTrack>),
 }
 
 /// What "Tout télécharger" has to list on the server first.
@@ -606,6 +701,9 @@ pub(crate) enum Msg {
     RemoteCover(String, Option<Vec<u8>>),
     /// The titles "Tout télécharger" asked the server for.
     Fetched(SourceId, Result<Vec<RemoteTrack>, String>),
+    /// The albums (and their titles) to download whole from a source selling
+    /// whole albums only.
+    AlbumsFetched(SourceId, Result<Vec<(RemoteAlbum, Vec<RemoteTrack>)>, String>),
     /// The offline folder was resolved off the UI thread: go on with the downloads.
     OfflineReady(PathBuf, SourceId, Vec<RemoteTrack>),
     /// A download finished and was booked by the queue's worker (in place of
@@ -730,6 +828,8 @@ pub struct App {
     offline_dir: Option<PathBuf>,
     /// A stand-in for the server clients (previews and tests).
     client_override: Option<Arc<dyn MusicSourcePort>>,
+    /// Bandcamp clients, kept so that their collection cache survives.
+    bandcamp_clients: Mutex<HashMap<SourceId, Arc<BandcampClient>>>,
     /// The queue the downloads go to.
     queue: Arc<DownloadUseCase>,
     /// Jobs handed to the queue and not settled: destination and origin.
@@ -859,6 +959,7 @@ impl App {
             pending_remote_delete: None,
             offline_dir: None,
             client_override: None,
+            bandcamp_clients: Mutex::new(HashMap::new()),
             queue: services().downloads.clone(),
             inflight: HashMap::new(),
             held: Vec::new(),
@@ -1428,14 +1529,48 @@ impl App {
 
     // ── Sources ───────────────────────────────────────────────────────────────
 
-    /// A client for the stored source, built from its password each call.
+    /// A client for the stored source: a Subsonic one is built from its
+    /// password each call, a Bandcamp one is kept (its collection is cached).
     pub fn client(&self, id: &SourceId) -> Option<Arc<dyn MusicSourcePort>> {
         if let Some(fake) = &self.client_override {
             return Some(fake.clone());
         }
         let source = self.sources.sources().iter().find(|s| &s.id == id)?;
-        let secret = self.sources.secret(id)?;
-        Some(Arc::new(SubsonicClient::new(source, secret)))
+        match source.kind {
+            SourceKind::Subsonic => {
+                let secret = self.sources.secret(id)?;
+                Some(Arc::new(SubsonicClient::new(source, secret)))
+            }
+            SourceKind::Bandcamp => {
+                let mut clients = self.bandcamp_clients.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(client) = clients.get(id) {
+                    return Some(client.clone());
+                }
+                let secret = self.sources.secret(id)?;
+                let client = Arc::new(BandcampClient::new(source, secret));
+                clients.insert(id.clone(), client.clone());
+                Some(client)
+            }
+        }
+    }
+
+    /// Does this source sell whole albums only? (No client is built.)
+    pub fn whole_albums(&self, id: &SourceId) -> bool {
+        if let Some(fake) = &self.client_override {
+            return fake.whole_albums();
+        }
+        self.sources
+            .sources()
+            .iter()
+            .any(|s| &s.id == id && s.kind == SourceKind::Bandcamp)
+    }
+
+    /// Drops the kept client of a source (its settings or its cookie changed).
+    fn forget_client(&self, id: &SourceId) {
+        self.bandcamp_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
     }
 
     /// Opens the form to add a source, or to edit `id`.
@@ -1445,12 +1580,44 @@ impl App {
         self.source_form = Some(SourceForm::new(source, self.form_generation));
     }
 
+    /// Opens the form to add a source of this kind.
+    pub fn open_source_form_kind(&mut self, kind: SourceKind) {
+        self.form_generation += 1;
+        self.source_form = Some(SourceForm::with_kind(None, kind, self.form_generation));
+    }
+
+    /// Fills the cookie field of the open Bandcamp form (the login page hands it over).
+    pub fn set_bandcamp_cookie(&mut self, value: String) {
+        if let Some(form) = &mut self.source_form
+            && form.kind == SourceKind::Bandcamp
+        {
+            form.password = TextEdit::new(value).secure();
+            form.result = None;
+        }
+    }
+
+    /// Picks the download format of the open Bandcamp form.
+    pub fn set_form_format(&mut self, key: &str) {
+        if let Some(form) = &mut self.source_form
+            && bandcamp::FORMATS.iter().any(|(k, _, _)| *k == key)
+        {
+            form.format = key.to_string();
+        }
+    }
+
     pub fn close_source_form(&mut self) {
         self.source_form = None;
     }
 
     /// Checks the form and stores the source. A failure is shown in the form.
     pub fn save_source(&mut self) {
+        let Some(form) = &self.source_form else {
+            return;
+        };
+        if form.kind == SourceKind::Bandcamp {
+            self.save_bandcamp();
+            return;
+        }
         let Some(form) = &mut self.source_form else {
             return;
         };
@@ -1486,8 +1653,17 @@ impl App {
         } else {
             self.sources.add(source, &password)
         };
+        self.stored(stored);
+    }
+
+    /// The form was saved, or tells why it could not be.
+    fn stored(&mut self, stored: Result<(), impl std::fmt::Display>) {
         match stored {
-            Ok(()) => self.source_form = None,
+            Ok(()) => {
+                if let Some(id) = self.source_form.take().and_then(|f| f.editing) {
+                    self.forget_client(&id);
+                }
+            }
             Err(e) => {
                 if let Some(f) = &mut self.source_form {
                     f.result = Some(Err(format!("Enregistrement impossible : {e}")));
@@ -1496,8 +1672,67 @@ impl App {
         }
     }
 
+    /// The Bandcamp form's cookie: the one pasted, cleaned, or the stored one
+    /// when the field is left empty while editing. `None`: none usable.
+    fn bandcamp_cookie(&self, form: &SourceForm) -> Option<String> {
+        if form.password.text.trim().is_empty()
+            && let Some(id) = &form.editing
+        {
+            return self.sources.secret(id);
+        }
+        bandcamp::parse_identity(&form.password.text)
+    }
+
+    /// The source a Bandcamp form describes.
+    fn bandcamp_source(form: &SourceForm) -> Source {
+        Source {
+            id: form.editing.clone().unwrap_or_default(),
+            kind: SourceKind::Bandcamp,
+            name: form.name.text.trim().to_string(),
+            base_url: BANDCAMP_URL.to_string(),
+            user: String::new(),
+            format: Some(form.format.clone()),
+        }
+    }
+
+    fn save_bandcamp(&mut self) {
+        let Some(form) = &self.source_form else {
+            return;
+        };
+        let source = Self::bandcamp_source(form);
+        let editing = form.editing.is_some();
+        let keep = editing && form.password.text.trim().is_empty();
+        let cookie = self.bandcamp_cookie(form);
+        let error = if source.name.is_empty() {
+            Some("Nom requis")
+        } else if cookie.is_none() {
+            Some("Cookie identity requis")
+        } else {
+            None
+        };
+        if let Some(e) = error {
+            if let Some(f) = &mut self.source_form {
+                f.result = Some(Err(e.to_string()));
+            }
+            return;
+        }
+        let cookie = cookie.unwrap_or_default();
+        let stored = if editing {
+            self.sources.update(source, (!keep).then_some(cookie.as_str()))
+        } else {
+            self.sources.add(source, &cookie)
+        };
+        self.stored(stored);
+    }
+
     /// Pings the server with the form's values, off the UI thread.
     pub fn test_source(&mut self) {
+        if let Some(form) = &self.source_form
+            && form.kind == SourceKind::Bandcamp
+        {
+            self.test_bandcamp();
+            return;
+        }
         let Some(form) = &mut self.source_form else {
             return;
         };
@@ -1534,6 +1769,39 @@ impl App {
         let waker = self.waker.clone();
         std::thread::spawn(move || {
             let result = SubsonicClient::new(&source, password)
+                .ping()
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::SourceTested(generation, result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Signs in to Bandcamp with the form's cookie, off the UI thread.
+    fn test_bandcamp(&mut self) {
+        let Some(form) = &self.source_form else {
+            return;
+        };
+        if form.testing {
+            return;
+        }
+        let cookie = self.bandcamp_cookie(form);
+        let source = Self::bandcamp_source(form);
+        let generation = form.generation;
+        let Some(form) = &mut self.source_form else {
+            return;
+        };
+        let Some(cookie) = cookie else {
+            form.result = Some(Err("Cookie identity requis".into()));
+            return;
+        };
+        form.testing = true;
+        form.result = None;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let result = BandcampClient::new(&source, cookie)
                 .ping()
                 .map_err(|e| e.to_string());
             let _ = tx.send(Msg::SourceTested(generation, result));
@@ -1583,6 +1851,7 @@ impl App {
             self.toast(format!("Suppression impossible : {e}"));
             return;
         }
+        self.forget_client(id);
         // Its downloads stop; what still lands is deleted (see `land`).
         self.book().removed.insert(id.clone());
         let jobs: Vec<JobId> = self
@@ -1594,7 +1863,7 @@ impl App {
         for job in jobs {
             self.queue.cancel(job);
         }
-        self.held.retain(|h| &h.track.r#ref.source != id);
+        self.held.retain(|h| &h.origin().source != id);
         if matches!(&self.view, View::Remote(s) | View::RemoteArtist(s, _) | View::RemoteAlbum(s, _) if s == id)
         {
             self.go(View::Albums);
@@ -1731,6 +2000,11 @@ impl App {
     /// Queues the titles that are not on the device yet. Their destinations
     /// are chosen here; the queue starts them once no scan is running.
     pub fn download_tracks(&mut self, source: SourceId, tracks: Vec<RemoteTrack>) {
+        if self.whole_albums(&source) {
+            // Only whole albums are sold: the titles' albums are downloaded.
+            self.fetch_albums(source, AlbumFetch::Tracks(tracks));
+            return;
+        }
         match self.known_offline_dir() {
             Some(root) => self.queue_tracks(&root, source, tracks),
             None => {
@@ -1768,7 +2042,7 @@ impl App {
             .inflight
             .values()
             .map(|(_, r)| r.clone())
-            .chain(self.held.iter().map(|h| h.track.r#ref.clone()))
+            .chain(self.held.iter().map(|h| h.origin().clone()))
             .collect();
         let mut planned = Vec::new();
         for track in tracks {
@@ -1780,7 +2054,7 @@ impl App {
                 p.exists() || taken.contains(&path_case_key(p))
             });
             taken.insert(path_case_key(&dest));
-            planned.push(Held {
+            planned.push(Held::Track {
                 source: client.clone(),
                 track,
                 dest,
@@ -1800,10 +2074,76 @@ impl App {
         }
     }
 
+    /// Queues whole albums (a source selling whole albums only), each into
+    /// its own folder. The titles already on the device are skipped; an album
+    /// that has them all, or that is already on its way, is not queued.
+    fn queue_albums(
+        &mut self,
+        root: &Path,
+        source: SourceId,
+        albums: Vec<(RemoteAlbum, Vec<RemoteTrack>)>,
+    ) {
+        let Some(client) = self.client(&source) else {
+            self.toast("Serveur introuvable");
+            return;
+        };
+        let mut known: HashSet<RemoteRef> = self
+            .inflight
+            .values()
+            .map(|(_, r)| r.clone())
+            .chain(self.held.iter().map(|h| h.origin().clone()))
+            .collect();
+        let mut planned = Vec::new();
+        {
+            let book = self.book();
+            for (album, tracks) in albums {
+                let skip: HashSet<RemoteRef> = tracks
+                    .iter()
+                    .filter(|t| book.index.contains_ref(&t.r#ref).is_some())
+                    .map(|t| t.r#ref.clone())
+                    .collect();
+                let complete = !tracks.is_empty() && skip.len() == tracks.len();
+                if complete || !known.insert(album.r#ref.clone()) {
+                    continue;
+                }
+                let dir = offline_path::album_dir(root, &album);
+                planned.push(Held::Album {
+                    source: client.clone(),
+                    album,
+                    skip,
+                    dir,
+                });
+            }
+        }
+        if planned.is_empty() {
+            self.toast("Déjà téléchargé");
+        } else if self.scanning {
+            // A scan deletes the `.part` files of the offline folder: wait for it.
+            self.held.extend(planned);
+            self.toast("Téléchargement dès la fin de l'analyse");
+        } else {
+            for job in planned {
+                self.start_download(job);
+            }
+        }
+    }
+
     fn start_download(&mut self, job: Held) {
-        let r#ref = job.track.r#ref.clone();
-        let id = self.queue.enqueue(job.source, job.track, job.dest.clone());
-        self.inflight.insert(id, (job.dest, r#ref));
+        let r#ref = job.origin().clone();
+        let (id, dest) = match job {
+            Held::Track {
+                source,
+                track,
+                dest,
+            } => (self.queue.enqueue(source, track, dest.clone()), dest),
+            Held::Album {
+                source,
+                album,
+                skip,
+                dir,
+            } => (self.queue.enqueue_album(source, album, skip, dir.clone()), dir),
+        };
+        self.inflight.insert(id, (dest, r#ref));
     }
 
     /// Starts the downloads held back by a scan, now finished.
@@ -1821,13 +2161,22 @@ impl App {
         self.inflight
             .values()
             .map(|(dest, _)| dest.clone())
-            .chain(self.held.iter().map(|h| h.dest.clone()))
+            .chain(self.held.iter().map(|h| h.dest().to_path_buf()))
             .collect()
     }
 
     /// "Tout télécharger" on an album: its titles are listed first when the
     /// page does not hold them.
     pub fn download_album(&mut self, source: SourceId, album: RemoteRef) {
+        if self.whole_albums(&source) {
+            let artist = match &self.view {
+                View::RemoteArtist(_, artist) => Some(artist.clone()),
+                _ => None,
+            };
+            self.toast("Préparation du téléchargement…");
+            self.fetch_albums(source, AlbumFetch::Album(album, artist));
+            return;
+        }
         let on_page = matches!(&self.view, View::RemoteAlbum(_, r) if *r == album);
         if on_page && !self.remote.loading && !self.remote.tracks.is_empty() {
             let tracks = self.remote.tracks.clone();
@@ -1839,7 +2188,68 @@ impl App {
 
     /// "Tout télécharger" on an artist: every title of every album.
     pub fn download_artist(&mut self, source: SourceId, artist: RemoteRef) {
+        if self.whole_albums(&source) {
+            self.toast("Préparation du téléchargement…");
+            self.fetch_albums(source, AlbumFetch::Artist(artist));
+            return;
+        }
         self.fetch_tracks(source, Fetch::Artist(artist));
+    }
+
+    /// Resolves what is asked into whole albums and their titles, on a
+    /// thread (the server may be asked), then queues them (`AlbumsFetched`).
+    fn fetch_albums(&mut self, source: SourceId, what: AlbumFetch) {
+        let Some(client) = self.client(&source) else {
+            self.toast("Serveur introuvable");
+            return;
+        };
+        let known_root = self.known_offline_dir();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let albums = || -> Result<Vec<RemoteAlbum>, domain::errors::SourceError> {
+                Ok(match what {
+                    AlbumFetch::Album(album, artist) => {
+                        let first = client.album_tracks(&album)?.into_iter().next();
+                        let found = first
+                            .and_then(|t| client.album_of(&t.r#ref))
+                            .or_else(|| client.album_of(&album));
+                        let found = match (found, artist) {
+                            (Some(a), _) => Some(a),
+                            (None, Some(artist)) => client
+                                .artist_albums(&artist)?
+                                .into_iter()
+                                .find(|a| a.r#ref == album),
+                            (None, None) => None,
+                        };
+                        found.into_iter().collect()
+                    }
+                    AlbumFetch::Artist(artist) => client.artist_albums(&artist)?,
+                    AlbumFetch::Tracks(tracks) => {
+                        let mut seen = HashSet::new();
+                        tracks
+                            .iter()
+                            .filter_map(|t| client.album_of(&t.r#ref))
+                            .filter(|a| seen.insert(a.r#ref.clone()))
+                            .collect()
+                    }
+                })
+            };
+            let result = albums().and_then(|albums| {
+                albums
+                    .into_iter()
+                    .map(|a| client.album_tracks(&a.r#ref).map(|t| (a, t)))
+                    .collect::<Result<Vec<_>, _>>()
+            });
+            // Resolved here, so that the UI thread finds it known.
+            if known_root.is_none() {
+                platform::offline_root();
+            }
+            let _ = tx.send(Msg::AlbumsFetched(source, result.map_err(|e| e.to_string())));
+            if let Some(w) = waker {
+                w();
+            }
+        });
     }
 
     fn fetch_tracks(&mut self, source: SourceId, what: Fetch) {
@@ -1951,6 +2361,12 @@ impl App {
     #[cfg(test)]
     pub(crate) fn worker_event(&self, event: DownloadEvent) {
         let _ = self.tx.send(book_event(&self.book, event));
+    }
+
+    /// The bookkeeping of `worker_event`, returning what the UI would be told.
+    #[cfg(test)]
+    pub(crate) fn worker_event_msg(&self, event: DownloadEvent) -> Msg {
+        book_event(&self.book, event)
     }
 
     #[cfg(test)]
@@ -2713,6 +3129,14 @@ fn drain_messages(s: &mut App) -> bool {
                 Err(e) => s.toast(format!("Téléchargement impossible : {e}")),
             },
             Msg::OfflineReady(root, source, tracks) => s.queue_tracks(&root, source, tracks),
+            Msg::AlbumsFetched(source, result) => match result {
+                Ok(albums) if albums.is_empty() => s.toast("Rien à télécharger"),
+                Ok(albums) => {
+                    let root = s.known_offline_dir().unwrap_or_else(platform::offline_root);
+                    s.queue_albums(&root, source, albums);
+                }
+                Err(e) => s.toast(format!("Téléchargement impossible : {e}")),
+            },
             Msg::CastWaiting { id, name } => {
                 s.toast(format!("En attente d'acceptation sur {name}…"));
                 s.cast_waiting = Some(id);

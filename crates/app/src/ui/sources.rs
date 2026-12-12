@@ -1,7 +1,9 @@
-//! Settings › Sources: the personal servers (Subsonic) the app can browse and
-//! download from, their add / edit form and the "delete files too?" question.
+//! Settings › Sources: the personal servers (Subsonic) and Bandcamp
+//! collections the app can browse and download from, their add / edit form
+//! and the "delete files too?" question.
 
-use domain::entities::source::Source;
+use domain::entities::source::{Source, SourceKind};
+use infrastructure::remote::bandcamp;
 use rune::{Color, El, TextEdit, Transition, Tx, col, el, row, text, text_input};
 
 use super::theme::{Palette, SMOOTH, SNAPPY, font, rgb};
@@ -12,7 +14,7 @@ use crate::state::{App, SourceForm};
 /// The "Sources" card: the list, the form (when open) and the offline folder.
 pub fn card(s: &App, p: &Palette) -> El {
     let mut body = col().key("settings/sources").gap(12.0).child(
-        text("Serveurs personnels (Subsonic, Navidrome…) : parcourir, écouter et télécharger.")
+        text("Serveurs personnels (Subsonic, Navidrome…) et collection Bandcamp : parcourir et télécharger.")
             .font(font::SMALL)
             .color(p.dim)
             .wrap(),
@@ -22,14 +24,28 @@ pub fn card(s: &App, p: &Palette) -> El {
     }
     body = match &s.source_form {
         Some(form) => body.child(form_view(form, p)),
-        None => body.child(pill(
-            "sources/add",
-            Some(&icons::DOWNLOAD),
-            "Ajouter un serveur",
-            true,
-            p,
-            |s: &mut App| s.open_source_form(None),
-        )),
+        None => body.child(
+            row()
+                .key("sources/add-row")
+                .gap(10.0)
+                .flex_wrap()
+                .child(pill(
+                    "sources/add",
+                    Some(&icons::DOWNLOAD),
+                    "Ajouter un serveur",
+                    true,
+                    p,
+                    |s: &mut App| s.open_source_form(None),
+                ))
+                .child(pill(
+                    "sources/add-bandcamp",
+                    Some(&icons::DOWNLOAD),
+                    "Ajouter Bandcamp",
+                    false,
+                    p,
+                    |s: &mut App| s.open_source_form_kind(SourceKind::Bandcamp),
+                )),
+        ),
     };
     if !cfg!(any(target_os = "android", target_os = "ios")) {
         body = body.child(pill_open_folder(p));
@@ -80,11 +96,7 @@ fn source_row(src: &Source, p: &Palette) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(text(src.name.clone()).font(font::BODY).color(p.text))
-                .child(
-                    text(format!("{} · {}", src.user, src.base_url))
-                        .font(font::SMALL)
-                        .color(p.dim),
-                ),
+                .child(text(row_detail(src)).font(font::SMALL).color(p.dim)),
         );
     row()
         .w_full()
@@ -111,6 +123,17 @@ fn source_row(src: &Source, p: &Palette) -> El {
             "Supprimer",
             move |s: &mut App| s.ask_delete_source(&delete_id),
         ))
+}
+
+/// The second line of a source's row: its account, or Bandcamp's format.
+fn row_detail(src: &Source) -> String {
+    match src.kind {
+        SourceKind::Subsonic => format!("{} · {}", src.user, src.base_url),
+        SourceKind::Bandcamp => format!(
+            "Bandcamp · {}",
+            bandcamp::format_label(src.format.as_deref().unwrap_or(bandcamp::FORMATS[0].0))
+        ),
+    }
 }
 
 type Lens = fn(&mut SourceForm) -> &mut TextEdit;
@@ -140,7 +163,62 @@ fn field(key: &str, label: &str, hint: &str, edit: &TextEdit, lens: Lens, p: &Pa
         )
 }
 
+/// The Bandcamp fields: the `identity` cookie and the download format.
+fn bandcamp_fields(f: &SourceForm, p: &Palette) -> El {
+    let mut formats = row().key("sources/form/formats").gap(8.0).flex_wrap();
+    for (key, label, _) in bandcamp::FORMATS {
+        formats = formats.child(pill(
+            &format!("sources/form/format/{key}"),
+            None,
+            label,
+            f.format == key,
+            p,
+            move |s: &mut App| s.set_form_format(key),
+        ));
+    }
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(field(
+            "password",
+            "Cookie identity",
+            if f.editing.is_some() {
+                "Laisser vide pour le garder"
+            } else {
+                "identity"
+            },
+            &f.password,
+            |f| &mut f.password,
+            p,
+        ))
+        .child(
+            text("Navigateur connecté à bandcamp.com › outils de développement › Stockage › Cookies › identity")
+                .key("sources/form/cookie-help")
+                .font(font::SMALL)
+                .color(p.dim)
+                .wrap(),
+        )
+        .child(text("Format").font(font::TINY).color(p.dim))
+        .child(formats)
+}
+
 fn form_view(f: &SourceForm, p: &Palette) -> El {
+    if f.kind == SourceKind::Bandcamp {
+        let form = col()
+            .key("sources/form")
+            .w_full()
+            .gap(10.0)
+            .child(field(
+                "name",
+                "Nom",
+                "Bandcamp",
+                &f.name,
+                |f| &mut f.name,
+                p,
+            ))
+            .child(bandcamp_fields(f, p));
+        return form_end(form, f, p);
+    }
     let mut form = col()
         .key("sources/form")
         .w_full()
@@ -184,7 +262,11 @@ fn form_view(f: &SourceForm, p: &Palette) -> El {
             |f| &mut f.password,
             p,
         ));
+    form_end(form, f, p)
+}
 
+/// The form's buttons and the outcome of the last test or save.
+fn form_end(mut form: El, f: &SourceForm, p: &Palette) -> El {
     let test_label = if f.testing { "Test…" } else { "Tester" };
     let mut actions = row().key("sources/form/actions").gap(10.0).flex_wrap();
     actions = actions

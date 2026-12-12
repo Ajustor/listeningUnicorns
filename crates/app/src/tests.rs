@@ -509,6 +509,103 @@ mod downloads {
     }
 
     #[test]
+    fn finished_album_indexes_every_file() {
+        let dir = temp("album");
+        let files: Vec<_> = ["01 - Un.wav", "02 - Deux.wav"]
+            .iter()
+            .map(|f| dir.join("Serveurs/s/Artiste/Album").join(f))
+            .collect();
+        files.iter().for_each(|f| wav(f));
+        let mut s = app();
+        let (a, b) = (remote("a1#1"), remote("a1#2"));
+        queued(&mut s, 7, "Album");
+        let msg = s.worker_event_msg(DownloadEvent::FinishedAlbum {
+            id: 7,
+            files: vec![(files[0].clone(), a.clone()), (files[1].clone(), b.clone())],
+        });
+        assert!(matches!(
+            msg,
+            crate::state::Msg::Landed {
+                id: 7,
+                landed: crate::state::Landed::Indexed
+            }
+        ));
+        assert_eq!(s.book().index.contains_ref(&a), Some(files[0].as_path()));
+        assert_eq!(s.book().index.contains_ref(&b), Some(files[1].as_path()));
+        assert!(s.book().pending.is_empty());
+        let lib = crate::state::services().library.get_all_tracks().unwrap();
+        assert!(files.iter().all(|f| lib.iter().any(|t| &t.path == f)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finished_album_of_removed_source_is_dropped() {
+        use domain::entities::source::{Source, SourceKind};
+        let dir = temp("album-removed");
+        let files: Vec<_> = ["01 - Un.wav", "02 - Deux.wav"]
+            .iter()
+            .map(|f| dir.join("Serveurs/s/Artiste/Album").join(f))
+            .collect();
+        files.iter().for_each(|f| wav(f));
+        let mut s = app();
+        let id = SourceId::new();
+        s.sources
+            .add(
+                Source {
+                    id: id.clone(),
+                    kind: SourceKind::Bandcamp,
+                    name: "Bandcamp".into(),
+                    base_url: "https://bandcamp.com".into(),
+                    user: String::new(),
+                    format: None,
+                },
+                "abc",
+            )
+            .unwrap();
+        s.ask_delete_source(&id);
+        assert!(s.sources.sources().is_empty());
+        let r = |item: &str| RemoteRef {
+            source: id.clone(),
+            item: item.into(),
+        };
+        queued(&mut s, 8, "Album");
+        let msg = s.worker_event_msg(DownloadEvent::FinishedAlbum {
+            id: 8,
+            files: vec![(files[0].clone(), r("a1#1")), (files[1].clone(), r("a1#2"))],
+        });
+        assert!(matches!(
+            msg,
+            crate::state::Msg::Landed {
+                id: 8,
+                landed: crate::state::Landed::Dropped
+            }
+        ));
+        assert!(files.iter().all(|f| !f.exists()), "every file is deleted");
+        assert!(s.book().index.paths_of_source(&id).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_album_toast_names_the_album() {
+        let mut s = app();
+        queued(&mut s, 9, "Mon album");
+        s.tx.send(crate::state::Msg::Landed {
+            id: 9,
+            landed: crate::state::Landed::Failed("illisible".into()),
+        })
+        .unwrap();
+        s.drain();
+        assert!(s.downloads.is_empty());
+        assert!(
+            s.toasts
+                .iter()
+                .any(|t| t.text == "Échec : Mon album (illisible)"),
+            "{:?}",
+            s.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn finished_download_is_booked_without_the_ui() {
         let config = config_dir();
         let dir = temp("booked");
@@ -1096,6 +1193,114 @@ mod sources {
         assert_eq!(s.sources.sources()[0].base_url, "https://nas.local/autre");
         assert_eq!(s.sources.secret(&id).as_deref(), Some("secret1"));
     }
+
+    #[test]
+    fn bandcamp_form_saves_kind_format_and_parsed_cookie() {
+        let mut s = app();
+        s.open_source_form_kind(SourceKind::Bandcamp);
+        let f = s.source_form.as_ref().unwrap();
+        assert_eq!(f.kind, SourceKind::Bandcamp);
+        assert_eq!(f.name.text, "Bandcamp");
+        assert_eq!(f.format, "flac");
+        s.set_bandcamp_cookie(" identity=abc ".into());
+        s.set_form_format("mp3-320");
+        s.save_source();
+        assert!(s.source_form.is_none(), "{:?}", s.source_form);
+        let src = s.sources.sources()[0].clone();
+        assert_eq!(src.kind, SourceKind::Bandcamp);
+        assert_eq!(src.format.as_deref(), Some("mp3-320"));
+        assert_eq!(src.base_url, "https://bandcamp.com");
+        assert_eq!(src.user, "");
+        assert_eq!(s.sources.secret(&src.id).as_deref(), Some("abc"));
+        assert!(s.client(&src.id).is_some_and(|c| c.whole_albums()));
+
+        // Editing with an empty cookie keeps the stored one.
+        s.open_source_form(Some(&src.id));
+        let f = s.source_form.as_ref().unwrap();
+        assert_eq!(f.kind, SourceKind::Bandcamp);
+        assert_eq!(f.format, "mp3-320");
+        s.set_form_format("aac-hi");
+        s.save_source();
+        assert!(s.source_form.is_none());
+        assert_eq!(s.sources.sources()[0].format.as_deref(), Some("aac-hi"));
+        assert_eq!(s.sources.secret(&src.id).as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn bandcamp_form_requires_cookie() {
+        let mut s = app();
+        s.open_source_form_kind(SourceKind::Bandcamp);
+        for bad in ["", "  ", "session=1; other=2"] {
+            s.set_bandcamp_cookie(bad.into());
+            s.save_source();
+            let f = s.source_form.as_ref().expect("the form stays open");
+            assert_eq!(
+                f.result,
+                Some(Err("Cookie identity requis".to_string())),
+                "{bad}"
+            );
+            s.test_source();
+            let f = s.source_form.as_ref().unwrap();
+            assert_eq!(
+                f.result,
+                Some(Err("Cookie identity requis".to_string())),
+                "{bad}"
+            );
+            assert!(!f.testing);
+        }
+        assert!(s.sources.sources().is_empty());
+    }
+
+    #[test]
+    fn bandcamp_form_debug_hides_the_cookie() {
+        let mut s = app();
+        s.open_source_form_kind(SourceKind::Bandcamp);
+        s.set_bandcamp_cookie("identity=hunter2".into());
+        let dbg = format!("{:?}", s.source_form.as_ref().unwrap());
+        assert!(!dbg.contains("hunter2"));
+    }
+
+    #[test]
+    fn old_subsonic_form_unchanged() {
+        let mut s = app();
+        s.open_source_form(None);
+        assert_eq!(s.source_form.as_ref().unwrap().kind, SourceKind::Subsonic);
+        fill(&mut s, "Maison", "https://nas.local", "alice", "pw");
+        s.save_source();
+        let src = s.sources.sources()[0].clone();
+        assert_eq!(src.kind, SourceKind::Subsonic);
+        assert_eq!(src.format, None);
+        assert_eq!(s.sources.secret(&src.id).as_deref(), Some("pw"));
+        assert!(s.client(&src.id).is_some_and(|c| !c.whole_albums()));
+    }
+
+    #[test]
+    fn bandcamp_row_shows_format_label() {
+        let mut rt = settings((1120.0, 760.0));
+        tap(&mut rt, "sources/add-bandcamp");
+        assert!(rt.find("sources/form/format/mp3-v0").is_some());
+        assert!(
+            rt.find("sources/form/url").is_none(),
+            "no address for Bandcamp"
+        );
+        tap(&mut rt, "sources/form/format/mp3-v0");
+        rt.state.set_bandcamp_cookie("abc".into());
+        rt.invalidate();
+        rt.frame(0.0);
+        tap(&mut rt, "sources/form/save");
+        assert!(rt.state.source_form.is_none());
+        rt.invalidate();
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .collect();
+        assert!(texts.iter().any(|t| t == "Bandcamp · MP3 V0"), "{texts:?}");
+    }
 }
 
 // ── Browsing a server and downloading ────────────────────────────────────────
@@ -1122,6 +1327,10 @@ mod remote {
         browse_done: AtomicBool,
         hold_download: AtomicBool,
         downloads: AtomicUsize,
+        /// Sells whole albums only (like Bandcamp).
+        whole: AtomicBool,
+        /// The `skip` set of each `download_album` call.
+        skips: std::sync::Mutex<Vec<std::collections::HashSet<RemoteRef>>>,
     }
 
     impl FakeSource {
@@ -1133,6 +1342,8 @@ mod remote {
                 browse_done: AtomicBool::new(false),
                 hold_download: AtomicBool::new(false),
                 downloads: AtomicUsize::new(0),
+                whole: AtomicBool::new(false),
+                skips: std::sync::Mutex::new(Vec::new()),
             })
         }
 
@@ -1268,6 +1479,47 @@ mod remote {
                 .map_err(|e| SourceError::Io(e.to_string()))?;
             progress(5, Some(5));
             Ok(())
+        }
+
+        fn whole_albums(&self) -> bool {
+            self.whole.load(SeqCst)
+        }
+
+        fn album_of(&self, track: &RemoteRef) -> Option<RemoteAlbum> {
+            if !self.whole_albums() {
+                return None;
+            }
+            match track.item.as_str() {
+                "al1" | "t1" | "t2" | "t3" => Some(self.album("al1", "Marées", "Nova Lune", 3)),
+                "al2" | "u1" | "u2" => Some(self.album("al2", "Reflux", "Nova Lune", 2)),
+                _ => None,
+            }
+        }
+
+        fn download_album(
+            &self,
+            album: &RemoteRef,
+            dir: &std::path::Path,
+            skip: &std::collections::HashSet<RemoteRef>,
+            progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
+        ) -> Result<Vec<(RemoteRef, PathBuf)>, SourceError> {
+            while self.hold_download.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.skips.lock().unwrap().push(skip.clone());
+            std::fs::create_dir_all(dir).map_err(|e| SourceError::Io(e.to_string()))?;
+            let mut files = Vec::new();
+            for t in self.tracks_of(&album.item) {
+                if skip.contains(&t.r#ref) {
+                    continue;
+                }
+                self.downloads.fetch_add(1, SeqCst);
+                let path = dir.join(format!("{} - {}.mp3", t.track_number.unwrap_or(0), t.title));
+                std::fs::write(&path, b"audio").map_err(|e| SourceError::Io(e.to_string()))?;
+                files.push((t.r#ref, path));
+            }
+            progress(5, Some(5));
+            Ok(files)
         }
     }
 
@@ -1728,6 +1980,136 @@ mod remote {
         std::thread::sleep(Duration::from_millis(200));
         s.drain();
         assert_eq!(s.remote_cover_count(), 0);
+    }
+
+    #[test]
+    fn whole_album_source_queues_one_album_job() {
+        let (mut s, fake, id, root) = setup();
+        fake.whole.store(true, SeqCst);
+        fake.hold_download.store(true, SeqCst);
+        s.download_album(id.clone(), fake.rref("al1"));
+        wait_for(&mut s, |s| !s.downloads.is_empty());
+        let titles: Vec<_> = s.downloads.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["Marées"]);
+        let album = fake.album("al1", "Marées", "Nova Lune", 3);
+        assert_eq!(
+            s.queued_destinations(),
+            [application::offline_path::album_dir(&root, &album)]
+        );
+        // Asking again while it runs queues nothing more.
+        s.download_tracks(id, vec![fake.track("t2", "Phare", "Marées", 2)]);
+        std::thread::sleep(Duration::from_millis(200));
+        s.drain();
+        assert_eq!(s.downloads.len(), 1);
+        fake.hold_download.store(false, SeqCst);
+        wait_for(&mut s, |s| s.downloads.is_empty());
+        assert_eq!(fake.downloads.load(SeqCst), 3);
+        assert_eq!(fake.skips.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn whole_album_tracks_and_artist_are_grouped_by_album() {
+        let (mut s, fake, id, _root) = setup();
+        fake.whole.store(true, SeqCst);
+        fake.hold_download.store(true, SeqCst);
+        s.download_tracks(
+            id.clone(),
+            vec![
+                fake.track("t1", "Sel", "Marées", 1),
+                fake.track("t3", "Écume", "Marées", 3),
+                fake.track("u2", "Jusant", "Reflux", 2),
+            ],
+        );
+        wait_for(&mut s, |s| s.downloads.len() == 2);
+        let mut titles: Vec<_> = s.downloads.iter().map(|r| r.title.clone()).collect();
+        titles.sort();
+        assert_eq!(titles, ["Marées", "Reflux"]);
+        fake.hold_download.store(false, SeqCst);
+        wait_for(&mut s, |s| s.downloads.is_empty());
+        assert_eq!(fake.downloads.load(SeqCst), 5);
+    }
+
+    #[test]
+    fn whole_album_artist_queues_one_job_per_album() {
+        let (mut s, fake, id, _root) = setup();
+        fake.whole.store(true, SeqCst);
+        fake.hold_download.store(true, SeqCst);
+        s.download_artist(id, fake.rref("ar1"));
+        wait_for(&mut s, |s| s.downloads.len() == 2);
+        fake.hold_download.store(false, SeqCst);
+        wait_for(&mut s, |s| s.downloads.is_empty());
+    }
+
+    #[test]
+    fn partly_downloaded_album_passes_skip() {
+        let (mut s, fake, id, _root) = setup();
+        fake.whole.store(true, SeqCst);
+        let first = fake.rref("t1");
+        s.book()
+            .index
+            .insert(PathBuf::from("/x/01 - Sel.mp3"), first.clone());
+        s.download_album(id, fake.rref("al1"));
+        wait_for(&mut s, |s| !s.downloads.is_empty());
+        wait_for(&mut s, |s| s.downloads.is_empty());
+        let skips = fake.skips.lock().unwrap().clone();
+        assert_eq!(skips, [std::collections::HashSet::from([first])]);
+        assert_eq!(fake.downloads.load(SeqCst), 2);
+    }
+
+    #[test]
+    fn fully_downloaded_album_is_not_queued() {
+        let (mut s, fake, id, _root) = setup();
+        fake.whole.store(true, SeqCst);
+        for (i, t) in fake.tracks_of("al1").into_iter().enumerate() {
+            s.book()
+                .index
+                .insert(PathBuf::from(format!("/x/{i}.mp3")), t.r#ref);
+        }
+        s.download_album(id, fake.rref("al1"));
+        wait_for(&mut s, |s| {
+            s.toasts.iter().any(|t| t.text == "Déjà téléchargé")
+        });
+        assert!(s.downloads.is_empty());
+        assert!(s.queued_destinations().is_empty());
+    }
+
+    #[test]
+    fn whole_album_waits_for_the_scan_and_is_dropped_with_its_source() {
+        let (mut s, fake, id, _root) = setup();
+        fake.whole.store(true, SeqCst);
+        s.scanning = true;
+        s.download_album(id.clone(), fake.rref("al1"));
+        wait_for(&mut s, |s| s.queued_destinations().len() == 1);
+        assert!(s.downloads.is_empty(), "held during the scan");
+        s.ask_delete_source(&id);
+        assert!(s.queued_destinations().is_empty());
+    }
+
+    #[test]
+    fn whole_album_track_button_downloads_the_album() {
+        let (s, fake, id, _root) = setup();
+        fake.whole.store(true, SeqCst);
+        fake.hold_download.store(true, SeqCst);
+        let mut rt = browser(s, (1120.0, 900.0));
+        rt.state.go(View::RemoteAlbum(id, fake.rref("al1")));
+        pump(&mut rt, |s| !s.remote.tracks.is_empty());
+        tap(&mut rt, "remote/download/track/t2");
+        assert!(
+            rt.state
+                .toasts
+                .iter()
+                .any(|t| t.text == "Bandcamp : l'album entier est téléchargé")
+        );
+        pump(&mut rt, |s| !s.downloads.is_empty());
+        let titles: Vec<_> = rt
+            .state
+            .downloads
+            .iter()
+            .map(|r| r.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Marées"]);
+        fake.hold_download.store(false, SeqCst);
+        pump(&mut rt, |s| s.downloads.is_empty());
     }
 
     #[test]

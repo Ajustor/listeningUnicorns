@@ -667,6 +667,19 @@ fn track_row(
             "Supprimer le téléchargement",
             move |s: &mut App| s.ask_delete_remote(&one),
         )
+    } else if s.whole_albums(id) {
+        // Only whole albums are sold: the button downloads the title's album.
+        icon_button(
+            format!("remote/download/track/{item}"),
+            &icons::DOWNLOAD,
+            16.0,
+            p.dim,
+            "Télécharger l'album",
+            move |s: &mut App| {
+                s.download_tracks(src.clone(), vec![track.clone()]);
+                s.toast("Bandcamp : l'album entier est téléchargé");
+            },
+        )
     } else {
         icon_button(
             format!("remote/download/track/{item}"),
