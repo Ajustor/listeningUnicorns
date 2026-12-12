@@ -39,6 +39,8 @@ struct State {
     current_time: f64,
     refuse_queue: bool,
     silent: bool,
+    /// Commandes multimédia auxquelles répondre `{"type": "ERROR"}`.
+    failing: Vec<String>,
     /// Messages spontanés à envoyer au client.
     push: Vec<CastMessage>,
 }
@@ -68,6 +70,7 @@ impl FakeChromecast {
             current_time: 0.0,
             refuse_queue: false,
             silent: false,
+            failing: Vec::new(),
             push: Vec::new(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
@@ -110,10 +113,37 @@ impl FakeChromecast {
         SESSION.into()
     }
 
+    /// État du lecteur. IDLE avec FINISHED ou ERROR : annoncé une fois, puis
+    /// la session multimédia se termine (`status: []`), comme sur l'appareil.
     pub fn set_player_state(&self, state: &str, idle_reason: Option<&str>) {
         let mut s = self.state.lock().unwrap();
         s.player_state = state.into();
         s.idle_reason = idle_reason.map(Into::into);
+        if state == "IDLE" && matches!(idle_reason, Some("FINISHED" | "ERROR")) {
+            s.end_media_session();
+        }
+    }
+
+    /// File actuelle : `(itemId, contentId)`.
+    pub fn queue(&self) -> Vec<(i64, String)> {
+        let s = self.state.lock().unwrap();
+        s.items
+            .iter()
+            .map(|i| {
+                (
+                    i.id,
+                    i.media["contentId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// La commande multimédia `kind` reçoit désormais `{"type": "ERROR"}`.
+    pub fn fail_command(&self, kind: &str) {
+        self.state.lock().unwrap().failing.push(kind.into());
     }
 
     /// Passe à l'élément suivant de la file ; sans suivant : IDLE / FINISHED.
@@ -132,6 +162,9 @@ impl FakeChromecast {
                 s.current = None;
                 s.player_state = "IDLE".into();
                 s.idle_reason = Some("FINISHED".into());
+                s.current_time = 0.0;
+                s.end_media_session();
+                return;
             }
         }
         s.current_time = 0.0;
@@ -272,6 +305,18 @@ fn serve(
 }
 
 impl State {
+    /// Annonce spontanée du statut courant, puis fin de la session multimédia.
+    fn end_media_session(&mut self) {
+        let status = self.media_status(Value::from(0));
+        self.push.push(CastMessage {
+            source: TRANSPORT.into(),
+            destination: "*".into(),
+            namespace: NS_MEDIA.into(),
+            payload: status.to_string(),
+        });
+        self.loaded = false;
+    }
+
     fn handle(&mut self, m: &CastMessage) -> Vec<CastMessage> {
         let v: Value = serde_json::from_str(&m.payload).unwrap_or(Value::Null);
         let kind = v["type"].as_str().unwrap_or("").to_string();
@@ -311,6 +356,9 @@ impl State {
                 self.items.clear();
                 self.current = None;
                 reply(NS_RECEIVER, self.receiver_status(rid))
+            }
+            (NS_MEDIA, _) if self.failing.contains(&kind) => {
+                reply(NS_MEDIA, json!({ "type": "ERROR", "requestId": rid }))
             }
             (NS_MEDIA, _) => reply(NS_MEDIA, self.media(&kind, &v, rid)),
             _ => Vec::new(),

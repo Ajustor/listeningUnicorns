@@ -54,6 +54,9 @@ pub struct CastMedia {
     /// Type MIME du fichier (Chromecast) ; absent → `audio/mpeg`.
     #[serde(default)]
     pub content_type: Option<String>,
+    /// Type MIME du suivant (`next_url`) ; absent → pas de file envoyée.
+    #[serde(default)]
+    pub next_content_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

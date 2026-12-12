@@ -15,17 +15,11 @@ use std::time::{Duration, Instant};
 /// Récepteur multimédia par défaut de Google.
 pub const APP_ID: &str = "CC1AD845";
 
-/// Réponses qui signalent un refus de la requête.
-const REFUSALS: [&str; 6] = [
-    "LOAD_FAILED",
-    "LOAD_CANCELLED",
-    "INVALID_REQUEST",
-    "INVALID_PLAYER_STATE",
-    "LAUNCH_ERROR",
-    "INVALID_COMMAND",
-];
+const MEDIA_STATUS: &str = "MEDIA_STATUS";
+const RECEIVER_STATUS: &str = "RECEIVER_STATUS";
 
-/// Ce que l'on sait de la session, tenu à jour par chaque message reçu.
+/// Ce que l'on sait de la session, tenu à jour par chaque message reçu
+/// (réponses et annonces spontanées).
 #[derive(Default)]
 struct Session {
     transport_id: Option<String>,
@@ -37,22 +31,24 @@ struct Session {
     items: HashMap<i64, String>,
     /// `contentId` de l'élément courant (dernier connu).
     current: Option<String>,
+    /// Fin annoncée (`Ended` ou `Error`) : l'appareil ne l'annonce qu'une fois,
+    /// puis sa session multimédia disparaît (`status: []`).
+    ended: Option<CastState>,
 }
 
 impl Session {
     fn on_message(&mut self, m: &CastMessage, v: &Value) {
         match (m.namespace.as_str(), v["type"].as_str()) {
-            (NS_RECEIVER, Some("RECEIVER_STATUS")) => self.on_receiver(&v["status"]),
+            (NS_RECEIVER, Some(RECEIVER_STATUS)) => self.on_receiver(&v["status"]),
             (NS_CONNECTION, Some("CLOSE")) => {
                 if self.transport_id.as_deref() == Some(m.source.as_str()) {
                     self.taken_over = true;
                 }
             }
-            (NS_MEDIA, Some("MEDIA_STATUS")) => {
-                if let Some(st) = v["status"].get(0) {
-                    self.on_media(st);
-                }
-            }
+            (NS_MEDIA, Some(MEDIA_STATUS)) => match v["status"].get(0) {
+                Some(st) => self.on_media(st),
+                None => self.media_session_id = None,
+            },
             _ => {}
         }
     }
@@ -72,9 +68,7 @@ impl Session {
     }
 
     fn on_media(&mut self, st: &Value) {
-        if let Some(id) = st["mediaSessionId"].as_i64() {
-            self.media_session_id = Some(id);
-        }
+        self.media_session_id = st["mediaSessionId"].as_i64();
         for item in st["items"].as_array().into_iter().flatten() {
             if let (Some(id), Some(url)) =
                 (item["itemId"].as_i64(), item["media"]["contentId"].as_str())
@@ -91,6 +85,10 @@ impl Session {
         } else if let Some(url) = current_id.and_then(|id| self.items.get(&id)) {
             self.current = Some(url.clone());
         }
+        self.ended = match player_state(st) {
+            s @ (CastState::Ended | CastState::Error) => Some(s),
+            _ => None,
+        };
     }
 }
 
@@ -132,6 +130,7 @@ impl ChromecastClient {
         let mut launched = false;
         let (session_id, transport_id) = loop {
             let v = channel.request(RECEIVER, NS_RECEIVER, json!({ "type": "GET_STATUS" }))?;
+            expect(&v, RECEIVER_STATUS)?;
             if let Some(app) = our_app(&v) {
                 break app;
             }
@@ -144,12 +143,12 @@ impl ChromecastClient {
             }
             launched = true;
             // La réponse peut tarder le temps du démarrage : on interroge ensuite.
-            if let Ok(v) = channel.request(
+            if let Ok(v) = channel.slow_request(
                 RECEIVER,
                 NS_RECEIVER,
                 json!({ "type": "LAUNCH", "appId": APP_ID }),
             ) {
-                check(&v)?;
+                expect(&v, RECEIVER_STATUS)?;
                 if let Some(app) = our_app(&v) {
                     break app;
                 }
@@ -183,10 +182,15 @@ impl ChromecastClient {
             .ok_or_else(|| "pas de session".into())
     }
 
-    fn media_request(&self, payload: Value) -> Result<Value, String> {
+    /// Requête multimédia ; la réponse doit être de type `expected`.
+    fn media_request(&self, payload: Value, expected: &str, slow: bool) -> Result<Value, String> {
         let transport = self.transport()?;
-        let v = self.channel.request(&transport, NS_MEDIA, payload)?;
-        check(&v)?;
+        let v = if slow {
+            self.channel.slow_request(&transport, NS_MEDIA, payload)?
+        } else {
+            self.channel.request(&transport, NS_MEDIA, payload)?
+        };
+        expect(&v, expected)?;
         Ok(v)
     }
 
@@ -194,7 +198,7 @@ impl ChromecastClient {
         if let Some(id) = self.session.lock().unwrap().media_session_id {
             return Ok(id);
         }
-        let v = self.media_request(json!({ "type": "GET_STATUS" }))?;
+        let v = self.media_request(json!({ "type": "GET_STATUS" }), MEDIA_STATUS, false)?;
         v["status"][0]["mediaSessionId"]
             .as_i64()
             .ok_or_else(|| "aucun média en cours".into())
@@ -205,12 +209,12 @@ impl ChromecastClient {
         if let (Some(p), Some(e)) = (payload.as_object_mut(), extra.as_object()) {
             p.extend(e.clone());
         }
-        self.media_request(payload).map(|_| ())
+        self.media_request(payload, MEDIA_STATUS, false).map(|_| ())
     }
 
     fn receiver_request(&self, payload: Value) -> Result<(), String> {
         let v = self.channel.request(RECEIVER, NS_RECEIVER, payload)?;
-        check(&v)
+        expect(&v, RECEIVER_STATUS)
     }
 
     fn taken_over_status(&self, volume: f32) -> CastStatus {
@@ -232,6 +236,11 @@ impl Drop for ChromecastClient {
 
 impl CastClientPort for ChromecastClient {
     fn cast(&self, media: &CastMedia) -> Result<(), String> {
+        {
+            let mut s = self.session.lock().unwrap();
+            s.ended = None;
+            s.current = None;
+        }
         let current = media_json(media);
         let start = media.position_ms as f64 / 1000.0;
         let load = json!({
@@ -240,33 +249,39 @@ impl CastClientPort for ChromecastClient {
             "currentTime": start,
             "autoplay": media.playing,
         });
-        if let Some(next) = &media.next_url {
+        // Une file seulement si le type du suivant est connu.
+        if let (Some(next), Some(next_type)) = (&media.next_url, &media.next_content_type) {
             let mut queued = load.clone();
             queued["queueData"] = json!({
                 "items": [
                     { "media": current, "autoplay": true, "startTime": start },
-                    { "media": next_json(next, media), "autoplay": true },
+                    { "media": next_json(next, next_type), "autoplay": true },
                 ],
                 "startIndex": 0,
             });
             let transport = self.transport()?;
-            let v = self.channel.request(&transport, NS_MEDIA, queued)?;
-            match refusal(&v) {
-                None => return Ok(()),
+            let v = self.channel.slow_request(&transport, NS_MEDIA, queued)?;
+            match v["type"].as_str() {
+                Some(MEDIA_STATUS) => return Ok(()),
                 // File refusée : une LOAD simple suit.
                 Some("INVALID_REQUEST") => {}
-                Some(r) => return Err(refused(r)),
+                _ => return Err(refused(&v)),
             }
         }
-        self.media_request(load).map(|_| ())
+        self.media_request(load, MEDIA_STATUS, true).map(|_| ())
     }
 
     fn set_next(&self, next: Option<&CastMedia>) -> Result<(), String> {
-        let msid = self.media_session_id()?;
-        let st = self.media_request(json!({ "type": "GET_STATUS" }))?;
+        let st = self.media_request(json!({ "type": "GET_STATUS" }), MEDIA_STATUS, false)?;
+        let msid = st["status"][0]["mediaSessionId"]
+            .as_i64()
+            .ok_or("aucun média en cours")?;
         let current = st["status"][0]["currentItemId"].as_i64();
-        let ids =
-            self.media_request(json!({ "type": "QUEUE_GET_ITEM_IDS", "mediaSessionId": msid }))?;
+        let ids = self.media_request(
+            json!({ "type": "QUEUE_GET_ITEM_IDS", "mediaSessionId": msid }),
+            "QUEUE_ITEM_IDS",
+            false,
+        )?;
         let ids: Vec<i64> = ids["itemIds"]
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_i64).collect())
@@ -276,18 +291,22 @@ impl CastClientPort for ChromecastClient {
             .map(|p| ids[p + 1..].to_vec())
             .unwrap_or_default();
         if !after.is_empty() {
-            self.media_request(json!({
-                "type": "QUEUE_REMOVE",
-                "mediaSessionId": msid,
-                "itemIds": after,
-            }))?;
+            self.media_request(
+                json!({ "type": "QUEUE_REMOVE", "mediaSessionId": msid, "itemIds": after }),
+                MEDIA_STATUS,
+                true,
+            )?;
         }
         if let Some(m) = next {
-            self.media_request(json!({
-                "type": "QUEUE_INSERT",
-                "mediaSessionId": msid,
-                "items": [{ "media": media_json(m), "autoplay": true }],
-            }))?;
+            self.media_request(
+                json!({
+                    "type": "QUEUE_INSERT",
+                    "mediaSessionId": msid,
+                    "items": [{ "media": media_json(m), "autoplay": true }],
+                }),
+                MEDIA_STATUS,
+                true,
+            )?;
         }
         Ok(())
     }
@@ -325,19 +344,27 @@ impl CastClientPort for ChromecastClient {
                 return Ok(self.taken_over_status(s.volume));
             }
         }
-        let v = self.media_request(json!({ "type": "GET_STATUS" }))?;
+        let v = self.media_request(json!({ "type": "GET_STATUS" }), MEDIA_STATUS, false)?;
         // Le fil du canal a déjà traité ce statut (et ce qui l'a précédé).
         let s = self.session.lock().unwrap();
         if s.taken_over {
             return Ok(self.taken_over_status(s.volume));
         }
+        let error = |state| {
+            (state == CastState::Error).then(|| "lecture impossible sur l'appareil".to_string())
+        };
         let Some(st) = v["status"].get(0) else {
+            // Session multimédia terminée : une fin annoncée reste une fin.
+            let (state, track_url) = match s.ended {
+                Some(e) => (e, s.current.clone()),
+                None => (CastState::Stopped, None),
+            };
             return Ok(CastStatus {
-                state: CastState::Stopped,
+                state,
                 position_ms: 0,
                 volume: s.volume,
-                track_url: None,
-                error: None,
+                track_url,
+                error: error(state),
             });
         };
         let state = player_state(st);
@@ -346,7 +373,7 @@ impl CastClientPort for ChromecastClient {
             position_ms: (st["currentTime"].as_f64().unwrap_or(0.0).max(0.0) * 1000.0) as u64,
             volume: s.volume,
             track_url: s.current.clone(),
-            error: (state == CastState::Error).then(|| "lecture impossible sur l'appareil".into()),
+            error: error(state),
         })
     }
 }
@@ -378,23 +405,25 @@ fn our_app(v: &Value) -> Option<(String, String)> {
         })
 }
 
-fn refusal(v: &Value) -> Option<&str> {
-    v["type"].as_str().filter(|t| REFUSALS.contains(t))
-}
-
-fn refused(kind: &str) -> String {
+/// Message d'erreur d'une réponse inattendue (type seulement : ni URL ni jeton).
+fn refused(v: &Value) -> String {
+    let kind: String = v["type"]
+        .as_str()
+        .unwrap_or("?")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(40)
+        .collect();
     format!("refusé par l'appareil ({kind})")
 }
 
-fn check(v: &Value) -> Result<(), String> {
-    match refusal(v) {
-        Some(r) => Err(refused(r)),
-        None => Ok(()),
+/// Toute réponse d'un autre type que celui attendu est un refus.
+fn expect(v: &Value, expected: &str) -> Result<(), String> {
+    if v["type"] == expected {
+        Ok(())
+    } else {
+        Err(refused(v))
     }
-}
-
-fn content_type(m: &CastMedia) -> &str {
-    m.content_type.as_deref().unwrap_or("audio/mpeg")
 }
 
 fn media_json(m: &CastMedia) -> Value {
@@ -409,17 +438,17 @@ fn media_json(m: &CastMedia) -> Value {
     }
     json!({
         "contentId": m.url,
-        "contentType": content_type(m),
+        "contentType": m.content_type.as_deref().unwrap_or("audio/mpeg"),
         "streamType": "BUFFERED",
         "metadata": metadata,
     })
 }
 
-/// Le suivant n'est connu que par son URL ; son type est supposé celui du courant.
-fn next_json(url: &str, current: &CastMedia) -> Value {
+/// Le suivant n'est connu que par son URL et son type.
+fn next_json(url: &str, content_type: &str) -> Value {
     json!({
         "contentId": url,
-        "contentType": content_type(current),
+        "contentType": content_type,
         "streamType": "BUFFERED",
     })
 }
@@ -438,6 +467,7 @@ mod tests {
         ping: Duration::from_millis(200),
         dead: Duration::from_secs(1),
         request: Duration::from_secs(1),
+        slow: Duration::from_secs(1),
     };
 
     fn media(url: &str, next: Option<&str>) -> CastMedia {
@@ -452,6 +482,7 @@ mod tests {
             playing: true,
             cover_url: Some("http://h/cover".into()),
             content_type: Some("audio/flac".into()),
+            next_content_type: next.map(|_| "audio/mpeg".into()),
         }
     }
 
@@ -511,7 +542,35 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0]["media"]["contentId"], "http://h/a");
         assert_eq!(items[1]["media"]["contentId"], "http://h/b");
+        assert_eq!(items[1]["media"]["contentType"], "audio/mpeg");
         assert_eq!(c.status().unwrap().track_url.as_deref(), Some("http://h/a"));
+    }
+
+    #[test]
+    fn next_of_unknown_type_is_not_queued() {
+        let fake = FakeChromecast::start();
+        let c = connect(&fake);
+        let mut m = media("http://h/a", Some("http://h/b"));
+        m.next_content_type = None;
+        c.cast(&m).unwrap();
+        let loads = of_type(&fake, "LOAD");
+        assert_eq!(loads.len(), 1);
+        assert!(loads[0].get("queueData").is_none());
+    }
+
+    #[test]
+    fn error_reply_is_an_error() {
+        let fake = FakeChromecast::start();
+        let c = connect(&fake);
+        c.cast(&media("http://h/a", None)).unwrap();
+        fake.fail_command("PAUSE");
+        let err = c
+            .control(&CastControl {
+                action: ControlAction::Pause,
+                value: None,
+            })
+            .unwrap_err();
+        assert!(!err.contains("http"), "{err}");
     }
 
     #[test]
@@ -534,12 +593,13 @@ mod tests {
         let fake = FakeChromecast::start();
         let c = connect(&fake);
         c.cast(&media("http://h/a", Some("http://h/b"))).unwrap();
+        let b_id = fake.queue()[1].0;
         c.set_next(Some(&media("http://h/c", None))).unwrap();
         let remove = position(&fake, "QUEUE_REMOVE");
         let insert = position(&fake, "QUEUE_INSERT");
         assert!(remove < insert);
         let removed = &of_type(&fake, "QUEUE_REMOVE")[0];
-        assert_eq!(removed["itemIds"].as_array().unwrap().len(), 1);
+        assert_eq!(removed["itemIds"], serde_json::json!([b_id]));
         let inserted = &of_type(&fake, "QUEUE_INSERT")[0];
         assert_eq!(inserted["items"][0]["media"]["contentId"], "http://h/c");
         fake.advance();
@@ -587,6 +647,8 @@ mod tests {
         let st = c.status().unwrap();
         assert_eq!(st.state, CastState::Ended);
         assert_eq!(st.track_url.as_deref(), Some("http://h/a"));
+        // L'appareil ne l'annonce qu'une fois (`status: []` ensuite) : la fin reste.
+        assert_eq!(c.status().unwrap().state, CastState::Ended);
     }
 
     #[test]
@@ -598,6 +660,8 @@ mod tests {
         let st = c.status().unwrap();
         assert_eq!(st.state, CastState::Error);
         assert!(st.error.is_some());
+        assert_eq!(st.track_url.as_deref(), Some("http://h/a"));
+        assert_eq!(c.status().unwrap().state, CastState::Error);
     }
 
     #[test]

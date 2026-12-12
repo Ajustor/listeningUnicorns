@@ -29,6 +29,10 @@ pub const RECEIVER: &str = "receiver-0";
 /// Attente d'une lecture : borne la latence des envois et des PING.
 const POLL: Duration = Duration::from_millis(50);
 
+/// Écriture bloquée au plus ce délai : la fermeture ne dépasse pas ~1 s face à
+/// un appareil qui ne lit plus.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Délais du canal.
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
@@ -38,6 +42,9 @@ pub struct Timing {
     pub dead: Duration,
     /// Attente maximale d'une réponse.
     pub request: Duration,
+    /// Attente des requêtes lentes (LOAD, QUEUE_INSERT/REMOVE, LAUNCH) : leur
+    /// réponse ne vient qu'une fois le média chargé.
+    pub slow: Duration,
 }
 
 impl Timing {
@@ -45,6 +52,7 @@ impl Timing {
         ping: Duration::from_secs(5),
         dead: Duration::from_secs(15),
         request: Duration::from_secs(3),
+        slow: Duration::from_secs(15),
     };
 }
 
@@ -98,6 +106,7 @@ impl Channel {
                 .map_err(|e| format!("TLS : {e}"))?;
         }
         sock.set_read_timeout(Some(POLL))
+            .and_then(|_| sock.set_write_timeout(Some(timeout.min(WRITE_TIMEOUT))))
             .map_err(|e| e.to_string())?;
         let stream = StreamOwned::new(conn, sock);
         let shared = Arc::new(Shared {
@@ -142,13 +151,28 @@ impl Channel {
     }
 
     /// Envoie une requête (un `requestId` lui est donné) et attend sa réponse.
-    pub fn request(&self, dest: &str, ns: &str, mut payload: Value) -> Result<Value, String> {
+    pub fn request(&self, dest: &str, ns: &str, payload: Value) -> Result<Value, String> {
+        self.request_within(dest, ns, payload, self.timing.request)
+    }
+
+    /// Requête lente (`Timing::slow`).
+    pub fn slow_request(&self, dest: &str, ns: &str, payload: Value) -> Result<Value, String> {
+        self.request_within(dest, ns, payload, self.timing.slow)
+    }
+
+    fn request_within(
+        &self,
+        dest: &str,
+        ns: &str,
+        mut payload: Value,
+        wait: Duration,
+    ) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         payload["requestId"] = id.into();
         let (tx, rx) = mpsc::channel();
         self.shared.pending.lock().unwrap().insert(id, tx);
         let res = self.send(dest, ns, &payload).and_then(|_| {
-            rx.recv_timeout(self.timing.request).map_err(|e| match e {
+            rx.recv_timeout(wait).map_err(|e| match e {
                 RecvTimeoutError::Timeout => "pas de réponse".to_string(),
                 RecvTimeoutError::Disconnected => "connexion perdue".to_string(),
             })

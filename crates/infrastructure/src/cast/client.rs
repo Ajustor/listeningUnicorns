@@ -173,6 +173,7 @@ mod tests {
             playing: true,
             cover_url: None,
             content_type: None,
+            next_content_type: None,
         })
         .unwrap();
         c.control(&CastControl {

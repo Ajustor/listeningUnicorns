@@ -313,6 +313,7 @@ impl AudioPort for RemoteAudio {
             playing: true,
             cover_url,
             content_type: None,
+            next_content_type: None,
         };
         {
             // Avant d'envoyer : le récepteur peut déjà répondre avec la nouvelle URL.
