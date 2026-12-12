@@ -225,6 +225,20 @@ impl PlayerUseCase {
         Ok(())
     }
 
+    /// The output was paused or resumed from elsewhere (the device cast
+    /// to): the state follows it, without sending it any command.
+    pub fn follow_output(&mut self) {
+        match self.state.status {
+            PlaybackStatus::Playing if self.audio.is_paused() => {
+                self.state.status = PlaybackStatus::Paused;
+            }
+            PlaybackStatus::Paused if self.audio.is_playing() => {
+                self.state.status = PlaybackStatus::Playing;
+            }
+            _ => {}
+        }
+    }
+
     pub fn external(&self) -> Option<&Track> {
         self.external.as_ref()
     }

@@ -2059,7 +2059,6 @@ mod cast {
                 player,
                 audio: audio.clone(),
                 tracks: repo,
-                artwork: Arc::new(|_: &Path| None),
             };
             let opts = CastOptions {
                 discovery: false,
@@ -2438,6 +2437,144 @@ mod cast {
             m,
             Msg::CastSkipped(_)
         )));
+    }
+
+    #[test]
+    fn switching_directly_to_another_device_plays_there() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true)];
+        let (a, b) = casting(tracks, Duration::from_secs(10));
+        until("the first receiver plays", || b.local.plays().len() == 1);
+        let c = Device::new("Bureau", Vec::new());
+        a.hub.cast_to(c.device());
+        assert_eq!(c.answer_pair(true), "Pixel 8");
+        assert_eq!(a.started(), "Bureau");
+        until("the new receiver plays", || {
+            c.player.lock().unwrap().external().is_some()
+        });
+        until("the first receiver stops", || {
+            b.player.lock().unwrap().external().is_none()
+        });
+        assert_eq!(a.hub.casting_to().map(|d| d.name), Some("Bureau".into()));
+    }
+
+    /// The URL of the track `a` casts to `b`, as `b` reports it.
+    fn cast_url(a: &Device, b: &Device) -> String {
+        use application::ports::cast_port::CastClientPort;
+        use infrastructure::cast::client::HttpCastClient;
+        use infrastructure::persistence::cast_store::TrustStore;
+        let paired = TrustStore::load(a.config.join("cast-paired.json"));
+        let token = paired.get(b.hub.id()).expect("a is paired").token.clone();
+        let status = HttpCastClient::new(&b.device(), token).status().unwrap();
+        status.track_url.expect("b plays a's track")
+    }
+
+    #[test]
+    fn receiver_stopping_brings_playback_back_paused() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true)];
+        let (a, b) = casting(tracks.clone(), Duration::from_secs(10));
+        until("the receiver plays", || b.local.plays().len() == 1);
+        b.hub.stop_receiving();
+        let reason = a.wait(|m| match m {
+            Msg::CastStopped(reason) => Some(reason),
+            _ => None,
+        });
+        assert_eq!(reason, "Salon a arrêté la lecture");
+        assert!(!a.audio.is_remote());
+        assert!(a.hub.casting_to().is_none());
+        assert_eq!(
+            a.player.lock().unwrap().get_state().status,
+            PlaybackStatus::Paused
+        );
+        let (path, start) = a.local.plays().last().cloned().unwrap();
+        assert_eq!(path, tracks[0].path);
+        assert!(start >= Duration::from_secs(10));
+        assert!(a.local.is_paused());
+    }
+
+    #[test]
+    fn receiver_pause_and_resume_are_followed() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true)];
+        let (a, b) = casting(tracks, Duration::from_secs(10));
+        until("the receiver plays", || {
+            b.player.lock().unwrap().get_state().status == PlaybackStatus::Playing
+        });
+        b.player.lock().unwrap().toggle_play_pause().unwrap();
+        until("the sender shows the pause", || {
+            a.player.lock().unwrap().get_state().status == PlaybackStatus::Paused
+        });
+        assert!(a.audio.is_remote(), "still cast");
+        b.player.lock().unwrap().toggle_play_pause().unwrap();
+        until("the sender shows the playback", || {
+            a.player.lock().unwrap().get_state().status == PlaybackStatus::Playing
+        });
+        assert!(a.audio.is_remote());
+        assert_eq!(
+            b.player.lock().unwrap().get_state().status,
+            PlaybackStatus::Playing,
+            "following does not send the command back"
+        );
+    }
+
+    #[test]
+    fn receiver_failing_to_load_brings_playback_back() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true)];
+        let a = Device::new("Pixel 8", tracks.clone());
+        let b = Device::new("Salon", Vec::new());
+        // The receiver cannot write the download.
+        std::fs::write(b.config.join("cast-cache"), b"not a folder").unwrap();
+        a.player
+            .lock()
+            .unwrap()
+            .play_queue(vec![tracks[0].id.clone()], 0)
+            .unwrap();
+        a.hub.cast_to(b.device());
+        b.answer_pair(true);
+        assert_eq!(a.started(), "Salon");
+        let reason = a.wait(|m| match m {
+            Msg::CastStopped(reason) => Some(reason),
+            _ => None,
+        });
+        assert_eq!(reason, "Salon n'a pas pu lire le morceau");
+        assert!(!a.audio.is_remote());
+        assert_eq!(
+            a.player.lock().unwrap().get_state().status,
+            PlaybackStatus::Paused
+        );
+    }
+
+    #[test]
+    fn taken_over_cast_stops_sharing_its_file() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true)];
+        let (a, b) = casting(tracks.clone(), Duration::ZERO);
+        until("the receiver plays", || b.local.plays().len() == 1);
+        let url = cast_url(&a, &b);
+        assert!(ureq::get(&url).call().is_ok(), "shared while cast");
+
+        let c = Device::new("Tablette", tracks.clone());
+        c.player
+            .lock()
+            .unwrap()
+            .play_queue(vec![tracks[0].id.clone()], 0)
+            .unwrap();
+        c.hub.cast_to(b.device());
+        assert_eq!(b.answer_pair(true), "Tablette");
+        assert_eq!(c.started(), "Salon");
+        assert_eq!(
+            a.wait(|m| match m {
+                Msg::CastTakenOver(name) => Some(name),
+                _ => None,
+            }),
+            "Salon"
+        );
+        assert!(
+            matches!(ureq::get(&url).call(), Err(ureq::Error::Status(404, _))),
+            "no longer shared"
+        );
     }
 
     // ── Interface ─────────────────────────────────────────────────────────────

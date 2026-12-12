@@ -49,6 +49,11 @@ impl MediaShare {
         self.entries.lock().unwrap().clear();
     }
 
+    /// Ne partage plus le fichier de ce jeton ; les autres restent.
+    pub fn remove(&self, token: &str) {
+        self.entries.lock().unwrap().retain(|(t, _, _)| t != token);
+    }
+
     fn lookup(&self, token: &str) -> Option<(PathBuf, Option<PathBuf>)> {
         self.entries
             .lock()
@@ -516,6 +521,27 @@ mod tests {
         assert_eq!(
             status_of(ureq::get(&format!("{base}/media/{}", tokens[2])).call()),
             404
+        );
+    }
+
+    #[test]
+    fn removing_a_token_keeps_the_others() {
+        let (_s, _f, media, base) = start(false);
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.flac");
+        let b = dir.path().join("b.flac");
+        std::fs::write(&a, b"data").unwrap();
+        std::fs::write(&b, b"data").unwrap();
+        let ta = media.share(a, None);
+        let tb = media.share(b, None);
+        media.remove(&ta);
+        assert_eq!(
+            status_of(ureq::get(&format!("{base}/media/{ta}")).call()),
+            404
+        );
+        assert_eq!(
+            status_of(ureq::get(&format!("{base}/media/{tb}")).call()),
+            200
         );
     }
 

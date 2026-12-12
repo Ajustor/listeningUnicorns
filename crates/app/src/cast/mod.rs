@@ -49,16 +49,11 @@ pub fn skipped_message(title: &str) -> String {
     format!("{title} n'est pas sur cet appareil : sauté")
 }
 
-/// The embedded picture of a file, if any.
-pub type Artwork = Arc<dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync>;
-
 /// What the hub drives: the player, its output and the library.
 pub struct CastContext {
     pub player: &'static Mutex<PlayerUseCase>,
     pub audio: Arc<SwitchableAudio>,
     pub tracks: Arc<RwLock<dyn TrackRepository>>,
-    /// The embedded picture of the file, if any.
-    pub artwork: Artwork,
 }
 
 pub struct CastOptions {
@@ -98,6 +93,8 @@ struct Casting {
     id: u64,
     device: CastDevice,
     out: Arc<CastOutput>,
+    /// The files shared for this cast only.
+    publisher: Arc<SharePublisher>,
 }
 
 pub(crate) struct Inner {
@@ -108,7 +105,11 @@ pub(crate) struct Inner {
     ctx: CastContext,
     idle: Duration,
     cache: PathBuf,
-    publisher: Arc<SharePublisher>,
+    /// The files this device's server shares (each cast its own).
+    media: MediaShare,
+    /// Address the receivers fetch the media from, if imposed.
+    host: Option<String>,
+    port: AtomicU16,
     info: Arc<LibraryInfo>,
     trusted: Mutex<TrustStore>,
     paired: Mutex<TrustStore>,
@@ -134,14 +135,6 @@ impl CastHub {
             player: &s.player,
             audio: s.audio.clone(),
             tracks: s.repository.clone(),
-            artwork: Arc::new(|path: &Path| {
-                services()
-                    .library
-                    .artwork(&TrackId::from_path(path))
-                    .ok()
-                    .flatten()
-                    .map(|a| a.data)
-            }),
         };
         // Android: multicast (mDNS) reaches the app only under a lock.
         platform::set_multicast(true);
@@ -169,14 +162,6 @@ impl CastHub {
         let me = DeviceIdentity::load_named(config_dir, default_name, opts.real_name);
         let cache = config_dir.join(CACHE_DIR);
         let media = MediaShare::new();
-        let host = opts.host.clone().unwrap_or_else(|| lan_ip().to_string());
-        let publisher = Arc::new(SharePublisher {
-            media: media.clone(),
-            host,
-            port: AtomicU16::new(0),
-            covers: cache.join("covers"),
-            artwork: ctx.artwork.clone(),
-        });
         let info = Arc::new(LibraryInfo(ctx.tracks.clone()));
         let inner = Arc::new_cyclic(|this| Inner {
             this: this.clone(),
@@ -184,7 +169,9 @@ impl CastHub {
             tx: Mutex::new(tx),
             idle: opts.idle,
             cache,
-            publisher,
+            media: media.clone(),
+            host: opts.host.clone(),
+            port: AtomicU16::new(0),
             info,
             trusted: Mutex::new(TrustStore::load(config_dir.join(TRUSTED_FILE))),
             paired: Mutex::new(TrustStore::load(config_dir.join(PAIRED_FILE))),
@@ -203,7 +190,7 @@ impl CastHub {
                 return None;
             }
         };
-        inner.publisher.port.store(server.port(), Ordering::SeqCst);
+        inner.port.store(server.port(), Ordering::SeqCst);
         let discovery = if opts.discovery {
             match Discovery::start(&inner.me, server.port()) {
                 Ok(d) => Some(d),
@@ -377,10 +364,16 @@ impl Inner {
     /// then makes the remote the player's output.
     fn switch_to(self: &Arc<Self>, device: &CastDevice, token: String) -> Result<(), String> {
         let id = self.next_cast.fetch_add(1, Ordering::SeqCst) + 1;
+        let publisher = Arc::new(SharePublisher {
+            media: self.media.clone(),
+            host: self.host.clone().unwrap_or_else(|| lan_ip().to_string()),
+            port: self.port.load(Ordering::SeqCst),
+            tokens: Mutex::new(Vec::new()),
+        });
         let weak: Weak<Inner> = Arc::downgrade(self);
         let remote = RemoteAudio::new(
             Arc::new(HttpCastClient::new(device, token)),
-            self.publisher.clone(),
+            publisher.clone(),
             self.info.clone(),
             Box::new(move |e| {
                 if let Some(inner) = weak.upgrade() {
@@ -435,9 +428,11 @@ impl Inner {
                 id,
                 device: device.clone(),
                 out,
+                publisher,
             })
         };
-        // Casting elsewhere before: that device stops.
+        // Casting elsewhere before: that device stops (its files only are
+        // no longer shared).
         if let Some(old) = previous {
             let _ = old.out.stop();
             old.out.remote.shutdown();
@@ -445,8 +440,13 @@ impl Inner {
         Ok(())
     }
 
-    /// The remote is gone or taken: back here, paused.
+    /// The remote is gone, taken, stopped or failed: back here, paused.
+    /// Paused or resumed there: the player here shows it.
     fn on_remote_event(&self, id: u64, event: RemoteEvent) {
+        if matches!(event, RemoteEvent::Paused | RemoteEvent::Resumed) {
+            self.follow_remote(id);
+            return;
+        }
         let c = {
             let mut g = lock(&self.casting);
             match g.as_ref() {
@@ -456,12 +456,29 @@ impl Inner {
         };
         let Some(c) = c else { return };
         c.out.remote.shutdown();
+        c.publisher.clear();
         self.back_to_local(c.out.position(), true);
         let name = c.device.name;
         self.send(match event {
             RemoteEvent::Lost => Msg::CastLost(name),
             RemoteEvent::TakenOver => Msg::CastTakenOver(name),
+            RemoteEvent::Stopped => Msg::CastStopped(format!("{name} a arrêté la lecture")),
+            RemoteEvent::Failed | RemoteEvent::Paused | RemoteEvent::Resumed => {
+                Msg::CastStopped(format!("{name} n'a pas pu lire le morceau"))
+            }
         });
+    }
+
+    /// The player here follows a pause or a resume made on the remote
+    /// (the notification and the widget with it).
+    fn follow_remote(&self, id: u64) {
+        {
+            let mut p = lock(self.ctx.player);
+            if lock(&self.casting).as_ref().is_some_and(|c| c.id == id) {
+                p.follow_output();
+            }
+        }
+        platform::wake();
     }
 
     /// Only missing files are left to cast: the remote stops, and this device
@@ -610,39 +627,25 @@ fn file_stem(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Shares the file through this device's server, with its embedded picture.
+/// Shares the files of one cast through this device's server. Clearing
+/// withdraws this cast's files only: the next cast's stay shared.
 struct SharePublisher {
     media: MediaShare,
+    /// This device's address as the receiver reaches it.
     host: String,
-    port: AtomicU16,
-    /// Where the pictures are written to be served.
-    covers: PathBuf,
-    artwork: Artwork,
+    port: u16,
+    /// The tokens of the files shared for this cast.
+    tokens: Mutex<Vec<String>>,
 }
 
 impl SharePublisher {
     fn base(&self) -> String {
-        let port = self.port.load(Ordering::SeqCst);
+        let port = self.port;
         if self.host.contains(':') {
             format!("http://[{}]:{port}", self.host)
         } else {
             format!("http://{}:{port}", self.host)
         }
-    }
-
-    fn write_cover(&self, path: &Path) -> Option<PathBuf> {
-        let bytes = (self.artwork)(path)?;
-        let ext = match bytes.get(..4) {
-            Some([0x89, b'P', b'N', b'G']) => "png",
-            _ => "jpg",
-        };
-        fs::create_dir_all(&self.covers).ok()?;
-        static N: AtomicU64 = AtomicU64::new(0);
-        let file = self
-            .covers
-            .join(format!("cover-{}.{ext}", N.fetch_add(1, Ordering::SeqCst)));
-        fs::write(&file, bytes).ok()?;
-        Some(file)
     }
 }
 
@@ -651,17 +654,17 @@ impl MediaPublisher for SharePublisher {
         if !path.is_file() {
             return None;
         }
-        let cover = self.write_cover(path);
-        let has_cover = cover.is_some();
-        let token = self.media.share(path.to_path_buf(), cover);
-        let base = self.base();
-        let cover_url = has_cover.then(|| format!("{base}/cover/{token}"));
-        Some((format!("{base}/media/{token}"), cover_url))
+        // No cover: the receiver does not fetch it yet.
+        let token = self.media.share(path.to_path_buf(), None);
+        let url = format!("{}/media/{token}", self.base());
+        lock(&self.tokens).push(token);
+        Some((url, None))
     }
 
     fn clear(&self) {
-        self.media.clear();
-        let _ = fs::remove_dir_all(&self.covers);
+        for token in lock(&self.tokens).drain(..) {
+            self.media.remove(&token);
+        }
     }
 }
 

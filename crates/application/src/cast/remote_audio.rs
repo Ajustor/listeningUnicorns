@@ -24,13 +24,23 @@ pub trait TrackInfo: Send + Sync {
     fn info(&self, path: &Path) -> Option<Track>;
 }
 
-/// Événement unique émis quand la sortie distante n'est plus utilisable.
+/// Ce que le récepteur a fait de lui-même. `Lost`, `TakenOver`, `Stopped`
+/// et `Failed` sont définitifs : émis une fois, la sortie n'est plus
+/// utilisable ensuite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteEvent {
     /// Trois interrogations de `/status` ont échoué.
     Lost,
     /// Le récepteur joue un autre média que le nôtre.
     TakenOver,
+    /// Le récepteur a arrêté notre morceau.
+    Stopped,
+    /// Le récepteur n'a pas pu charger ou lire notre morceau.
+    Failed,
+    /// Mis en pause sur le récepteur.
+    Paused,
+    /// Relancé sur le récepteur.
+    Resumed,
 }
 
 type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
@@ -50,6 +60,9 @@ struct State {
     casting: bool,
     /// Perdu ou repris : plus aucune commande, plus d'interrogation.
     dead: bool,
+    /// Incrémenté avant et après chaque pause ou reprise : un statut demandé
+    /// pendant l'une d'elles ne dit rien de l'état voulu.
+    commands: u64,
 }
 
 /// Sortie audio qui pilote un autre appareil listeningUnicorns.
@@ -103,6 +116,7 @@ impl RemoteAudio {
                 generation: 0,
                 casting: false,
                 dead: false,
+                commands: 0,
             }),
             stop_flag: AtomicBool::new(false),
         })
@@ -134,6 +148,7 @@ impl RemoteAudio {
         value: Option<f64>,
         invalidate: bool,
     ) -> Result<(), DomainError> {
+        let toggles = matches!(action, ControlAction::Play | ControlAction::Pause);
         {
             let mut s = self.lock();
             if s.dead {
@@ -142,21 +157,29 @@ impl RemoteAudio {
             if invalidate {
                 s.generation += 1;
             }
+            if toggles {
+                s.commands += 1;
+            }
         }
-        self.client
+        let result = self
+            .client
             .control(&CastControl { action, value })
-            .map_err(DomainError::Audio)
+            .map_err(DomainError::Audio);
+        if toggles {
+            self.lock().commands += 1;
+        }
+        result
     }
 
     /// Une interrogation de `/status` ; le fil l'appelle chaque seconde.
     #[doc(hidden)]
     pub fn poll_once(&self) {
-        let generation = {
+        let (generation, commands) = {
             let s = self.lock();
             if s.dead {
                 return;
             }
-            s.generation
+            (s.generation, s.commands)
         };
         let result = self.client.status();
         let event = {
@@ -169,7 +192,8 @@ impl RemoteAudio {
             match result {
                 Ok(status) => {
                     s.failed_polls = 0;
-                    self.apply_status(&mut s, status)
+                    let settled = s.commands == commands;
+                    self.apply_status(&mut s, status, settled)
                 }
                 Err(_) => {
                     s.failed_polls += 1;
@@ -199,17 +223,44 @@ impl RemoteAudio {
         ms
     }
 
-    fn apply_status(&self, s: &mut State, status: CastStatus) -> Option<RemoteEvent> {
-        if let (Some(ours), Some(theirs)) = (&s.last_url, &status.track_url) {
-            if ours != theirs {
+    /// `settled` : aucune pause ni reprise n'a eu lieu pendant la requête.
+    fn apply_status(
+        &self,
+        s: &mut State,
+        status: CastStatus,
+        settled: bool,
+    ) -> Option<RemoteEvent> {
+        if let Some(ours) = &s.last_url {
+            let end = match &status.track_url {
+                Some(theirs) if theirs != ours => Some(RemoteEvent::TakenOver),
+                // Plus rien de reçu, ou notre morceau abandonné là-bas.
+                None => Some(RemoteEvent::Stopped),
+                Some(_) if status.state == CastState::Stopped => Some(RemoteEvent::Stopped),
+                Some(_) if status.state == CastState::Error => Some(RemoteEvent::Failed),
+                Some(_) => None,
+            };
+            if end.is_some() {
                 s.dead = true;
-                return Some(RemoteEvent::TakenOver);
+                return end;
             }
         }
+        if !settled {
+            return None;
+        }
+        let before = s.state;
         s.state = status.state;
         s.position_ms = status.position_ms;
         s.at = (self.clock)();
-        None
+        s.last_url.as_ref()?;
+        match (before, s.state) {
+            (CastState::Playing | CastState::Loading, CastState::Paused) => {
+                Some(RemoteEvent::Paused)
+            }
+            (CastState::Paused | CastState::Loading, CastState::Playing) => {
+                Some(RemoteEvent::Resumed)
+            }
+            _ => None,
+        }
     }
 }
 

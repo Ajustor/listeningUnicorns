@@ -434,3 +434,101 @@ fn volume_and_pause_do_not_suppress_lost_detection() {
     }
     assert_eq!(*r.events.lock().unwrap(), vec![RemoteEvent::Lost]);
 }
+
+fn stopped_status() -> CastStatus {
+    CastStatus {
+        state: CastState::Stopped,
+        position_ms: 0,
+        volume: 1.0,
+        track_url: None,
+        error: None,
+    }
+}
+
+#[test]
+fn receiver_stopping_emits_stopped_once_and_keeps_position() {
+    let r = rig();
+    r.audio
+        .play(Path::new("/m/a.mp3"), Duration::from_secs(30))
+        .unwrap();
+    r.client
+        .statuses
+        .lock()
+        .unwrap()
+        .push_back(Ok(stopped_status()));
+    r.audio.poll_once();
+    r.audio.poll_once();
+    assert_eq!(*r.events.lock().unwrap(), vec![RemoteEvent::Stopped]);
+    assert_eq!(r.audio.position(), Duration::from_secs(30));
+}
+
+#[test]
+fn our_track_dropped_by_the_receiver_is_stopped() {
+    let r = rig();
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    r.client.statuses.lock().unwrap().push_back(Ok(status(
+        CastState::Stopped,
+        0,
+        "http://a/media/1",
+    )));
+    r.audio.poll_once();
+    assert_eq!(*r.events.lock().unwrap(), vec![RemoteEvent::Stopped]);
+}
+
+#[test]
+fn receiver_error_emits_failed() {
+    let r = rig();
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    let mut s = status(CastState::Error, 0, "http://a/media/1");
+    s.error = Some("téléchargement impossible".into());
+    r.client.statuses.lock().unwrap().push_back(Ok(s));
+    r.audio.poll_once();
+    assert_eq!(*r.events.lock().unwrap(), vec![RemoteEvent::Failed]);
+}
+
+#[test]
+fn nothing_cast_and_receiver_idle_is_no_event() {
+    let r = rig();
+    r.client
+        .statuses
+        .lock()
+        .unwrap()
+        .push_back(Ok(stopped_status()));
+    r.audio.poll_once();
+    assert!(r.events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn pause_and_resume_on_the_receiver_are_reported() {
+    let r = rig();
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    for st in [CastState::Playing, CastState::Paused, CastState::Playing] {
+        r.client
+            .statuses
+            .lock()
+            .unwrap()
+            .push_back(Ok(status(st, 1_000, "http://a/media/1")));
+        r.audio.poll_once();
+    }
+    assert_eq!(
+        *r.events.lock().unwrap(),
+        vec![RemoteEvent::Paused, RemoteEvent::Resumed]
+    );
+}
+
+#[test]
+fn status_in_flight_during_our_pause_is_not_reported() {
+    let r = rig();
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    // Demandé avant la pause : le récepteur jouait encore.
+    r.client.statuses.lock().unwrap().push_back(Ok(status(
+        CastState::Playing,
+        1_000,
+        "http://a/media/1",
+    )));
+    let a2 = r.audio.clone();
+    *r.client.hook.lock().unwrap() = Some(Box::new(move || a2.pause().unwrap()));
+    r.audio.poll_once();
+    assert!(r.events.lock().unwrap().is_empty());
+    assert!(r.audio.is_paused(), "our pause stands");
+}

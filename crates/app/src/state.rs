@@ -2704,6 +2704,7 @@ fn drain_messages(s: &mut App) -> bool {
                 s.refresh();
             }
             Msg::CastTakenOver(name) => {
+                s.cast_waiting = None;
                 s.casting_to = None;
                 s.toast(format!("{name} diffuse maintenant un autre appareil"));
                 s.refresh();
