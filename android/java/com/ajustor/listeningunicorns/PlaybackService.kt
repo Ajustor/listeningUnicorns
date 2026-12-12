@@ -425,22 +425,21 @@ class PlaybackService : Service() {
 
         private fun acquireCastLocks() {
             val context = appContext ?: return
-            if (wakeLock == null) {
-                wakeLock = context.getSystemService(PowerManager::class.java)
+            // Past its timeout a wake lock is still there but no longer held.
+            if (wakeLock?.isHeld != true) {
+                val lock = wakeLock ?: context.getSystemService(PowerManager::class.java)
                     .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "listeningUnicorns:cast")
-                    .apply {
-                        setReferenceCounted(false)
-                        acquire(MAX_CAST_LOCK_MS)
-                    }
+                    .apply { setReferenceCounted(false) }
+                lock.acquire(MAX_CAST_LOCK_MS)
+                wakeLock = lock
             }
-            if (wifiLock == null) {
+            if (wifiLock?.isHeld != true) {
                 val wifi = context.getSystemService(WifiManager::class.java)
                 @Suppress("DEPRECATION")
-                wifiLock = wifi?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "listeningUnicorns:cast")
-                    ?.apply {
-                        setReferenceCounted(false)
-                        acquire()
-                    }
+                val lock = wifiLock ?: wifi?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "listeningUnicorns:cast")
+                    ?.apply { setReferenceCounted(false) }
+                lock?.acquire()
+                wifiLock = lock
             }
         }
 
