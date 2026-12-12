@@ -163,6 +163,18 @@ fn book_event(book: &Mutex<Book>, event: DownloadEvent) -> Msg {
             let landed = land(book, &path, r#ref);
             Msg::Landed { id, landed }
         }
+        DownloadEvent::FinishedAlbum { id, files } => {
+            settle_book(book, id);
+            let mut landed = Landed::Indexed;
+            for (path, r#ref) in files {
+                match land(book, &path, r#ref) {
+                    Landed::Dropped => landed = Landed::Dropped,
+                    Landed::Failed(e) if landed == Landed::Indexed => landed = Landed::Failed(e),
+                    _ => {}
+                }
+            }
+            Msg::Landed { id, landed }
+        }
         DownloadEvent::Failed { id, .. } | DownloadEvent::Cancelled { id } => {
             settle_book(book, id);
             Msg::Download(event)
@@ -1319,7 +1331,7 @@ impl App {
                 before != (row.state, row.percent())
             }
             // The worker sends `Msg::Landed` instead; taken as booked.
-            DownloadEvent::Finished { id, .. } => {
+            DownloadEvent::Finished { id, .. } | DownloadEvent::FinishedAlbum { id, .. } => {
                 self.on_landed(id, Landed::Indexed);
                 true
             }

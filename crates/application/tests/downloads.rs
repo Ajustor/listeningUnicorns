@@ -5,8 +5,10 @@ use domain::entities::source::{
     RemoteAlbum, RemoteArtist, RemoteRef, RemoteTrack, SearchResults, SourceId,
 };
 use domain::errors::SourceError;
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -356,6 +358,7 @@ fn queued_precedes_other_events_of_same_job() {
         DownloadEvent::Queued { id, .. }
         | DownloadEvent::Progress { id, .. }
         | DownloadEvent::Finished { id, .. }
+        | DownloadEvent::FinishedAlbum { id, .. }
         | DownloadEvent::Failed { id, .. }
         | DownloadEvent::Cancelled { id } => Some(*id),
         DownloadEvent::Idle => None,
@@ -419,4 +422,202 @@ fn panicking_source_fails_job_and_queue_keeps_working() {
             .any(|x| matches!(x, DownloadEvent::Finished { .. }))
     });
     assert!(dir.path().join("ok.mp3").exists());
+}
+
+type Gate = (Mutex<Sender<()>>, Mutex<Receiver<()>>);
+
+/// Port d'album : écrit deux fichiers, ou attend un signal avant de rendre la main à `progress`.
+struct AlbumSource {
+    outcome: Result<(), String>,
+    /// Si présent : prévient le test, attend le feu vert, puis appelle `progress`.
+    gate: Option<Gate>,
+    last_progress: Mutex<Option<bool>>,
+}
+
+impl AlbumSource {
+    fn new() -> Self {
+        Self {
+            outcome: Ok(()),
+            gate: None,
+            last_progress: Mutex::new(None),
+        }
+    }
+}
+
+impl MusicSourcePort for AlbumSource {
+    fn ping(&self) -> Result<(), SourceError> {
+        Ok(())
+    }
+    fn artists(&self) -> Result<Vec<RemoteArtist>, SourceError> {
+        Ok(vec![])
+    }
+    fn artist_albums(&self, _: &RemoteRef) -> Result<Vec<RemoteAlbum>, SourceError> {
+        Ok(vec![])
+    }
+    fn album_tracks(&self, _: &RemoteRef) -> Result<Vec<RemoteTrack>, SourceError> {
+        Ok(vec![])
+    }
+    fn search(&self, _: &str) -> Result<SearchResults, SourceError> {
+        Ok(SearchResults {
+            artists: vec![],
+            albums: vec![],
+            tracks: vec![],
+        })
+    }
+    fn cover(&self, _: &str, _: u32) -> Result<Vec<u8>, SourceError> {
+        Ok(vec![])
+    }
+    fn download(
+        &self,
+        _: &RemoteRef,
+        _: &mut dyn Write,
+        _: &mut dyn FnMut(u64, Option<u64>) -> bool,
+    ) -> Result<(), SourceError> {
+        Err(SourceError::NotFound)
+    }
+    fn download_album(
+        &self,
+        album: &RemoteRef,
+        dir: &Path,
+        _skip: &HashSet<RemoteRef>,
+        progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
+    ) -> Result<Vec<(RemoteRef, PathBuf)>, SourceError> {
+        if let Some((started, go)) = &self.gate {
+            started.lock().unwrap().send(()).unwrap();
+            go.lock().unwrap().recv().unwrap();
+            let keep = progress(1, Some(2));
+            *self.last_progress.lock().unwrap() = Some(keep);
+            if !keep {
+                return Err(SourceError::Cancelled);
+            }
+        }
+        if let Err(e) = &self.outcome {
+            return Err(SourceError::Plain(e.clone()));
+        }
+        let mut out = Vec::new();
+        for n in 1..=2 {
+            let path = dir.join(format!("{n}.flac"));
+            std::fs::write(&path, b"x").map_err(|e| SourceError::Io(e.to_string()))?;
+            out.push((
+                RemoteRef {
+                    source: album.source.clone(),
+                    item: format!("{}#{n}", album.item),
+                },
+                path,
+            ));
+        }
+        progress(2, Some(2));
+        Ok(out)
+    }
+}
+
+fn album(source: &SourceId) -> RemoteAlbum {
+    RemoteAlbum {
+        r#ref: RemoteRef {
+            source: source.clone(),
+            item: "a1".into(),
+        },
+        title: "Mon album".into(),
+        artist: "Artiste".into(),
+        year: None,
+        cover: None,
+        track_count: 2,
+    }
+}
+
+#[test]
+fn album_job_reports_all_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = SourceId::new();
+    let (uc, events) = usecase();
+    let job = uc.enqueue_album(
+        Arc::new(AlbumSource::new()),
+        album(&id),
+        HashSet::new(),
+        dir.path().to_path_buf(),
+    );
+    wait_for(&events, |e| {
+        e.iter().any(|x| matches!(x, DownloadEvent::Idle))
+    });
+    let ev = events.lock().unwrap();
+    assert!(
+        matches!(&ev[0], DownloadEvent::Queued { id, title } if *id == job && title == "Mon album")
+    );
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        DownloadEvent::Progress {
+            done: 2,
+            total: Some(2),
+            ..
+        }
+    )));
+    let finished: Vec<_> = ev
+        .iter()
+        .filter_map(|e| match e {
+            DownloadEvent::FinishedAlbum { id, files } => Some((*id, files.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].0, job);
+    assert_eq!(finished[0].1.len(), 2);
+    assert_eq!(finished[0].1[0].0, dir.path().join("1.flac"));
+    assert_eq!(finished[0].1[1].1.item, "a1#2");
+    assert!(matches!(ev.last(), Some(DownloadEvent::Idle)));
+}
+
+#[test]
+fn album_job_cancel_reports_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = SourceId::new();
+    let (uc, events) = usecase();
+    let (started_tx, started_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    let mut src = AlbumSource::new();
+    src.gate = Some((Mutex::new(started_tx), Mutex::new(go_rx)));
+    let src = Arc::new(src);
+    let job = uc.enqueue_album(
+        src.clone(),
+        album(&id),
+        HashSet::new(),
+        dir.path().to_path_buf(),
+    );
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    uc.cancel(job);
+    go_tx.send(()).unwrap();
+    wait_for(&events, |e| {
+        e.iter().any(|x| matches!(x, DownloadEvent::Idle))
+    });
+    assert_eq!(*src.last_progress.lock().unwrap(), Some(false));
+    let ev = events.lock().unwrap();
+    assert!(ev
+        .iter()
+        .any(|e| matches!(e, DownloadEvent::Cancelled { id } if *id == job)));
+    assert!(!ev.iter().any(|e| matches!(
+        e,
+        DownloadEvent::FinishedAlbum { .. } | DownloadEvent::Failed { .. }
+    )));
+}
+
+#[test]
+fn album_job_error_is_failed_with_album_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = SourceId::new();
+    let (uc, events) = usecase();
+    let mut src = AlbumSource::new();
+    src.outcome = Err("x".into());
+    let job = uc.enqueue_album(
+        Arc::new(src),
+        album(&id),
+        HashSet::new(),
+        dir.path().to_path_buf(),
+    );
+    wait_for(&events, |e| {
+        e.iter().any(|x| matches!(x, DownloadEvent::Idle))
+    });
+    let ev = events.lock().unwrap();
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        DownloadEvent::Failed { id, title, error } if *id == job && title == "Mon album" && error == "x"
+    )));
 }

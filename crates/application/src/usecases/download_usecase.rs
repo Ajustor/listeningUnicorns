@@ -1,5 +1,5 @@
 use crate::ports::music_source_port::MusicSourcePort;
-use domain::entities::source::{RemoteRef, RemoteTrack};
+use domain::entities::source::{RemoteAlbum, RemoteRef, RemoteTrack};
 use domain::errors::SourceError;
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufWriter, Write};
@@ -25,6 +25,11 @@ pub enum DownloadEvent {
         path: PathBuf,
         r#ref: RemoteRef,
     },
+    /// Un album entier est arrivé : un couple (chemin final, référence) par titre.
+    FinishedAlbum {
+        id: JobId,
+        files: Vec<(PathBuf, RemoteRef)>,
+    },
     Failed {
         id: JobId,
         title: String,
@@ -38,12 +43,31 @@ pub enum DownloadEvent {
 
 type OnEvent = Arc<dyn Fn(DownloadEvent) + Send + Sync>;
 
+enum What {
+    Track(RemoteTrack),
+    /// `skip` : titres déjà présents, à ne pas extraire.
+    Album {
+        album: RemoteAlbum,
+        skip: HashSet<RemoteRef>,
+    },
+}
+
 struct Job {
     id: JobId,
     generation: u64,
     source: Arc<dyn MusicSourcePort>,
-    track: RemoteTrack,
+    what: What,
+    /// Fichier de destination d'un titre, dossier de destination d'un album.
     dest: PathBuf,
+}
+
+impl Job {
+    fn title(&self) -> &str {
+        match &self.what {
+            What::Track(t) => &t.title,
+            What::Album { album, .. } => &album.title,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -87,6 +111,28 @@ impl DownloadUseCase {
         dest: PathBuf,
     ) -> JobId {
         let title = track.title.clone();
+        self.push(source, What::Track(track), title, dest)
+    }
+
+    /// Met en file un album entier, extrait dans `dir` (les titres de `skip` sont ignorés).
+    pub fn enqueue_album(
+        &self,
+        source: Arc<dyn MusicSourcePort>,
+        album: RemoteAlbum,
+        skip: HashSet<RemoteRef>,
+        dir: PathBuf,
+    ) -> JobId {
+        let title = album.title.clone();
+        self.push(source, What::Album { album, skip }, title, dir)
+    }
+
+    fn push(
+        &self,
+        source: Arc<dyn MusicSourcePort>,
+        what: What,
+        title: String,
+        dest: PathBuf,
+    ) -> JobId {
         let id = {
             let mut st = self.inner.state.lock().unwrap();
             let id = st.next_id;
@@ -102,7 +148,7 @@ impl DownloadUseCase {
                 id,
                 generation,
                 source,
-                track,
+                what,
                 dest,
             });
             let start = !st.started;
@@ -172,10 +218,12 @@ impl Inner {
             // Un événement n'est jamais émis pendant que le verrou est tenu.
             let Some(job) = self.next_job() else { return };
             let event = catch_unwind(AssertUnwindSafe(|| self.run(&job))).unwrap_or_else(|_| {
-                let _ = std::fs::remove_file(part_path(&job.dest));
+                if matches!(job.what, What::Track(_)) {
+                    let _ = std::fs::remove_file(part_path(&job.dest));
+                }
                 DownloadEvent::Failed {
                     id: job.id,
-                    title: job.track.title.clone(),
+                    title: job.title().to_string(),
                     error: "erreur interne".to_string(),
                 }
             });
@@ -197,14 +245,18 @@ impl Inner {
         if self.is_cancelled(job) {
             return DownloadEvent::Cancelled { id };
         }
+        let track = match &job.what {
+            What::Track(t) => t,
+            What::Album { album, skip } => return self.run_album(job, album, skip),
+        };
         let part = part_path(&job.dest);
-        let result = self.download_to(job, &part);
+        let result = self.download_to(job, track, &part);
         match result {
             Ok(()) => match std::fs::rename(&part, &job.dest) {
                 Ok(()) => DownloadEvent::Finished {
                     id,
                     path: job.dest.clone(),
-                    r#ref: job.track.r#ref.clone(),
+                    r#ref: track.r#ref.clone(),
                 },
                 Err(e) => {
                     let _ = std::fs::remove_file(&part);
@@ -221,7 +273,34 @@ impl Inner {
         }
     }
 
-    fn download_to(&self, job: &Job, part: &Path) -> Result<(), SourceError> {
+    /// Le port nettoie lui-même ses fichiers partiels (voir `download_album`).
+    fn run_album(
+        &self,
+        job: &Job,
+        album: &RemoteAlbum,
+        skip: &HashSet<RemoteRef>,
+    ) -> DownloadEvent {
+        let id = job.id;
+        let result =
+            job.source
+                .download_album(&album.r#ref, &job.dest, skip, &mut |done, total| {
+                    if self.is_cancelled(job) {
+                        return false;
+                    }
+                    self.emit(DownloadEvent::Progress { id, done, total });
+                    true
+                });
+        match result {
+            Ok(files) => DownloadEvent::FinishedAlbum {
+                id,
+                files: files.into_iter().map(|(r, p)| (p, r)).collect(),
+            },
+            Err(SourceError::Cancelled) => DownloadEvent::Cancelled { id },
+            Err(e) => failed(job, e),
+        }
+    }
+
+    fn download_to(&self, job: &Job, track: &RemoteTrack, part: &Path) -> Result<(), SourceError> {
         let io = |e: std::io::Error| SourceError::Io(e.to_string());
         if let Some(parent) = part.parent() {
             std::fs::create_dir_all(parent).map_err(io)?;
@@ -229,7 +308,7 @@ impl Inner {
         let mut out = BufWriter::new(std::fs::File::create(part).map_err(io)?);
         let id = job.id;
         job.source
-            .download(&job.track.r#ref, &mut out, &mut |done, total| {
+            .download(&track.r#ref, &mut out, &mut |done, total| {
                 if self.is_cancelled(job) {
                     return false;
                 }
@@ -243,7 +322,7 @@ impl Inner {
 fn failed(job: &Job, e: SourceError) -> DownloadEvent {
     DownloadEvent::Failed {
         id: job.id,
-        title: job.track.title.clone(),
+        title: job.title().to_string(),
         error: e.to_string(),
     }
 }
