@@ -97,6 +97,81 @@ pub fn set_multicast(on: bool) {
     android::call_bool("setMulticast", on);
 }
 
+/// A cast from this device starts (`true`) or ends: Android's playback
+/// service keeps its locks while it lasts, and the volume keys move the
+/// remote's volume (media session). Nothing elsewhere.
+pub fn set_casting(on: bool) {
+    #[cfg(target_os = "android")]
+    android::call_service("casting", "(Z)V", &[jni::objects::JValue::Bool(on as u8)]);
+    #[cfg(not(target_os = "android"))]
+    let _ = on;
+}
+
+/// The volume of the device cast to (0..=1), as it reports it: the
+/// system's remote volume shows it (Android). Nothing elsewhere.
+pub fn remote_volume(level: f32) {
+    #[cfg(target_os = "android")]
+    android::call_service(
+        "remoteVolume",
+        "(F)V",
+        &[jni::objects::JValue::Float(level)],
+    );
+    #[cfg(not(target_os = "android"))]
+    let _ = level;
+}
+
+/// The volume asked for the device cast to (volume keys), not yet applied.
+#[cfg(target_os = "android")]
+static ASKED_VOLUME: Mutex<Option<f32>> = Mutex::new(None);
+/// A thread applies the asked volumes.
+#[cfg(target_os = "android")]
+static APPLYING_VOLUME: AtomicBool = AtomicBool::new(false);
+
+/// The volume keys moved the remote's volume: the player sets it while it
+/// casts, on a thread of its own (the remote is reached over the network),
+/// the last level asked winning.
+#[cfg(target_os = "android")]
+fn ask_remote_volume(level: f32) {
+    if !level.is_finite() {
+        return;
+    }
+    *ASKED_VOLUME.lock().unwrap_or_else(|e| e.into_inner()) = Some(level.clamp(0.0, 1.0));
+    if APPLYING_VOLUME.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        loop {
+            let asked = ASKED_VOLUME
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let Some(v) = asked else {
+                APPLYING_VOLUME.store(false, Ordering::Release);
+                // Asked meanwhile, and no other thread took it: go on.
+                let more = ASKED_VOLUME
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                if more && !APPLYING_VOLUME.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                return;
+            };
+            // Never panic across JNI: without services there is nothing to set.
+            if let Some(s) = crate::state::try_services()
+                && s.audio.is_remote()
+            {
+                let _ = s
+                    .player
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_volume(v);
+                wake();
+            }
+        }
+    });
+}
+
 /// The name this device shows to the others: the device's name on Android,
 /// the machine's name elsewhere; a stand-in when the system gives none.
 pub fn device_name() -> String {
@@ -488,6 +563,26 @@ mod android {
         super::report_volume(level);
     }
 
+    /// The playback service is going away (app removed from the recents):
+    /// the cast stops, within a second.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_ajustor_listeningunicorns_PlaybackService_nativeCastStop(
+        _env: JNIEnv,
+        _class: jni::objects::JClass,
+    ) {
+        crate::cast::stop_on_exit(std::time::Duration::from_secs(1));
+    }
+
+    /// The volume keys (media session's remote volume) while casting.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_ajustor_listeningunicorns_PlaybackService_nativeRemoteVolume(
+        _env: JNIEnv,
+        _class: jni::objects::JClass,
+        level: jni::sys::jfloat,
+    ) {
+        super::ask_remote_volume(level);
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_ajustor_listeningunicorns_MusicActivity_nativeCancelAll(
         _env: JNIEnv,
@@ -621,6 +716,42 @@ mod android {
             result
         })
         .flatten()
+    }
+
+    /// Calls a static method of PlaybackService (`@JvmStatic` of its
+    /// companion). The class is found through the activity's class loader:
+    /// a native thread's own loader does not see the app's classes.
+    pub fn call_service(method: &str, sig: &str, args: &[JValue]) -> bool {
+        with_activity(|env, activity| {
+            let ok = (|| -> jni::errors::Result<()> {
+                let loader = env
+                    .call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+                    .l()?;
+                let name = env.new_string("com.ajustor.listeningunicorns.PlaybackService")?;
+                let class = env
+                    .call_method(
+                        &loader,
+                        "loadClass",
+                        "(Ljava/lang/String;)Ljava/lang/Class;",
+                        &[JValue::Object(&name)],
+                    )?
+                    .l()?;
+                let class = jni::objects::JClass::from(class);
+                let called = env
+                    .call_static_method(&class, method, sig, args)
+                    .map(|_| ());
+                for o in [loader, name.into(), class.into()] {
+                    let _ = env.delete_local_ref(o);
+                }
+                called
+            })()
+            .is_ok();
+            if !ok {
+                let _ = env.exception_clear();
+            }
+            ok
+        })
+        .unwrap_or(false)
     }
 
     fn call_with(method: &str, sig: &str, args: &[jni::objects::JValue]) -> bool {

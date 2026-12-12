@@ -435,7 +435,10 @@ pub(super) fn spawn_janitor(hub: Weak<Inner>) {
         loop {
             std::thread::sleep(SWEEP_PERIOD);
             match hub.upgrade() {
-                Some(inner) => inner.sweep(),
+                Some(inner) => {
+                    inner.sweep();
+                    inner.sweep_cast();
+                }
                 None => return,
             }
         }

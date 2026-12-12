@@ -205,6 +205,19 @@ impl FakeChromecast {
         self.state.lock().unwrap().silent = true;
     }
 
+    /// Volume changé sur l'appareil (télécommande) : annoncé spontanément.
+    pub fn set_volume(&self, level: f32) {
+        let mut s = self.state.lock().unwrap();
+        s.volume = level;
+        let status = s.receiver_status(Value::from(0));
+        s.push.push(CastMessage {
+            source: RECEIVER.into(),
+            destination: "*".into(),
+            namespace: NS_RECEIVER.into(),
+            payload: status.to_string(),
+        });
+    }
+
     pub fn volume(&self) -> f32 {
         self.state.lock().unwrap().volume
     }

@@ -1964,6 +1964,7 @@ mod cast {
     use domain::entities::track::Track;
     use domain::errors::DomainError;
     use domain::repositories::track_repository::TrackRepository;
+    use infrastructure::cast::chromecast::fake::FakeChromecast;
     use infrastructure::persistence::in_memory_repository::InMemoryTrackRepository;
 
     use crate::cast::{CastContext, CastHub, CastOptions, skipped_message};
@@ -2053,6 +2054,32 @@ mod cast {
         /// A device that ends a reception after `idle` without news of the
         /// sender.
         fn with(config: PathBuf, name: &str, tracks: Vec<Track>, idle: Duration) -> Device {
+            Device::build(
+                config,
+                name,
+                tracks,
+                idle,
+                CastOptions::default().paused_limit,
+            )
+        }
+
+        /// A device whose paused casts stop after `paused_limit`.
+        fn with_limit(
+            config: PathBuf,
+            name: &str,
+            tracks: Vec<Track>,
+            paused_limit: Duration,
+        ) -> Device {
+            Device::build(config, name, tracks, Duration::from_secs(30), paused_limit)
+        }
+
+        fn build(
+            config: PathBuf,
+            name: &str,
+            tracks: Vec<Track>,
+            idle: Duration,
+            paused_limit: Duration,
+        ) -> Device {
             std::fs::create_dir_all(&config).unwrap();
             let repo: Arc<RwLock<dyn TrackRepository>> =
                 Arc::new(RwLock::new(InMemoryTrackRepository::new()));
@@ -2075,6 +2102,7 @@ mod cast {
                 idle,
                 gone: idle,
                 real_name: true,
+                paused_limit,
             };
             let hub = CastHub::start_with(&config, name, tx, ctx, opts).expect("hub starts");
             Device {
@@ -2850,6 +2878,285 @@ mod cast {
             dir.path().join("junk"),
         );
         assert_eq!(junk.publish(&audio).expect("published").1, None);
+    }
+
+    // ── Chromecast ──────────────────────────────────────────────────────────
+
+    /// A track whose file (`<title>.<ext>`) exists.
+    fn file_song(dir: &Path, title: &str, ext: &str) -> Track {
+        let path = dir.join(format!("{title}.{ext}"));
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&path, b"fake audio").unwrap();
+        let mut t = Track::new(title, "Nova Lune", "Marées", path);
+        t.duration = Some(Duration::from_secs(180));
+        t
+    }
+
+    /// Sender `a` playing `tracks` (paused if `paused`), casting to `fake`.
+    fn casting_chromecast_with(
+        a: Device,
+        fake: &FakeChromecast,
+        tracks: &[Track],
+        paused: bool,
+    ) -> Device {
+        {
+            let mut p = a.player.lock().unwrap();
+            p.play_queue(tracks.iter().map(|t| t.id.clone()).collect(), 0)
+                .unwrap();
+            if paused {
+                p.toggle_play_pause().unwrap();
+            }
+        }
+        a.hub.cast_to(fake.device());
+        assert_eq!(a.started(), "Faux Chromecast");
+        a
+    }
+
+    fn casting_chromecast(fake: &FakeChromecast, tracks: &[Track]) -> Device {
+        let a = Device::new("Pixel 8", tracks.to_vec());
+        casting_chromecast_with(a, fake, tracks, false)
+    }
+
+    /// The LOAD requests the fake received.
+    fn loads(fake: &FakeChromecast) -> Vec<serde_json::Value> {
+        fake.received()
+            .into_iter()
+            .filter(|v| v["type"] == "LOAD")
+            .collect()
+    }
+
+    fn toast(a: &Device) -> String {
+        a.wait(|m| match m {
+            Msg::CastToast(text) => Some(text),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn casting_to_a_chromecast_loads_the_current_track() {
+        let fake = FakeChromecast::start();
+        let dir = super::config_dir().join("music");
+        let tracks = vec![file_song(&dir, "Sel", "mp3")];
+        let a = Device::new("Pixel 8", tracks.clone());
+        a.player
+            .lock()
+            .unwrap()
+            .play_queue(vec![tracks[0].id.clone()], 0)
+            .unwrap();
+        a.hub.cast_to(fake.device());
+        let mut waited = false;
+        let name = a.wait(|m| match m {
+            Msg::CastWaiting { .. } => {
+                waited = true;
+                None
+            }
+            Msg::CastStarted(name) => Some(name),
+            Msg::CastFailed(e) => panic!("cast failed: {e}"),
+            _ => None,
+        });
+        assert_eq!(name, "Faux Chromecast");
+        assert!(!waited, "no pairing with a Chromecast");
+        let loads = loads(&fake);
+        assert_eq!(loads.len(), 1);
+        assert!(
+            loads[0].to_string().contains("\"title\":\"Sel\""),
+            "the title goes with the LOAD: {}",
+            loads[0]
+        );
+        assert!(a.audio.is_remote());
+        assert!(!a.config.join("cast-paired.json").exists());
+        assert_eq!(
+            a.hub.casting_to().map(|d| d.name),
+            Some("Faux Chromecast".into())
+        );
+    }
+
+    #[test]
+    fn queue_advances_on_the_chromecast_without_reloading() {
+        let fake = FakeChromecast::start();
+        let dir = super::config_dir().join("music");
+        let tracks = vec![file_song(&dir, "A", "mp3"), file_song(&dir, "B", "mp3")];
+        let a = casting_chromecast(&fake, &tracks);
+        until("the fake has both tracks queued", || {
+            fake.queue().len() == 2
+        });
+        let urls: Vec<String> = fake.queue().into_iter().map(|(_, u)| u).collect();
+        assert_ne!(urls[0], urls[1]);
+
+        fake.advance();
+        until("the player moves to B", || {
+            let mut p = a.player.lock().unwrap();
+            p.tick();
+            p.current_track().map(|t| t.id) == Some(tracks[1].id.clone())
+        });
+        assert_eq!(loads(&fake).len(), 1, "B is not loaded again");
+        assert_eq!(
+            a.player.lock().unwrap().get_state().status,
+            PlaybackStatus::Playing
+        );
+    }
+
+    #[test]
+    fn unsupported_track_is_skipped_with_message() {
+        let fake = FakeChromecast::start();
+        let dir = super::config_dir().join("music");
+        let tracks = vec![file_song(&dir, "A", "wma"), file_song(&dir, "B", "mp3")];
+        let a = Device::new("Pixel 8", tracks.clone());
+        a.player
+            .lock()
+            .unwrap()
+            .play_queue(tracks.iter().map(|t| t.id.clone()).collect(), 0)
+            .unwrap();
+        a.hub.cast_to(fake.device());
+        // A, the current track, is skipped as the cast starts.
+        let mut toasts = Vec::new();
+        a.wait(|m| match m {
+            Msg::CastToast(text) => {
+                toasts.push(text);
+                None
+            }
+            Msg::CastStarted(_) => Some(()),
+            Msg::CastFailed(e) => panic!("cast failed: {e}"),
+            _ => None,
+        });
+        assert_eq!(toasts, ["A : format non lu par Faux Chromecast : sauté"]);
+        until("B is loaded", || {
+            a.player.lock().unwrap().tick();
+            loads(&fake).len() == 1
+        });
+        assert!(loads(&fake)[0].to_string().contains("\"title\":\"B\""));
+        assert_eq!(
+            a.player.lock().unwrap().current_track().map(|t| t.id),
+            Some(tracks[1].id.clone())
+        );
+    }
+
+    #[test]
+    fn three_refusals_stop_the_cast() {
+        let fake = FakeChromecast::start();
+        let dir = super::config_dir().join("music");
+        let tracks: Vec<Track> = ["A", "B", "C", "D"]
+            .iter()
+            .map(|t| file_song(&dir, t, "mp3"))
+            .collect();
+        let a = casting_chromecast(&fake, &tracks);
+        for n in 1..=3 {
+            until("the next track is loaded", || {
+                a.player.lock().unwrap().tick();
+                loads(&fake).len() == n
+            });
+            fake.set_player_state("IDLE", Some("ERROR"));
+            if n == 1 {
+                assert_eq!(toast(&a), "A : format non lu par Faux Chromecast : sauté");
+            }
+        }
+        let reason = a.wait(|m| match m {
+            Msg::CastStopped(reason) => Some(reason),
+            _ => None,
+        });
+        assert_eq!(
+            reason,
+            "Diffusion sur Faux Chromecast arrêtée : trois morceaux refusés"
+        );
+        assert!(!a.audio.is_remote());
+        assert!(a.hub.casting_to().is_none());
+    }
+
+    #[test]
+    fn paused_cast_stops_after_the_limit() {
+        let fake = FakeChromecast::start();
+        let dir = super::config_dir().join("music");
+        let tracks = vec![file_song(&dir, "Sel", "mp3")];
+        let a = Device::with_limit(
+            super::config_dir(),
+            "Pixel 8",
+            tracks.clone(),
+            Duration::from_secs(2),
+        );
+        let started = Instant::now();
+        let a = casting_chromecast_with(a, &fake, &tracks, true);
+        let reason = a.wait(|m| match m {
+            Msg::CastStopped(reason) => Some(reason),
+            _ => None,
+        });
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert_eq!(reason, "Diffusion arrêtée après 15 minutes de pause");
+        assert!(!a.audio.is_remote());
+        assert!(a.hub.casting_to().is_none());
+        assert_eq!(
+            a.player.lock().unwrap().get_state().status,
+            PlaybackStatus::Paused
+        );
+        until("the Chromecast stops", || {
+            fake.received().iter().any(|v| v["type"] == "STOP")
+        });
+    }
+
+    #[test]
+    fn playing_cast_is_not_stopped_by_the_pause_limit() {
+        let fake = FakeChromecast::start();
+        let dir = super::config_dir().join("music");
+        let tracks = vec![file_song(&dir, "Sel", "mp3")];
+        let a = Device::with_limit(
+            super::config_dir(),
+            "Pixel 8",
+            tracks.clone(),
+            Duration::from_secs(1),
+        );
+        let a = casting_chromecast_with(a, &fake, &tracks, false);
+        assert!(!a.sees(Duration::from_millis(2500), |m| matches!(
+            m,
+            Msg::CastStopped(_)
+        )));
+        assert!(a.audio.is_remote());
+    }
+
+    #[test]
+    fn stop_now_stops_the_chromecast() {
+        let fake = FakeChromecast::start();
+        let dir = super::config_dir().join("music");
+        let tracks = vec![file_song(&dir, "Sel", "mp3")];
+        let a = casting_chromecast(&fake, &tracks);
+        a.hub.stop_now(Duration::from_secs(1));
+        assert!(fake.received().iter().any(|v| v["type"] == "STOP"));
+        assert!(!a.audio.is_remote());
+        assert!(a.hub.casting_to().is_none());
+        assert_eq!(
+            a.player.lock().unwrap().get_state().status,
+            PlaybackStatus::Paused
+        );
+    }
+
+    #[test]
+    fn stop_now_gives_up_after_the_budget() {
+        let fake = FakeChromecast::start();
+        let dir = super::config_dir().join("music");
+        let tracks = vec![file_song(&dir, "Sel", "mp3")];
+        let a = casting_chromecast(&fake, &tracks);
+        fake.go_silent();
+        let t = Instant::now();
+        a.hub.stop_now(Duration::from_secs(1));
+        assert!(
+            t.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(!a.audio.is_remote());
+    }
+
+    #[test]
+    fn chromecast_volume_change_is_followed() {
+        let fake = FakeChromecast::start();
+        let dir = super::config_dir().join("music");
+        let tracks = vec![file_song(&dir, "Sel", "mp3")];
+        let a = casting_chromecast(&fake, &tracks);
+        // Past the first status (the reference reading).
+        std::thread::sleep(Duration::from_millis(1500));
+        fake.set_volume(0.3);
+        until("the player follows the volume", || {
+            (a.player.lock().unwrap().get_state().volume - 0.3).abs() < 0.01
+        });
+        assert!((fake.volume() - 0.3).abs() < 0.01, "nothing sent back");
     }
 }
 

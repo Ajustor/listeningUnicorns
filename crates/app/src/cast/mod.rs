@@ -1,9 +1,10 @@
-//! Cast between listeningUnicorns devices: the hub that ties the server,
-//! the discovery, the pairings and the player together.
+//! Cast to other listeningUnicorns devices and to Chromecasts: the hub that
+//! ties the server, the discovery, the pairings and the player together.
 //!
-//! Sender side (here): `cast_to` pairs if needed, then moves playback onto a
-//! [`RemoteAudio`] behind the player's [`SwitchableAudio`]; `cast_back` and
-//! the remote's failures bring it back to the local output.
+//! Sender side (here): `cast_to` pairs if needed (never with a Chromecast),
+//! then moves playback onto a [`RemoteAudio`] behind the player's
+//! [`SwitchableAudio`]; `cast_back`, the remote's failures, a pause left too
+//! long and the app's exit bring it back to the local output.
 //! Receiver side: see [`receiver`].
 
 mod receiver;
@@ -13,20 +14,24 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use application::cast::{MediaPublisher, RemoteAudio, RemoteEvent, SwitchableAudio, TrackInfo};
+use application::cast::{
+    MediaPublisher, RemoteAudio, RemoteEvent, SwitchableAudio, TrackInfo, UNSUPPORTED,
+    content_type_of,
+};
 use application::ports::audio_port::AudioPort;
-use application::ports::cast_port::CastReceiverPort;
+use application::ports::cast_port::{CastClientPort, CastReceiverPort};
 use application::usecases::player_usecase::PlayerUseCase;
 use domain::entities::cast::{CAST_PROTO, CastDevice, DeviceKind, PairRequest};
 use domain::entities::player_state::PlaybackStatus;
 use domain::entities::track::{Track, TrackId};
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
+use infrastructure::cast::chromecast::client::ChromecastClient;
 use infrastructure::cast::client::{self, HttpCastClient};
 use infrastructure::cast::discovery::Discovery;
 use infrastructure::cast::server::{CastServer, MediaShare};
@@ -45,10 +50,29 @@ const PAIRED_FILE: &str = "cast-paired.json";
 const CACHE_DIR: &str = "cast-cache";
 /// Covers shared with the receivers, inside the cache.
 const COVERS_DIR: &str = "covers";
+/// How long a Chromecast has to answer the connection.
+const CHROMECAST_CONNECT: Duration = Duration::from_secs(5);
+
+/// The app's hub, for the exit (`stop_on_exit`).
+static LIVE: Mutex<Option<Weak<Inner>>> = Mutex::new(None);
+
+/// The app is closing: a cast in progress stops (the remote is told within
+/// `budget` at most) and playback comes back here, paused.
+pub fn stop_on_exit(budget: Duration) {
+    let inner = lock(&LIVE).as_ref().and_then(Weak::upgrade);
+    if let Some(inner) = inner {
+        inner.stop_now(budget);
+    }
+}
 
 /// The toast shown when a queued title cannot be cast.
 pub fn skipped_message(title: &str) -> String {
     format!("{title} n'est pas sur cet appareil : sauté")
+}
+
+/// The toast shown when `device` cannot play a title (format or refusal).
+pub fn unsupported_message(title: &str, device: &str) -> String {
+    format!("{title} : format non lu par {device} : sauté")
 }
 
 /// What the hub drives: the player, its output and the library.
@@ -79,6 +103,9 @@ pub struct CastOptions {
     /// The name given to `start_with` comes from the system: it replaces
     /// the saved one if it changed. A stand-in only names a new identity.
     pub real_name: bool,
+    /// How long a cast stays paused before it is stopped (the phone keeps
+    /// its locks meanwhile).
+    pub paused_limit: Duration,
 }
 
 impl Default for CastOptions {
@@ -89,6 +116,7 @@ impl Default for CastOptions {
             idle: Duration::from_secs(30),
             gone: Duration::from_secs(10),
             real_name: true,
+            paused_limit: Duration::from_secs(15 * 60),
         }
     }
 }
@@ -107,6 +135,10 @@ struct Casting {
     out: Arc<CastOutput>,
     /// The files shared for this cast only.
     publisher: Arc<SharePublisher>,
+    /// Since when the remote is paused.
+    paused_since: Option<Instant>,
+    /// The remote's first volume reading was followed.
+    volume_known: bool,
 }
 
 pub(crate) struct Inner {
@@ -117,6 +149,7 @@ pub(crate) struct Inner {
     ctx: CastContext,
     idle: Duration,
     gone: Duration,
+    paused_limit: Duration,
     cache: PathBuf,
     /// The files this device's server shares (each cast its own).
     media: MediaShare,
@@ -169,8 +202,9 @@ impl CastHub {
             ..CastOptions::default()
         };
         let hub = Self::start_with(config_dir, &name, tx, ctx, opts);
-        if hub.is_none() {
-            platform::set_multicast(false);
+        match &hub {
+            Some(h) => *lock(&LIVE) = Some(Arc::downgrade(&h.inner)),
+            None => platform::set_multicast(false),
         }
         hub
     }
@@ -195,6 +229,7 @@ impl CastHub {
             tx: Mutex::new(tx),
             idle: opts.idle,
             gone: opts.gone,
+            paused_limit: opts.paused_limit,
             cache,
             media: media.clone(),
             host: opts.host.clone(),
@@ -276,11 +311,14 @@ impl CastHub {
         let position = c.out.position();
         let paused = c.out.is_paused();
         self.inner.back_to_local(position, paused);
-        let stop = std::thread::spawn(move || {
-            let _ = c.out.stop();
-            c.out.remote.shutdown();
-        });
-        *lock(&self.inner.stopping) = Some(stop);
+        platform::set_casting(false);
+        self.inner.stop_remote(c);
+    }
+
+    /// Ends the cast at once (the app is closing): back here, paused; the
+    /// remote's `stop` is waited for `budget` at most.
+    pub fn stop_now(&self, budget: Duration) {
+        self.inner.stop_now(budget);
     }
 
     /// The device being cast to, if any.
@@ -316,6 +354,7 @@ impl Drop for CastHub {
         }
         if let Some(c) = lock(&self.inner.casting).take() {
             c.out.remote.shutdown();
+            platform::set_casting(false);
         }
     }
 }
@@ -332,11 +371,7 @@ impl Inner {
             let _ = stop.join();
         }
         if device.kind == DeviceKind::Chromecast {
-            // Provisional until the Chromecast path lands.
-            self.send(Msg::CastFailed(format!(
-                "Diffusion sur {} impossible : bientôt disponible",
-                device.name
-            )));
+            self.cast_to_chromecast(device, ticket);
             return;
         }
         if device.proto != CAST_PROTO {
@@ -359,7 +394,8 @@ impl Inner {
             if self.cast_gen.load(Ordering::SeqCst) != ticket {
                 return;
             }
-            match self.switch_to(&device, token) {
+            let client = Arc::new(HttpCastClient::new(&device, token));
+            match self.switch_to(&device, client, false) {
                 Ok(()) => {
                     self.send(Msg::CastStarted(device.name.clone()));
                     return;
@@ -376,6 +412,31 @@ impl Inner {
                     )));
                     return;
                 }
+            }
+        }
+    }
+
+    /// A Chromecast: no pairing, nothing saved; its formats only.
+    fn cast_to_chromecast(self: &Arc<Self>, device: CastDevice, ticket: u64) {
+        let failed =
+            |e: String| Msg::CastFailed(format!("Diffusion sur {} impossible : {e}", device.name));
+        let client = match ChromecastClient::connect(&device, CHROMECAST_CONNECT) {
+            Ok(c) => c,
+            Err(e) => {
+                self.send(failed(e));
+                return;
+            }
+        };
+        // « Cet appareil » or another device chosen meanwhile.
+        if self.cast_gen.load(Ordering::SeqCst) != ticket {
+            client.close();
+            return;
+        }
+        match self.switch_to(&device, client.clone(), true) {
+            Ok(()) => self.send(Msg::CastStarted(device.name.clone())),
+            Err(e) => {
+                client.close();
+                self.send(failed(e));
             }
         }
     }
@@ -404,8 +465,14 @@ impl Inner {
     }
 
     /// Pauses the current output, starts the track on `device` where it was,
-    /// then makes the remote the player's output.
-    fn switch_to(self: &Arc<Self>, device: &CastDevice, token: String) -> Result<(), String> {
+    /// then makes the remote the player's output. `chromecast`: only its
+    /// formats are sent, and a refused track is skipped.
+    fn switch_to(
+        self: &Arc<Self>,
+        device: &CastDevice,
+        client: Arc<dyn CastClientPort>,
+        chromecast: bool,
+    ) -> Result<(), String> {
         let id = self.next_cast.fetch_add(1, Ordering::SeqCst) + 1;
         let publisher = Arc::new(SharePublisher {
             media: self.media.clone(),
@@ -419,10 +486,11 @@ impl Inner {
             cast_id: id,
             next_file: AtomicU64::new(0),
             shared: Mutex::new(Vec::new()),
+            strict: chromecast,
         });
         let weak: Weak<Inner> = Arc::downgrade(self);
         let remote = RemoteAudio::new(
-            Arc::new(HttpCastClient::new(device, token)),
+            client,
             publisher.clone(),
             self.info.clone(),
             Box::new(move |e| {
@@ -432,16 +500,22 @@ impl Inner {
                 }
             }),
         );
+        remote.set_refusals(chromecast);
         let weak: Weak<Inner> = Arc::downgrade(self);
+        let name = device.name.clone();
         let out = Arc::new(CastOutput {
             remote,
             info: self.info.clone(),
             skipped: AtomicBool::new(false),
             skipped_paths: Mutex::new(HashSet::new()),
+            current: Mutex::new(None),
             notify: Box::new(move |event| {
                 let Some(inner) = weak.upgrade() else { return };
                 match event {
                     OutputEvent::Skipped(title) => inner.send(Msg::CastSkipped(title)),
+                    OutputEvent::Unsupported(title) => {
+                        inner.send(Msg::CastToast(unsupported_message(&title, &name)));
+                    }
                     // Called under the player's lock: going back locks it.
                     OutputEvent::Stuck => {
                         std::thread::spawn(move || inner.on_stuck(id));
@@ -460,9 +534,14 @@ impl Inner {
         };
         let _ = audio.pause();
         if let Some(path) = &path {
-            let started = out
-                .play(path, position)
-                .and_then(|()| if playing { Ok(()) } else { out.pause() });
+            // A skipped track has nothing there to pause.
+            let started = out.play(path, position).and_then(|()| {
+                if playing || out.skipped.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    out.pause()
+                }
+            });
             if let Err(e) = started {
                 out.remote.shutdown();
                 if playing {
@@ -479,8 +558,11 @@ impl Inner {
                 device: device.clone(),
                 out,
                 publisher,
+                paused_since: None,
+                volume_known: false,
             })
         };
+        platform::set_casting(true);
         // Casting elsewhere before: that device stops (its files only are
         // no longer shared).
         if let Some(old) = previous {
@@ -490,15 +572,78 @@ impl Inner {
         Ok(())
     }
 
+    /// Tells the remote of a cast taken off to stop, on its own thread; a new
+    /// cast waits for it, so that it cannot end the new one.
+    fn stop_remote(&self, c: Casting) -> mpsc::Receiver<()> {
+        let (done, wait) = mpsc::channel();
+        let stop = std::thread::spawn(move || {
+            let _ = c.out.stop();
+            c.out.remote.shutdown();
+            let _ = done.send(());
+        });
+        *lock(&self.stopping) = Some(stop);
+        wait
+    }
+
+    /// See [`CastHub::stop_now`]. No lock is held while waiting.
+    fn stop_now(&self, budget: Duration) {
+        let end = Instant::now() + budget;
+        self.cast_gen.fetch_add(1, Ordering::SeqCst);
+        let Some(c) = lock(&self.casting).take() else {
+            return;
+        };
+        self.back_to_local(c.out.position(), true);
+        platform::set_casting(false);
+        let stopped = self.stop_remote(c);
+        let _ = stopped.recv_timeout(end.saturating_duration_since(Instant::now()));
+    }
+
+    /// The janitor's look at the cast: the remote's first volume reading is
+    /// followed, and a cast paused for `paused_limit` stops (back here,
+    /// paused).
+    pub(super) fn sweep_cast(&self) {
+        let (first_volume, expired) = {
+            let mut g = lock(&self.casting);
+            let Some(c) = g.as_mut() else { return };
+            let mut first = None;
+            if !c.volume_known && c.out.remote.reported_volume().is_some() {
+                c.volume_known = true;
+                first = Some(c.id);
+            }
+            let over = if c.out.is_paused() {
+                let since = *c.paused_since.get_or_insert_with(Instant::now);
+                since.elapsed() >= self.paused_limit
+            } else {
+                c.paused_since = None;
+                false
+            };
+            (first, if over { g.take() } else { None })
+        };
+        if let Some(id) = first_volume {
+            self.follow_volume(id);
+        }
+        let Some(c) = expired else { return };
+        self.back_to_local(c.out.position(), true);
+        platform::set_casting(false);
+        self.stop_remote(c);
+        self.send(Msg::CastStopped(
+            "Diffusion arrêtée après 15 minutes de pause".into(),
+        ));
+    }
+
     /// The remote is gone, taken, stopped or failed: back here, paused.
     /// Paused or resumed there: the player here shows it.
+    /// A track refused there is skipped (with a message); its volume
+    /// changed there: followed here.
     fn on_remote_event(&self, id: u64, event: RemoteEvent) {
-        if matches!(event, RemoteEvent::Paused | RemoteEvent::Resumed) {
-            self.follow_remote(id);
-            return;
-        }
-        if event == RemoteEvent::Volume {
-            return;
+        match event {
+            RemoteEvent::Paused | RemoteEvent::Resumed => return self.follow_remote(id),
+            RemoteEvent::Volume => return self.follow_volume(id),
+            RemoteEvent::Refused => return self.on_refused(id),
+            RemoteEvent::Lost
+            | RemoteEvent::TakenOver
+            | RemoteEvent::Stopped
+            | RemoteEvent::Failed => {}
         }
         let c = {
             let mut g = lock(&self.casting);
@@ -511,17 +656,54 @@ impl Inner {
         c.out.remote.shutdown();
         c.publisher.clear();
         self.back_to_local(c.out.position(), true);
+        platform::set_casting(false);
+        let chromecast = c.device.kind == DeviceKind::Chromecast;
         let name = c.device.name;
         self.send(match event {
             RemoteEvent::Lost => Msg::CastLost(name),
             RemoteEvent::TakenOver => Msg::CastTakenOver(name),
             RemoteEvent::Stopped => Msg::CastStopped(format!("{name} a arrêté la lecture")),
+            RemoteEvent::Failed if chromecast => Msg::CastStopped(format!(
+                "Diffusion sur {name} arrêtée : trois morceaux refusés"
+            )),
             RemoteEvent::Failed
             | RemoteEvent::Refused
             | RemoteEvent::Paused
             | RemoteEvent::Resumed
             | RemoteEvent::Volume => Msg::CastStopped(format!("{name} n'a pas pu lire le morceau")),
         });
+    }
+
+    /// The remote refused its track: the player moves on (the output tells
+    /// it the track is over), the user is told which one was skipped.
+    fn on_refused(&self, id: u64) {
+        let refused = lock(&self.casting)
+            .as_ref()
+            .filter(|c| c.id == id)
+            .and_then(|c| Some((c.out.current_title()?, c.device.name.clone())));
+        if let Some((title, name)) = refused {
+            self.send(Msg::CastToast(unsupported_message(&title, &name)));
+        }
+    }
+
+    /// The player here shows the remote's volume, and so does the system
+    /// (Android's remote volume, moved by the volume keys).
+    fn follow_volume(&self, id: u64) {
+        let volume = {
+            let mut p = lock(self.ctx.player);
+            let v = lock(&self.casting)
+                .as_ref()
+                .filter(|c| c.id == id)
+                .and_then(|c| c.out.remote.reported_volume());
+            if let Some(v) = v {
+                p.follow_volume(v);
+            }
+            v
+        };
+        if let Some(v) = volume {
+            platform::remote_volume(v);
+            platform::wake();
+        }
     }
 
     /// The player here follows a pause or a resume made on the remote
@@ -549,6 +731,7 @@ impl Inner {
         let Some(c) = c else { return };
         let _ = c.out.stop();
         c.out.remote.shutdown();
+        platform::set_casting(false);
         {
             let audio = &self.ctx.audio;
             let mut p = lock(self.ctx.player);
@@ -617,45 +800,65 @@ struct CastOutput {
     /// Files skipped since the last track that played: one asked again
     /// means the queue loops over missing files only.
     skipped_paths: Mutex<HashSet<PathBuf>>,
+    /// The file last sent (or adopted) there.
+    current: Mutex<Option<PathBuf>>,
     notify: Box<dyn Fn(OutputEvent) + Send + Sync>,
+}
+
+impl CastOutput {
+    /// The title of `path`, else its file name.
+    fn title(&self, path: &Path) -> String {
+        self.info
+            .info(path)
+            .map(|t| t.title)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| file_stem(path))
+    }
+
+    /// The title of the file last sent there.
+    fn current_title(&self) -> Option<String> {
+        let path = lock(&self.current).clone()?;
+        Some(self.title(&path))
+    }
 }
 
 enum OutputEvent {
     /// This title is not on this device: skipped.
     Skipped(String),
+    /// The remote does not play this title's format: skipped.
+    Unsupported(String),
     /// Only missing files are left to play: the cast cannot go on.
     Stuck,
 }
 
 impl AudioPort for CastOutput {
     fn play(&self, path: &Path, start: Duration) -> Result<(), DomainError> {
-        match self.remote.play(path, start) {
-            Err(DomainError::NotFound(e)) => {
-                if !lock(&self.skipped_paths).insert(path.to_path_buf()) {
-                    // Skipped already (repeat one, or a loop of missing
-                    // files): stop here instead of skipping forever.
-                    self.skipped.store(false, Ordering::SeqCst);
-                    (self.notify)(OutputEvent::Stuck);
-                    return Err(DomainError::NotFound(e));
-                }
-                self.skipped.store(true, Ordering::SeqCst);
-                let title = self
-                    .info
-                    .info(path)
-                    .map(|t| t.title)
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or_else(|| file_stem(path));
-                (self.notify)(OutputEvent::Skipped(title));
-                Ok(())
+        let result = self.remote.play(path, start);
+        let unsupported = matches!(&result, Err(DomainError::Audio(e)) if e == UNSUPPORTED);
+        let missing = matches!(&result, Err(DomainError::NotFound(_)));
+        if !unsupported && !missing {
+            self.skipped.store(false, Ordering::SeqCst);
+            if result.is_ok() {
+                lock(&self.skipped_paths).clear();
+                *lock(&self.current) = Some(path.to_path_buf());
             }
-            other => {
-                self.skipped.store(false, Ordering::SeqCst);
-                if other.is_ok() {
-                    lock(&self.skipped_paths).clear();
-                }
-                other
-            }
+            return result;
         }
+        if !lock(&self.skipped_paths).insert(path.to_path_buf()) {
+            // Skipped already (repeat one, or a loop of files that cannot
+            // be cast): stop here instead of skipping forever.
+            self.skipped.store(false, Ordering::SeqCst);
+            (self.notify)(OutputEvent::Stuck);
+            return result;
+        }
+        self.skipped.store(true, Ordering::SeqCst);
+        let title = self.title(path);
+        (self.notify)(if unsupported {
+            OutputEvent::Unsupported(title)
+        } else {
+            OutputEvent::Skipped(title)
+        });
+        Ok(())
     }
     fn pause(&self) -> Result<(), DomainError> {
         self.remote.pause()
@@ -688,6 +891,9 @@ impl AudioPort for CastOutput {
     fn is_finished(&self) -> bool {
         self.skipped.load(Ordering::SeqCst) || self.remote.is_finished()
     }
+    fn set_next(&self, next: Option<&Path>) {
+        self.remote.set_next(next)
+    }
 }
 
 fn file_stem(path: &Path) -> String {
@@ -711,6 +917,8 @@ pub(crate) struct SharePublisher {
     next_file: AtomicU64,
     /// What was shared for this cast: the token and the cover file, if any.
     shared: Mutex<Vec<(String, Option<PathBuf>)>>,
+    /// Only the formats a Chromecast plays are sent.
+    strict: bool,
 }
 
 impl SharePublisher {
@@ -731,6 +939,7 @@ impl SharePublisher {
             cast_id: 0,
             next_file: AtomicU64::new(0),
             shared: Mutex::new(Vec::new()),
+            strict: false,
         }
     }
 
@@ -768,6 +977,14 @@ impl MediaPublisher for SharePublisher {
         let cover_url = cover.is_some().then(|| format!("{base}/cover/{token}"));
         lock(&self.shared).push((token, cover));
         Some((url, cover_url))
+    }
+
+    fn content_type(&self, path: &Path) -> Option<String> {
+        match content_type_of(path) {
+            Some(t) => Some(t.into()),
+            None if self.strict => None,
+            None => Some("audio/mpeg".into()),
+        }
     }
 
     fn clear(&self) {

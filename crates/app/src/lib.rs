@@ -179,6 +179,8 @@ pub fn spec() -> AppSpec<state::App> {
 pub fn start() {
     install_services();
     App::new(spec()).media_keys().run();
+    // The window is closed: a cast in progress stops (1 s at most).
+    cast::stop_on_exit(std::time::Duration::from_secs(1));
 }
 
 // Equivalent of `rune::android_main!(start)`, which also hands the JavaVM to

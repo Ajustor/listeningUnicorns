@@ -614,6 +614,8 @@ pub(crate) enum Msg {
     CastTakenOver(String),
     /// This title's file is not on this device: not cast, skipped.
     CastSkipped(String),
+    /// A word about the cast, shown as is.
+    CastToast(String),
     /// Casting ended by itself (nothing left to cast): back here, paused.
     CastStopped(String),
     /// A device asks to cast here; the answer goes to `reply`.
@@ -750,9 +752,6 @@ pub struct App {
     pub cast_waiting: Option<String>,
     /// Devices listed without a hub (previews and tests).
     pub demo_devices: Vec<CastDevice>,
-    /// The system media volume last seen (Android): its changes while
-    /// cast are the volume keys, for the remote.
-    system_volume: Option<f32>,
     /// The configuration folder, if there is one.
     config_dir: Option<PathBuf>,
 }
@@ -869,7 +868,6 @@ impl App {
             pair_ask: None,
             cast_waiting: None,
             demo_devices: Vec::new(),
-            system_volume: None,
             config_dir,
         }
     }
@@ -2721,6 +2719,7 @@ fn drain_messages(s: &mut App) -> bool {
                 s.refresh();
             }
             Msg::CastSkipped(title) => s.toast(crate::cast::skipped_message(&title)),
+            Msg::CastToast(text) => s.toast(text),
             Msg::CastStopped(reason) => {
                 s.cast_waiting = None;
                 s.casting_to = None;
@@ -2865,18 +2864,6 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 
     if s.demo {
         return changed;
-    }
-
-    // Android, while cast: the volume keys move the system volume, which
-    // goes to the remote.
-    let system = platform::system_volume();
-    if system != s.system_volume {
-        if let (Some(v), Some(_)) = (system, s.system_volume)
-            && services().audio.is_remote()
-        {
-            let _ = services().player.lock().unwrap().set_volume(v);
-        }
-        s.system_volume = system;
     }
 
     // Playback (advanced by the `session` thread, which also runs while
