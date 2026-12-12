@@ -631,8 +631,11 @@ mod android {
         _class: jni::objects::JClass,
         value: jni::objects::JString,
     ) {
-        if let Ok(v) = env.get_string(&value) {
-            super::push_bandcamp_cookie(v.into());
+        match env.get_string(&value) {
+            Ok(v) => super::push_bandcamp_cookie(v.into()),
+            Err(_) => {
+                let _ = env.exception_clear();
+            }
         }
     }
 

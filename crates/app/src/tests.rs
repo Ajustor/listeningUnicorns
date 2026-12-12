@@ -1265,16 +1265,6 @@ mod sources {
     }
 
     #[test]
-    fn received_cookie_fills_form_and_starts_the_test() {
-        let mut s = app();
-        s.open_source_form_kind(SourceKind::Bandcamp);
-        s.receive_bandcamp_cookie("abc".into());
-        let f = s.source_form.as_ref().unwrap();
-        assert_eq!(f.password.text, "abc");
-        assert!(f.testing);
-    }
-
-    #[test]
     fn bandcamp_form_debug_hides_the_cookie() {
         let mut s = app();
         s.open_source_form_kind(SourceKind::Bandcamp);
@@ -1350,6 +1340,7 @@ mod remote {
         browse_done: AtomicBool,
         hold_download: AtomicBool,
         downloads: AtomicUsize,
+        pings: AtomicUsize,
         /// Sells whole albums only (like Bandcamp).
         whole: AtomicBool,
         /// The `skip` set of each `download_album` call.
@@ -1365,6 +1356,7 @@ mod remote {
                 browse_done: AtomicBool::new(false),
                 hold_download: AtomicBool::new(false),
                 downloads: AtomicUsize::new(0),
+                pings: AtomicUsize::new(0),
                 whole: AtomicBool::new(false),
                 skips: std::sync::Mutex::new(Vec::new()),
             })
@@ -1435,6 +1427,7 @@ mod remote {
 
     impl MusicSourcePort for FakeSource {
         fn ping(&self) -> Result<(), SourceError> {
+            self.pings.fetch_add(1, SeqCst);
             Ok(())
         }
 
@@ -1579,6 +1572,23 @@ mod remote {
         let root = temp("offline");
         s.set_offline_dir(root.clone());
         (s, fake, id, root)
+    }
+
+    #[test]
+    fn received_cookie_fills_form_and_pings_the_fake() {
+        let (mut s, fake, _id, _root) = setup();
+        s.open_source_form_kind(SourceKind::Bandcamp);
+        s.receive_bandcamp_cookie("abc".into());
+        let f = s.source_form.as_ref().unwrap();
+        assert_eq!(f.password.text, "abc");
+        assert!(f.testing);
+        let end = Instant::now() + Duration::from_secs(10);
+        while fake.pings.load(SeqCst) == 0 {
+            assert!(Instant::now() < end, "no ping");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.drain();
+        assert!(s.source_form.as_ref().unwrap().result.is_some());
     }
 
     fn browser(s: App, size: (f32, f32)) -> Runtime<App> {

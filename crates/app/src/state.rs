@@ -1608,6 +1608,14 @@ impl App {
             .as_ref()
             .is_some_and(|f| f.kind == SourceKind::Bandcamp)
         {
+            // A test of the old cookie may be running: this one gets its own.
+            if let Some(f) = &mut self.source_form {
+                if f.testing {
+                    self.form_generation += 1;
+                    f.generation = self.form_generation;
+                }
+                f.testing = false;
+            }
             self.set_bandcamp_cookie(value);
             self.test_source();
         }
@@ -1817,10 +1825,14 @@ impl App {
         form.result = None;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
+        // Tests answer with their fake: no unit test reaches the network.
+        let fake = self.client_override.clone();
         std::thread::spawn(move || {
-            let result = BandcampClient::new(&source, cookie)
-                .ping()
-                .map_err(|e| e.to_string());
+            let result = match fake {
+                Some(fake) => fake.ping(),
+                None => BandcampClient::new(&source, cookie).ping(),
+            }
+            .map_err(|e| e.to_string());
             let _ = tx.send(Msg::SourceTested(generation, result));
             if let Some(w) = waker {
                 w();

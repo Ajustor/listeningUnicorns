@@ -18,6 +18,8 @@ class BandcampLoginActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val cookies = CookieManager.getInstance()
+        // A visitor may already carry an identity: start from a clean session.
+        clearCookies()
         cookies.setAcceptCookie(true)
         web = WebView(this)
         web.settings.javaScriptEnabled = true
@@ -25,7 +27,8 @@ class BandcampLoginActivity : Activity() {
         cookies.setAcceptThirdPartyCookies(web, true)
         web.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String?) {
-                if (sent) return
+                // The login page itself may set an identity for a visitor.
+                if (sent || isLogin(url)) return
                 val identity = identityOf(CookieManager.getInstance().getCookie(SITE))
                 if (identity != null) {
                     sent = true
@@ -40,18 +43,29 @@ class BandcampLoginActivity : Activity() {
 
     override fun finish() {
         // Nothing of the WebView session stays: the app keeps only its secret.
-        CookieManager.getInstance().removeAllCookies(null)
-        CookieManager.getInstance().flush()
+        clearCookies()
         super.finish()
     }
 
+    private fun clearCookies() {
+        CookieManager.getInstance().removeAllCookies(null)
+        CookieManager.getInstance().flush()
+    }
+
     override fun onDestroy() {
+        clearCookies()
         if (::web.isInitialized) web.destroy()
         super.onDestroy()
     }
 
     companion object {
         private const val SITE = "https://bandcamp.com"
+
+        /** Is this the login page (a successful login navigates away from it)? */
+        private fun isLogin(url: String?): Boolean {
+            val uri = android.net.Uri.parse(url ?: return true)
+            return uri.path.orEmpty().startsWith("/login")
+        }
 
         /** The value of `identity` in a cookie header, if any. */
         private fun identityOf(header: String?): String? =
