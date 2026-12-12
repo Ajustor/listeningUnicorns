@@ -1,0 +1,133 @@
+//! Faux Bandcamp pour les tests : serveur tiny_http sur `127.0.0.1:0`, table de routes
+//! `(méthode, chemin)` → réponse, et journal des requêtes reçues.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tiny_http::{Header, Response, Server};
+
+/// Requête reçue, telle que vue par une route.
+#[derive(Debug, Clone)]
+pub struct Req {
+    pub method: String,
+    pub path: String,
+    pub body: String,
+    pub cookie: Option<String>,
+}
+
+pub struct Reply {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub content_type: &'static str,
+}
+
+impl Reply {
+    pub fn html(body: impl Into<String>) -> Self {
+        Self {
+            status: 200,
+            body: body.into().into_bytes(),
+            content_type: "text/html",
+        }
+    }
+
+    pub fn json(body: impl Into<String>) -> Self {
+        Self {
+            status: 200,
+            body: body.into().into_bytes(),
+            content_type: "application/json",
+        }
+    }
+
+    pub fn status(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: body.into().into_bytes(),
+            content_type: "text/html",
+        }
+    }
+}
+
+type Handler = Box<dyn Fn(&Req) -> Reply + Send + Sync>;
+type Routes = HashMap<(String, String), Handler>;
+
+pub struct Fake {
+    /// `http://127.0.0.1:<port>`
+    pub base: String,
+    log: Arc<Mutex<Vec<Req>>>,
+    routes: Arc<Mutex<Routes>>,
+    server: Arc<Server>,
+}
+
+impl Fake {
+    pub fn start() -> Self {
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let base = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let routes: Arc<Mutex<Routes>> = Arc::new(Mutex::new(HashMap::new()));
+        let (s, l, r) = (server.clone(), log.clone(), routes.clone());
+        std::thread::spawn(move || {
+            for mut request in s.incoming_requests() {
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                let req = Req {
+                    method: request.method().to_string(),
+                    path: request.url().split('?').next().unwrap_or("").to_string(),
+                    body,
+                    cookie: request
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.equiv("Cookie"))
+                        .map(|h| h.value.to_string()),
+                };
+                l.lock().unwrap().push(req.clone());
+                let reply = match r
+                    .lock()
+                    .unwrap()
+                    .get(&(req.method.clone(), req.path.clone()))
+                {
+                    Some(h) => h(&req),
+                    None => Reply::status(404, "not found"),
+                };
+                let ct = Header::from_bytes("Content-Type", reply.content_type).unwrap();
+                let _ = request.respond(
+                    Response::from_data(reply.body)
+                        .with_status_code(reply.status)
+                        .with_header(ct),
+                );
+            }
+        });
+        Self {
+            base,
+            log,
+            routes,
+            server,
+        }
+    }
+
+    /// Déclare (ou remplace) la réponse à `method path`.
+    pub fn route(
+        &self,
+        method: &str,
+        path: &str,
+        handler: impl Fn(&Req) -> Reply + Send + Sync + 'static,
+    ) {
+        self.routes
+            .lock()
+            .unwrap()
+            .insert((method.into(), path.into()), Box::new(handler));
+    }
+
+    /// Nombre de requêtes reçues jusqu'ici.
+    pub fn hits(&self) -> usize {
+        self.log.lock().unwrap().len()
+    }
+
+    pub fn requests(&self) -> Vec<Req> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.server.unblock();
+    }
+}
