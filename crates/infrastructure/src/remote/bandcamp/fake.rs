@@ -18,6 +18,7 @@ pub struct Reply {
     pub status: u16,
     pub body: Vec<u8>,
     pub content_type: &'static str,
+    pub location: Option<String>,
 }
 
 impl Reply {
@@ -26,6 +27,7 @@ impl Reply {
             status: 200,
             body: body.into().into_bytes(),
             content_type: "text/html",
+            location: None,
         }
     }
 
@@ -34,6 +36,7 @@ impl Reply {
             status: 200,
             body: body.into().into_bytes(),
             content_type: "application/json",
+            location: None,
         }
     }
 
@@ -42,6 +45,7 @@ impl Reply {
             status,
             body: body.into().into_bytes(),
             content_type: "text/html",
+            location: None,
         }
     }
 }
@@ -88,11 +92,13 @@ impl Fake {
                     None => Reply::status(404, "not found"),
                 };
                 let ct = Header::from_bytes("Content-Type", reply.content_type).unwrap();
-                let _ = request.respond(
-                    Response::from_data(reply.body)
-                        .with_status_code(reply.status)
-                        .with_header(ct),
-                );
+                let mut response = Response::from_data(reply.body)
+                    .with_status_code(reply.status)
+                    .with_header(ct);
+                if let Some(loc) = reply.location {
+                    response = response.with_header(Header::from_bytes("Location", loc).unwrap());
+                }
+                let _ = request.respond(response);
             }
         });
         Self {

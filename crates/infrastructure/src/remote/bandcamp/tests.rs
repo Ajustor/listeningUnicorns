@@ -276,3 +276,81 @@ fn debug_never_shows_identity() {
     let err = dead.ping().unwrap_err().to_string();
     assert!(!err.contains("s3cr3t") && !err.contains("http://"), "{err}");
 }
+
+#[test]
+fn cookie_only_goes_to_the_exact_site_origin() {
+    let site = "https://bandcamp.com";
+    for url in [
+        "https://bandcamp.com.evil.tld/x",
+        "https://bandcamp.com@evil.tld/",
+        "https://evil.tld@bandcamp.com/",
+        "https://artist.bandcamp.com/x",
+        "http://bandcamp.com/x",
+        "https://bandcamp.com:8443/x",
+    ] {
+        assert!(!same_origin(site, url), "{url}");
+    }
+    assert!(same_origin(
+        site,
+        "https://bandcamp.com/api/fancollection/1/collection_items"
+    ));
+    assert!(same_origin(site, "https://bandcamp.com"));
+}
+
+#[test]
+fn album_page_is_fetched_without_cookie_from_other_origin() {
+    // l'item_url pointe vers un second serveur (autre port) : aucun cookie
+    let other = Fake::start();
+    let page =
+        r#"<div data-tralbum="{&quot;trackinfo&quot;:[{&quot;title&quot;:&quot;X&quot;}]}"></div>"#;
+    other.route("GET", "/a2", move |_| Reply::html(page));
+    let fake = collection_fake();
+    let base = other.base.clone();
+    fake.route("POST", "/api/fancollection/1/collection_items", move |_| {
+        Reply::json(item_json_page(&base))
+    });
+    let c = client(&fake);
+    let t = c.album_tracks(&rref(&c, "a2")).unwrap();
+    assert_eq!(t[0].title, "X");
+    let reqs = other.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].cookie, None);
+}
+
+fn item_json_page(base: &str) -> String {
+    let it = item("Alpha", "Second", "a", 2, "z", "").replace("ALBUM_URL", base);
+    format!(r#"{{"items":[{it}],"redownload_urls":{{}}}}"#)
+}
+
+#[test]
+fn redirect_to_another_origin_drops_the_cookie() {
+    let other = Fake::start();
+    other.route("GET", "/img/a77_2.jpg", |_| Reply::html("img"));
+    let fake = Fake::start();
+    let target = format!("{}/img/a77_2.jpg", other.base);
+    fake.route("GET", "/img/a77_2.jpg", move |_| Reply {
+        status: 302,
+        body: Vec::new(),
+        content_type: "text/html",
+        location: Some(target.clone()),
+    });
+    let c = client(&fake);
+    assert_eq!(c.cover("77", 300).unwrap(), b"img");
+    assert!(fake.requests()[0].cookie.is_some());
+    assert_eq!(other.requests().len(), 1);
+    assert_eq!(other.requests()[0].cookie, None);
+}
+
+#[test]
+fn redirect_loop_is_cut() {
+    let fake = Fake::start();
+    let me = fake.base.clone();
+    fake.route("GET", "/img/a77_2.jpg", move |_| Reply {
+        status: 302,
+        body: Vec::new(),
+        content_type: "text/html",
+        location: Some(format!("{me}/img/a77_2.jpg")),
+    });
+    assert!(client(&fake).cover("77", 300).is_err());
+    assert_eq!(fake.hits(), 6);
+}

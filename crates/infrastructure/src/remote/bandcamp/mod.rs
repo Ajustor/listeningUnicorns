@@ -23,6 +23,7 @@ pub use parse::parse_identity;
 const SITE: &str = "https://bandcamp.com";
 const ART: &str = "https://f4.bcbits.com";
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0";
+const MAX_REDIRECTS: usize = 5;
 const PAGE_SIZE: u32 = 100;
 const COLLECTION_TTL: Duration = Duration::from_secs(10 * 60);
 /// Garde-fou contre une pagination qui ne finirait jamais.
@@ -91,6 +92,39 @@ fn host_of(base: &str) -> String {
     authority.rsplit('@').next().unwrap_or("").to_string()
 }
 
+/// (schéma, autorité) d'une URL absolue.
+fn origin_parts(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    Some((scheme, authority))
+}
+
+/// Vrai si `url` a exactement le schéma, l'hôte et le port de `site` (jamais de `@`).
+fn same_origin(site: &str, url: &str) -> bool {
+    match (origin_parts(site), origin_parts(url)) {
+        (Some((s1, a1)), Some((s2, a2))) => {
+            !a2.contains('@') && s1.eq_ignore_ascii_case(s2) && a1.eq_ignore_ascii_case(a2)
+        }
+        _ => false,
+    }
+}
+
+/// Résout l'en-tête `Location` d'une redirection par rapport à l'URL d'origine.
+fn resolve(base: &str, location: &str) -> String {
+    if location.contains("://") {
+        return location.to_string();
+    }
+    let Some((scheme, authority)) = origin_parts(base) else {
+        return location.to_string();
+    };
+    if location.starts_with('/') {
+        format!("{scheme}://{authority}{location}")
+    } else {
+        let dir = base.rsplit_once('/').map_or(base, |(d, _)| d);
+        format!("{dir}/{location}")
+    }
+}
+
 /// Cause courte, en français, d'une erreur de transport (jamais l'URL).
 fn transport_detail(kind: ureq::ErrorKind) -> &'static str {
     match kind {
@@ -129,6 +163,7 @@ impl BandcampClient {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(30))
+            .redirects(0)
             .build();
         Self {
             source: source.id.clone(),
@@ -142,32 +177,55 @@ impl BandcampClient {
         }
     }
 
-    /// Le cookie n'est envoyé qu'au site de Bandcamp (ou à celui des tests).
-    fn trusted(&self, url: &str) -> bool {
-        let host = host_of(url);
-        let host = host.split(':').next().unwrap_or("");
-        url.starts_with(&self.site) || host == "bandcamp.com" || host.ends_with(".bandcamp.com")
+    /// Le cookie n'est envoyé qu'à l'origine exacte du site (schéma, hôte, port).
+    fn may_send_cookie(&self, url: &str) -> bool {
+        same_origin(&self.site, url)
     }
 
-    fn with_headers(&self, req: ureq::Request, url: &str) -> ureq::Request {
-        let req = req.set("User-Agent", USER_AGENT);
-        if self.trusted(url) {
-            req.set("Cookie", &format!("identity={}", self.identity))
-        } else {
-            req
+    /// Envoie une requête en suivant les redirections à la main (5 sauts au plus) :
+    /// le cookie est rattaché à chaque saut seulement si l'origine est celle du site.
+    fn send(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<String>,
+    ) -> Result<ureq::Response, SourceError> {
+        let (mut method, mut url, mut body) = (method.to_string(), url.to_string(), body);
+        let mut hops = 0;
+        loop {
+            let mut req = self
+                .agent
+                .request(&method, &url)
+                .set("User-Agent", USER_AGENT);
+            if self.may_send_cookie(&url) {
+                req = req.set("Cookie", &format!("identity={}", self.identity));
+            }
+            let result = match &body {
+                Some(b) => req.set("Content-Type", "application/json").send_string(b),
+                None => req.call(),
+            };
+            let resp = match result {
+                Ok(resp) => resp,
+                Err(e) => return Err(self.map_error(e)),
+            };
+            if !matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
+                return Ok(resp);
+            }
+            hops += 1;
+            let next = resp.header("Location").map(|l| resolve(&url, l));
+            let Some(next) = next.filter(|_| hops <= MAX_REDIRECTS) else {
+                return Err(SourceError::Server("trop de redirections".into()));
+            };
+            if !matches!(resp.status(), 307 | 308) {
+                method = "GET".into();
+                body = None;
+            }
+            url = next;
         }
     }
 
-    fn send(
-        &self,
-        req: ureq::Request,
-        body: Option<String>,
-    ) -> Result<ureq::Response, SourceError> {
-        let result = match body {
-            Some(b) => req.set("Content-Type", "application/json").send_string(&b),
-            None => req.call(),
-        };
-        result.map_err(|e| match e {
+    fn map_error(&self, e: ureq::Error) -> SourceError {
+        match e {
             ureq::Error::Status(code, resp) => {
                 let text = resp.into_string().unwrap_or_default();
                 if parse::is_challenge(&text) {
@@ -186,11 +244,11 @@ impl BandcampClient {
                 host_of(&self.site),
                 transport_detail(t.kind())
             )),
-        })
+        }
     }
 
     fn get_text(&self, url: &str) -> Result<String, SourceError> {
-        let resp = self.send(self.with_headers(self.agent.get(url), url), None)?;
+        let resp = self.send("GET", url, None)?;
         let text = resp
             .into_string()
             .map_err(|_| SourceError::Server("réponse illisible".into()))?;
@@ -222,7 +280,7 @@ impl BandcampClient {
                 "older_than_token": token,
             })
             .to_string();
-            let resp = self.send(self.with_headers(self.agent.post(&url), &url), Some(body))?;
+            let resp = self.send("POST", &url, Some(body))?;
             let text = resp
                 .into_string()
                 .map_err(|_| SourceError::Server("réponse illisible".into()))?;
@@ -433,7 +491,7 @@ impl MusicSourcePort for BandcampClient {
     fn cover(&self, cover: &str, size: u32) -> Result<Vec<u8>, SourceError> {
         let code = if size <= 350 { 2 } else { 10 };
         let url = format!("{}/img/a{cover}_{code}.jpg", self.art);
-        let resp = self.send(self.with_headers(self.agent.get(&url), &url), None)?;
+        let resp = self.send("GET", &url, None)?;
         let mut bytes = Vec::new();
         resp.into_reader()
             .take(32 * 1024 * 1024)
