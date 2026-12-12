@@ -6,7 +6,8 @@ pub trait CastReceiverPort: Send + Sync {
     fn pair(&self, req: PairRequest) -> Result<PairReply, String>;
     /// Le jeton présenté est-il celui d'un émetteur de confiance ?
     fn authorized(&self, token: &str) -> bool;
-    fn cast(&self, media: CastMedia);
+    /// Un morceau à jouer ; `Err(motif)` donne un `403`.
+    fn cast(&self, media: CastMedia) -> Result<(), String>;
     fn control(&self, c: CastControl);
     fn status(&self) -> CastStatus;
 }

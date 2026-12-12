@@ -117,6 +117,9 @@ pub(crate) struct Inner {
     next_cast: AtomicU64,
     receiving: Mutex<Option<receiver::Receiving>>,
     receive_gen: AtomicU64,
+    /// Bumped by each `cast_to` and `cast_back`: a cast still pairing whose
+    /// ticket is no longer the last one is dropped.
+    cast_gen: AtomicU64,
     /// The `stop` sent by `cast_back`: a new cast waits for it, so that it
     /// cannot end the new reception.
     stopping: Mutex<Option<JoinHandle<()>>>,
@@ -161,6 +164,8 @@ impl CastHub {
         let _ = fs::create_dir_all(config_dir);
         let me = DeviceIdentity::load_named(config_dir, default_name, opts.real_name);
         let cache = config_dir.join(CACHE_DIR);
+        // Downloads left by a crash.
+        let _ = fs::remove_dir_all(&cache);
         let media = MediaShare::new();
         let info = Arc::new(LibraryInfo(ctx.tracks.clone()));
         let inner = Arc::new_cyclic(|this| Inner {
@@ -179,6 +184,7 @@ impl CastHub {
             next_cast: AtomicU64::new(0),
             receiving: Mutex::new(None),
             receive_gen: AtomicU64::new(0),
+            cast_gen: AtomicU64::new(0),
             stopping: Mutex::new(None),
             ctx,
         });
@@ -233,12 +239,15 @@ impl CastHub {
     /// Moves playback onto `device`, pairing first if needed. Runs on its own
     /// thread; the outcome comes back as `CastStarted` or `CastFailed`.
     pub fn cast_to(&self, device: CastDevice) {
+        let ticket = self.inner.cast_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let inner = self.inner.clone();
-        std::thread::spawn(move || inner.cast_to(device));
+        std::thread::spawn(move || inner.cast_to(device, ticket));
     }
 
-    /// Brings playback back to this device, where the remote was.
+    /// Brings playback back to this device, where the remote was; a cast
+    /// still waiting for its pairing is dropped.
     pub fn cast_back(&self) {
+        self.inner.cast_gen.fetch_add(1, Ordering::SeqCst);
         let Some(c) = lock(&self.inner.casting).take() else {
             return;
         };
@@ -295,7 +304,7 @@ impl Inner {
         platform::wake();
     }
 
-    fn cast_to(self: &Arc<Self>, device: CastDevice) {
+    fn cast_to(self: &Arc<Self>, device: CastDevice, ticket: u64) {
         let stopping = lock(&self.stopping).take();
         if let Some(stop) = stopping {
             let _ = stop.join();
@@ -316,6 +325,10 @@ impl Inner {
                     return;
                 }
             };
+            // « Cet appareil » or another device chosen meanwhile.
+            if self.cast_gen.load(Ordering::SeqCst) != ticket {
+                return;
+            }
             match self.switch_to(&device, token) {
                 Ok(()) => {
                     self.send(Msg::CastStarted(device.name.clone()));

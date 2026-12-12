@@ -243,10 +243,10 @@ fn handle(
     }
     match url.as_str() {
         "/cast" => match read_json::<CastMedia>(&mut req) {
-            Ok(m) => {
-                rx.cast(m);
-                text(req, 200, "ok")
-            }
+            Ok(m) => match rx.cast(m) {
+                Ok(()) => text(req, 200, "ok"),
+                Err(reason) => text(req, 403, &reason),
+            },
             Err(code) => bad_body(req, code),
         },
         "/control" => match read_json::<CastControl>(&mut req) {
@@ -375,8 +375,12 @@ mod tests {
         fn authorized(&self, token: &str) -> bool {
             token == "good"
         }
-        fn cast(&self, _: CastMedia) {
+        fn cast(&self, _: CastMedia) -> Result<(), String> {
+            if self.refuse {
+                return Err("Ouvre l'app".into());
+            }
             self.casts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
         fn control(&self, _: CastControl) {}
         fn status(&self) -> CastStatus {
@@ -436,6 +440,24 @@ mod tests {
             .set("Authorization", "Bearer good")
             .call();
         assert_eq!(status_of(r), 200);
+    }
+
+    #[test]
+    fn cast_refusal_is_403_with_reason() {
+        let (_s, fake, _m, base) = start(true);
+        let r = ureq::post(&format!("{base}/cast"))
+            .set("Authorization", "Bearer good")
+            .send_json(serde_json::json!({
+                "url": "u", "next_url": null, "title": "t", "artist": "a", "album": "b",
+                "duration_ms": 1, "position_ms": 0, "playing": true, "cover_url": null
+            }));
+        match r {
+            Err(ureq::Error::Status(403, resp)) => {
+                assert_eq!(resp.into_string().unwrap(), "Ouvre l'app")
+            }
+            other => panic!("attendu 403, obtenu {other:?}"),
+        }
+        assert_eq!(fake.casts.load(Ordering::SeqCst), 0);
     }
 
     #[test]

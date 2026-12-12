@@ -125,8 +125,18 @@ impl CastReceiverPort for Inner {
         ok
     }
 
-    fn cast(&self, media: CastMedia) {
+    fn cast(&self, media: CastMedia) -> Result<(), String> {
         let (sender_id, sender) = SENDER.with(|s| s.borrow().clone()).unwrap_or_default();
+        let foreground = platform::is_foreground();
+        if !foreground {
+            let playing = lock(self.ctx.player).get_state().status == PlaybackStatus::Playing;
+            let receiving = lock(&self.receiving)
+                .as_ref()
+                .is_some_and(|r| r.sender_id == sender_id);
+            if cast_refused(foreground, playing, receiving) {
+                return Err(format!("Ouvre listeningUnicorns sur {}", self.me.name));
+            }
+        }
         let generation = self.receive_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let prefetched = {
             let mut r = lock(&self.receiving);
@@ -153,6 +163,7 @@ impl CastReceiverPort for Inner {
                 inner.receive(media, sender, generation, prefetched);
             }
         });
+        Ok(())
     }
 
     fn control(&self, c: CastControl) {
@@ -345,8 +356,9 @@ impl Inner {
             p.tick();
             match p.external() {
                 None => true,
+                // Over or paused, and the sender went quiet.
                 Some(_)
-                    if p.get_state().status == PlaybackStatus::Stopped
+                    if p.get_state().status != PlaybackStatus::Playing
                         && last_seen.elapsed() >= self.idle =>
                 {
                     p.end_external();
@@ -388,6 +400,13 @@ impl Inner {
             }
         }
     }
+}
+
+/// Android: a cast arriving in the background could not start the playback
+/// service (the system refuses it then), so only an app already playing, or
+/// receiving from this sender, takes one there. On screen: always.
+fn cast_refused(foreground: bool, playing: bool, receiving: bool) -> bool {
+    !foreground && !playing && !receiving
 }
 
 /// `/control` seek value: milliseconds.
@@ -464,4 +483,23 @@ fn download(url: &str, dir: &Path) -> Result<PathBuf, String> {
         return Err(format!("téléchargement impossible ({:?})", e.kind()));
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cast_refused;
+
+    #[test]
+    fn cast_in_the_background_needs_playback_already_running() {
+        assert!(!cast_refused(true, false, false), "on screen: always");
+        assert!(
+            cast_refused(false, false, false),
+            "nothing keeps the app up"
+        );
+        assert!(!cast_refused(false, true, false), "already playing");
+        assert!(
+            !cast_refused(false, false, true),
+            "the next track of a reception"
+        );
+    }
 }

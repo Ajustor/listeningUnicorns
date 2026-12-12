@@ -2047,6 +2047,12 @@ mod cast {
 
         /// A device on this configuration folder (prepared by the caller).
         fn new_in(config: PathBuf, name: &str, tracks: Vec<Track>) -> Device {
+            Device::with(config, name, tracks, Duration::from_secs(30))
+        }
+
+        /// A device that ends a reception after `idle` without news of the
+        /// sender.
+        fn with(config: PathBuf, name: &str, tracks: Vec<Track>, idle: Duration) -> Device {
             std::fs::create_dir_all(&config).unwrap();
             let repo: Arc<RwLock<dyn TrackRepository>> =
                 Arc::new(RwLock::new(InMemoryTrackRepository::new()));
@@ -2065,7 +2071,7 @@ mod cast {
             let opts = CastOptions {
                 discovery: false,
                 host: Some("127.0.0.1".into()),
-                idle: Duration::from_secs(30),
+                idle,
                 real_name: true,
             };
             let hub = CastHub::start_with(&config, name, tx, ctx, opts).expect("hub starts");
@@ -2494,6 +2500,71 @@ mod cast {
         assert_eq!(path, mine.path);
         assert_eq!(start, Duration::from_secs(25));
         assert!(b.local.is_paused());
+    }
+
+    #[test]
+    fn leftover_downloads_are_removed_at_start() {
+        let config = super::config_dir();
+        let cache = config.join("cast-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("cast-1-0.mp3"), b"left by a crash").unwrap();
+        let _d = Device::new_in(config, "Salon", Vec::new());
+        assert!(!cache.join("cast-1-0.mp3").exists());
+    }
+
+    #[test]
+    fn paused_reception_ends_when_the_sender_is_gone() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true)];
+        let a = Device::new("Pixel 8", tracks.clone());
+        let b = Device::with(
+            super::config_dir(),
+            "Salon",
+            Vec::new(),
+            Duration::from_secs(2),
+        );
+        {
+            let mut p = a.player.lock().unwrap();
+            p.play_queue(vec![tracks[0].id.clone()], 0).unwrap();
+            p.toggle_play_pause().unwrap();
+        }
+        a.hub.cast_to(b.device());
+        b.answer_pair(true);
+        assert_eq!(a.started(), "Salon");
+        until("the receiver holds the track, paused", || {
+            let p = b.player.lock().unwrap();
+            p.external().is_some() && p.get_state().status == PlaybackStatus::Paused
+        });
+        drop(a);
+        b.wait(|m| matches!(m, Msg::ReceivingEnded).then_some(()));
+        assert!(b.player.lock().unwrap().external().is_none());
+    }
+
+    #[test]
+    fn this_device_chosen_during_pairing_cancels_the_cast() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true)];
+        let a = Device::new("Pixel 8", tracks.clone());
+        let b = Device::new("Salon", Vec::new());
+        a.player
+            .lock()
+            .unwrap()
+            .play_queue(vec![tracks[0].id.clone()], 0)
+            .unwrap();
+        a.hub.cast_to(b.device());
+        a.wait(|m| matches!(m, Msg::CastWaiting { .. }).then_some(()));
+        a.hub.cast_back();
+        b.answer_pair(true);
+        assert!(!a.sees(Duration::from_millis(1500), |m| matches!(
+            m,
+            Msg::CastStarted(_)
+        )));
+        assert!(!a.audio.is_remote());
+        assert!(b.player.lock().unwrap().external().is_none());
+        assert_eq!(
+            a.player.lock().unwrap().get_state().status,
+            PlaybackStatus::Playing
+        );
     }
 
     #[test]

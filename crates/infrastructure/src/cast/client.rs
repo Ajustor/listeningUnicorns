@@ -120,8 +120,9 @@ mod tests {
         fn authorized(&self, token: &str) -> bool {
             token == "good"
         }
-        fn cast(&self, _: CastMedia) {
+        fn cast(&self, _: CastMedia) -> Result<(), String> {
             self.casts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
         fn control(&self, _: CastControl) {
             self.controls.fetch_add(1, Ordering::SeqCst);
