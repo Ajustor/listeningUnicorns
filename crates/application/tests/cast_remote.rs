@@ -804,13 +804,15 @@ fn loading_too_long_is_a_refusal() {
 }
 
 #[test]
-fn loading_too_long_fails_without_refusals() {
+fn loading_is_not_bounded_without_refusals() {
+    // Un listeningUnicorns rapporte `Loading` tant qu'il télécharge.
     let r = chained(false);
     r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
-    advance(&r, Duration::from_secs(31));
+    advance(&r, Duration::from_secs(120));
     push(&r, CastState::Loading, "/m/a.mp3");
     r.audio.poll_once();
-    assert_eq!(events(&r), vec![RemoteEvent::Failed]);
+    assert!(events(&r).is_empty());
+    assert!(r.audio.is_playing());
 }
 
 #[test]
@@ -839,4 +841,86 @@ fn reported_volume_follows_status() {
     }
     // Le premier relevé sert de base ; 0,005 est sous le seuil.
     assert_eq!(events(&r), vec![RemoteEvent::Volume]);
+}
+
+/// Publisher qui donne un jeton neuf à chaque publication, comme le hub.
+struct TokenPublisher(AtomicUsize);
+impl MediaPublisher for TokenPublisher {
+    fn publish(&self, p: &Path) -> Option<(String, Option<String>)> {
+        let n = self.0.fetch_add(1, Ordering::SeqCst);
+        Some((format!("{}?t={n}", url_of(p.to_str().unwrap())), None))
+    }
+    fn clear(&self) {}
+}
+
+#[test]
+fn next_replaced_while_device_advances_is_still_ours() {
+    let r = chained(false);
+    r.audio.set_next(Some(Path::new("/m/b.mp3")));
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    // b est parti dans la LOAD ; le lecteur change le suivant (aléatoire)…
+    r.audio.set_next(Some(Path::new("/m/x.mp3")));
+    // …mais le récepteur était déjà passé à b.
+    push(&r, CastState::Playing, "/m/b.mp3");
+    r.audio.poll_once();
+    assert!(events(&r).is_empty(), "no false TakenOver");
+    assert!(r.audio.is_finished());
+    r.audio.set_next(Some(Path::new("/m/c.mp3")));
+    r.audio.play(Path::new("/m/b.mp3"), Duration::ZERO).unwrap();
+    assert_eq!(r.client.casts.lock().unwrap().len(), 1, "b adopted");
+    assert!(r.audio.is_playing());
+}
+
+#[test]
+fn playing_the_announced_next_reuses_its_url() {
+    let client = Arc::new(FakeClient::default());
+    let audio = RemoteAudio::without_thread(
+        client.clone(),
+        Arc::new(TokenPublisher(AtomicUsize::new(0))),
+        Arc::new(FakeInfo),
+        Box::new(|_| {}),
+        Arc::new(Instant::now),
+    );
+    audio.set_next(Some(Path::new("/m/b.mp3")));
+    audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    audio.set_next(Some(Path::new("/m/c.mp3")));
+    audio.play(Path::new("/m/b.mp3"), Duration::ZERO).unwrap();
+    let c = client.casts.lock().unwrap();
+    assert_eq!(c.len(), 2);
+    assert_eq!(
+        Some(c[1].url.clone()),
+        c[0].next_url,
+        "same token: prefetch used"
+    );
+    assert_ne!(c[1].next_url, Some(c[1].url.clone()));
+}
+
+#[test]
+fn repeat_one_next_gets_its_own_url() {
+    let client = Arc::new(FakeClient::default());
+    let audio = RemoteAudio::without_thread(
+        client.clone(),
+        Arc::new(TokenPublisher(AtomicUsize::new(0))),
+        Arc::new(FakeInfo),
+        Box::new(|_| {}),
+        Arc::new(Instant::now),
+    );
+    audio.set_next(Some(Path::new("/m/a.mp3")));
+    audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    let c = client.casts.lock().unwrap();
+    assert!(c[0].next_url.is_some());
+    assert_ne!(c[0].next_url, Some(c[0].url.clone()));
+}
+
+#[test]
+fn unsupported_play_keeps_the_chained_track() {
+    let r = chained(false);
+    r.audio.set_next(Some(Path::new("/m/b.mp3")));
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    push(&r, CastState::Playing, "/m/b.mp3");
+    r.audio.poll_once();
+    assert!(r.audio.play(Path::new("/m/z.wma"), Duration::ZERO).is_err());
+    push(&r, CastState::Playing, "/m/b.mp3");
+    r.audio.poll_once();
+    assert!(events(&r).is_empty(), "no false TakenOver");
 }

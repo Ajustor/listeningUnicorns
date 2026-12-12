@@ -101,6 +101,9 @@ struct State {
     /// Suivant que le récepteur a enchaîné de lui-même : le `play` de ce
     /// chemin l'adopte sans rien envoyer.
     adopted: Option<Adopted>,
+    /// Suivants remplacés depuis la dernière LOAD : le récepteur a pu en
+    /// recevoir un et l'enchaîner avant d'apprendre le remplacement.
+    superseded: Vec<Next>,
     /// Refus consécutifs ; remis à zéro dès qu'un morceau joue.
     refusals: u32,
     /// Le morceau courant a déjà été compté comme refusé.
@@ -181,6 +184,7 @@ impl RemoteAudio {
                 commands: 0,
                 next: None,
                 adopted: None,
+                superseded: Vec::new(),
                 refusals: 0,
                 refused: false,
                 loading_since: None,
@@ -230,6 +234,18 @@ impl RemoteAudio {
             content_type: Some(content_type),
             next_content_type: None,
         }
+    }
+
+    /// Le média déjà publié pour `path` comme suivant, remplacé depuis (le
+    /// lecteur annonce N+2 avant de jouer N+1). Jamais celui du suivant
+    /// actuel : il partira dans la même LOAD et doit garder son URL à lui.
+    fn announced(&self, path: &Path) -> Option<CastMedia> {
+        let s = self.lock();
+        let next_url = s.next.as_ref().map(|n| n.media.url.as_str());
+        s.superseded
+            .iter()
+            .find(|n| n.path == path && Some(n.media.url.as_str()) != next_url)
+            .map(|n| n.media.clone())
     }
 
     /// Le `play` de `path` reprend le morceau que le récepteur a déjà
@@ -381,7 +397,10 @@ impl RemoteAudio {
                 }
             }
             let now = (self.clock)();
+            // Borne seulement en mode refus : un listeningUnicorns rapporte
+            // `Loading` tant qu'il télécharge.
             let stuck = status.state == CastState::Loading
+                && self.refusals.load(Ordering::SeqCst)
                 && s.loading_since
                     .is_some_and(|t| now.saturating_duration_since(t) > LOADING_LIMIT);
             if status.state != CastState::Loading {
@@ -438,7 +457,13 @@ impl RemoteAudio {
     ) -> Option<Option<RemoteEvent>> {
         let known = s.adopted.as_ref().is_some_and(|a| a.url == theirs);
         if !known {
-            let next = s.next.take_if(|n| n.media.url == theirs)?;
+            let next = match s.next.take_if(|n| n.media.url == theirs) {
+                Some(next) => next,
+                None => {
+                    let i = s.superseded.iter().position(|n| n.media.url == theirs)?;
+                    s.superseded.remove(i)
+                }
+            };
             s.adopted = Some(Adopted {
                 path: next.path,
                 url: next.media.url,
@@ -509,19 +534,32 @@ impl Drop for RemoteAudio {
 impl AudioPort for RemoteAudio {
     fn play(&self, path: &Path, start_position: Duration) -> Result<(), DomainError> {
         self.ensure_alive()?;
-        if self.adopt(path) {
-            return Ok(());
-        }
+        // Avant d'adopter : un échec ne doit pas oublier le morceau enchaîné.
         let content_type = self
             .publisher
             .content_type(path)
             .ok_or_else(|| DomainError::Audio(UNSUPPORTED.into()))?;
-        let (url, cover_url) = self
-            .publisher
-            .publish(path)
-            .ok_or_else(|| DomainError::NotFound(path.display().to_string()))?;
+        if self.adopt(path) {
+            return Ok(());
+        }
         let start_ms = start_position.as_millis() as u64;
-        let mut media = self.media(path, url.clone(), cover_url, content_type, start_ms);
+        // Déjà publié comme suivant : même URL, le récepteur reconnaît ce
+        // qu'il a préchargé.
+        let announced = self.announced(path);
+        let mut media = match announced {
+            Some(mut media) => {
+                media.position_ms = start_ms;
+                media
+            }
+            None => {
+                let (url, cover_url) = self
+                    .publisher
+                    .publish(path)
+                    .ok_or_else(|| DomainError::NotFound(path.display().to_string()))?;
+                self.media(path, url, cover_url, content_type, start_ms)
+            }
+        };
+        let url = media.url.clone();
         {
             // Avant d'envoyer : le récepteur peut déjà répondre avec la nouvelle URL.
             let mut s = self.lock();
@@ -532,6 +570,8 @@ impl AudioPort for RemoteAudio {
                 media.next_url = Some(next.media.url.clone());
                 media.next_content_type = next.media.content_type.clone();
             }
+            // La LOAD remplace la file du récepteur.
+            s.superseded.clear();
         }
         if let Err(e) = self.client.cast(&media) {
             self.publisher.clear();
@@ -541,6 +581,7 @@ impl AudioPort for RemoteAudio {
             s.last_url = None;
             // Publications effacées : le suivant n'est plus joignable.
             s.next = None;
+            s.superseded.clear();
             return Err(DomainError::Audio(e));
         }
         let now = (self.clock)();
@@ -584,6 +625,7 @@ impl AudioPort for RemoteAudio {
         s.last_url = None;
         s.next = None;
         s.adopted = None;
+        s.superseded.clear();
         s.refused = false;
         s.loading_since = None;
         s.at = (self.clock)();
@@ -624,10 +666,14 @@ impl AudioPort for RemoteAudio {
     }
 
     fn set_next(&self, next: Option<&Path>) {
-        let known = {
+        let known = next.and_then(|p| {
             let s = self.lock();
-            s.next.clone().filter(|n| next == Some(n.path.as_path()))
-        };
+            s.next
+                .iter()
+                .chain(&s.superseded)
+                .find(|n| n.path == p)
+                .cloned()
+        });
         let slot = known.or_else(|| {
             let path = next?;
             // Format non diffusable : pas de suivant annoncé.
@@ -640,7 +686,14 @@ impl AudioPort for RemoteAudio {
         });
         let forward = {
             let mut s = self.lock();
-            s.next = slot.clone();
+            let old = std::mem::replace(&mut s.next, slot.clone());
+            if let Some(old) = old {
+                if slot.as_ref().map(|n| &n.media.url) != Some(&old.media.url)
+                    && !s.superseded.iter().any(|n| n.media.url == old.media.url)
+                {
+                    s.superseded.push(old);
+                }
+            }
             // Seulement si un morceau à nous est là-bas : sinon la prochaine
             // LOAD emporte le suivant. Fini sans enchaînement : un `play` arrive.
             !s.dead
