@@ -676,7 +676,6 @@ fn zip_slip_entry_is_rejected_and_dir_untouched() {
         "../evil.flac",
         "a/b.flac",
         "/abs.flac",
-        "C:evil.flac",
         "x\\evil.flac",
         "..",
     ] {
@@ -875,4 +874,49 @@ fn bad_file_responses_are_errors_without_urls() {
     let err = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap_err();
     assert!(matches!(err, SourceError::Unreachable(_)), "{err:?}");
     assert_no_secret(&err);
+}
+
+#[test]
+fn disposition_extension_must_be_audio() {
+    let dl = dl_fakes();
+    dl.cdn.route("GET", "/download/track", |_| {
+        Reply::bytes("audio/flac", b"SOLO".to_vec())
+            .header("Content-Disposition", r#"attachment; filename="x.html""#)
+    });
+    let c = dl_client(&dl, None);
+    let root = tempfile::tempdir().unwrap();
+    let files = get_album(&c, "t9", root.path(), &HashSet::new()).unwrap();
+    assert_eq!(files[0].1, root.path().join("Solo Song.flac"));
+}
+
+#[test]
+fn hidden_reauth_template_on_redownload_page_still_downloads() {
+    let dl = dl_fakes();
+    let cdn_base = dl.cdn.base.clone();
+    dl.site.route("GET", "/dl-a1", move |_| {
+        let page = pagedata(
+            501,
+            &format!(r#"{{"flac":{{"url":"{cdn_base}/download/album?id=501&{SECRET_Q}"}}}}"#),
+        );
+        Reply::html(page.replace(
+            "</html>",
+            r#"<div class="email-reauth-error" style="display:none">Lien expiré</div></html>"#,
+        ))
+    });
+    let c = dl_client(&dl, None);
+    let root = tempfile::tempdir().unwrap();
+    let files = get_album(&c, "a1", root.path(), &HashSet::new()).unwrap();
+    assert_eq!(files.len(), 2);
+}
+
+#[test]
+fn all_titles_skipped_downloads_nothing() {
+    let dl = dl_fakes();
+    let c = dl_client(&dl, None);
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("Album");
+    let skip: HashSet<_> = [rref(&c, "a1#1"), rref(&c, "a1#2")].into();
+    assert_eq!(get_album(&c, "a1", &dir, &skip).unwrap(), vec![]);
+    assert!(dl.cdn.requests().is_empty());
+    assert!(!dir.exists());
 }

@@ -4,13 +4,14 @@
 use super::parse::TrackInfo;
 use application::offline_path::sanitize;
 use domain::errors::SourceError;
+use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Extensions audio reconnues dans une archive (table des formats, plus aif et aac).
-const AUDIO: [&str; 8] = ["flac", "mp3", "m4a", "ogg", "wav", "aiff", "aif", "aac"];
+pub(super) const AUDIO: [&str; 8] = ["flac", "mp3", "m4a", "ogg", "wav", "aiff", "aif", "aac"];
 const COVERS: [&str; 2] = ["cover.jpg", "cover.png"];
 
 pub(super) fn io(e: std::io::Error) -> SourceError {
@@ -98,20 +99,68 @@ pub(super) fn free_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
         .expect("suite infinie")
 }
 
-/// Écrit `src` dans `final_path.part`, puis renomme ; les deux noms sont notés.
+/// Erreur d'écriture : la nature seule, jamais le chemin.
+fn write_err(e: std::io::Error) -> SourceError {
+    SourceError::Io(e.kind().to_string())
+}
+
+/// Crée `part` sans jamais écraser un fichier existant ; noté dans `rollback` une fois
+/// créé. `Ok(None)` si le nom vient d'être pris.
+fn create_new(part: &Path, rollback: &mut Rollback) -> Result<Option<File>, SourceError> {
+    match OpenOptions::new().write(true).create_new(true).open(part) {
+        Ok(f) => {
+            rollback.track(part);
+            Ok(Some(f))
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(None),
+        Err(e) => Err(write_err(e)),
+    }
+}
+
+/// Premier nom libre `dir/<stem>[ (n)].<ext>` et son `.part`, créé (vide) et noté.
+pub(super) fn create_free(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    rollback: &mut Rollback,
+) -> Result<(PathBuf, PathBuf, File), SourceError> {
+    loop {
+        let target = free_name(dir, stem, ext);
+        let part = part_of(&target);
+        if let Some(f) = create_new(&part, rollback)? {
+            return Ok((target, part, f));
+        }
+    }
+}
+
+/// Recopie une entrée d'archive : une lecture ratée est une archive invalide, une
+/// écriture ratée une erreur d'écriture.
+fn copy_entry(src: &mut dyn Read, out: &mut dyn Write) -> Result<(), SourceError> {
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        let n = match src.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(invalid()),
+        };
+        out.write_all(&buf[..n]).map_err(write_err)?;
+    }
+}
+
+/// Écrit `src` dans le `.part` déjà créé, puis le renomme vers `target` (noté).
 fn land(
-    src: &mut dyn std::io::Read,
-    final_path: &Path,
+    src: &mut dyn Read,
+    file: File,
+    part: &Path,
+    target: &Path,
     rollback: &mut Rollback,
 ) -> Result<(), SourceError> {
-    let part = part_of(final_path);
-    rollback.track(&part);
-    let mut out = BufWriter::new(File::create(&part).map_err(io)?);
-    std::io::copy(src, &mut out).map_err(|_| invalid())?;
-    out.flush().map_err(io)?;
+    let mut out = BufWriter::new(file);
+    copy_entry(src, &mut out)?;
+    out.flush().map_err(write_err)?;
     drop(out);
-    rollback.track(final_path);
-    std::fs::rename(&part, final_path).map_err(io)
+    rename_into(part, target, rollback)
 }
 
 /// Renomme un fichier temporaire déjà noté vers son nom final.
@@ -121,15 +170,15 @@ pub(super) fn rename_into(
     rollback: &mut Rollback,
 ) -> Result<(), SourceError> {
     rollback.track(final_path);
-    std::fs::rename(tmp, final_path).map_err(io)
+    std::fs::rename(tmp, final_path).map_err(write_err)
 }
 
-/// Nom d'entrée sûr : un nom de fichier simple, sans séparateur, ni `..`, ni préfixe
-/// absolu ou de lecteur. Les points à l'intérieur d'un titre (`Wait....flac`) restent
-/// permis : sans séparateur, seul un nom égal à `..` remonterait d'un dossier.
+/// Nom d'entrée sûr : un nom de fichier simple, sans séparateur (donc sans préfixe
+/// absolu) ni `..`. Les points à l'intérieur d'un titre (`Wait....flac`) restent
+/// permis : sans séparateur, seul un nom égal à `..` remonterait d'un dossier. Les noms
+/// d'entrée ne deviennent jamais des chemins (titres passés par `sanitize`).
 pub(super) fn entry_is_safe(name: &str) -> bool {
-    let drive = name.as_bytes().get(1) == Some(&b':');
-    !(name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) || drive)
+    !(name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']))
 }
 
 fn ext_of(name: &str) -> Option<String> {
@@ -154,37 +203,55 @@ pub(super) fn entry_number(name: &str) -> Option<(u32, &str)> {
     })
 }
 
-/// Numéro de titre de chaque entrée audio (même ordre que `audio`) : celui du nom de
-/// l'entrée ; sinon l'ordre alphabétique, quand le nombre d'entrées égale le nombre de
-/// titres ; sinon une numérotation séquentielle.
+/// Numéro de titre de chaque entrée audio (même ordre que `audio`).
+/// 1. Une entrée dont le numéro (nom Bandcamp) est dans la liste des titres, et qu'aucune
+///    autre entrée ne porte, prend ce numéro.
+/// 2. Les autres (ordre alphabétique) prennent les titres restants quand leur nombre est
+///    le même ; sinon leur propre numéro s'il est libre, ou le premier numéro libre après
+///    le dernier titre. Jamais un numéro déjà pris.
 pub(super) fn assign(audio: &[String], tracks: &[TrackInfo]) -> Vec<u32> {
-    let known = |n: u32| tracks.is_empty() || tracks.iter().any(|t| t.number == n);
-    let by_name: Option<Vec<u32>> = audio
+    let parsed: Vec<Option<u32>> = audio
         .iter()
-        .map(|a| entry_number(a).map(|(n, _)| n).filter(|n| known(*n)))
+        .map(|a| entry_number(a).map(|(n, _)| n))
         .collect();
-    if let Some(nums) = by_name {
-        let mut sorted = nums.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        if sorted.len() == nums.len() {
-            return nums;
+    let known = |n: u32| tracks.is_empty() || tracks.iter().any(|t| t.number == n);
+    let unique = |n: u32| parsed.iter().filter(|p| **p == Some(n)).count() == 1;
+    let mut out: Vec<Option<u32>> = parsed
+        .iter()
+        .map(|p| p.filter(|n| known(*n) && unique(*n)))
+        .collect();
+    let mut used: HashSet<u32> = out.iter().flatten().copied().collect();
+    let mut left: Vec<usize> = (0..audio.len()).filter(|i| out[*i].is_none()).collect();
+    left.sort_by(|a, b| audio[*a].cmp(&audio[*b]));
+    let mut free: Vec<u32> = tracks
+        .iter()
+        .map(|t| t.number)
+        .filter(|n| !used.contains(n))
+        .collect();
+    free.sort_unstable();
+    free.dedup();
+    if !left.is_empty() && left.len() == free.len() {
+        for (i, n) in left.into_iter().zip(free) {
+            out[i] = Some(n);
+        }
+    } else {
+        let mut next = tracks.iter().map(|t| t.number).max().unwrap_or(0);
+        for i in left {
+            let n = match parsed[i].filter(|n| !used.contains(n)) {
+                Some(n) => n,
+                None => {
+                    next += 1;
+                    while used.contains(&next) {
+                        next += 1;
+                    }
+                    next
+                }
+            };
+            used.insert(n);
+            out[i] = Some(n);
         }
     }
-    let mut order: Vec<usize> = (0..audio.len()).collect();
-    order.sort_by(|a, b| audio[*a].cmp(&audio[*b]));
-    let numbers: Vec<u32> = if audio.len() == tracks.len() {
-        let mut n: Vec<u32> = tracks.iter().map(|t| t.number).collect();
-        n.sort_unstable();
-        n
-    } else {
-        (1..=audio.len() as u32).collect()
-    };
-    let mut out = vec![0; audio.len()];
-    for (rank, i) in order.into_iter().enumerate() {
-        out[i] = numbers[rank];
-    }
-    out
+    out.into_iter().map(|n| n.unwrap_or_default()).collect()
 }
 
 /// Titre à donner au fichier du titre `number`.
@@ -245,9 +312,9 @@ pub(super) fn extract(
             "{number:02} - {}",
             sanitize(&title_for(number, name, tracks))
         );
-        let target = free_name(dir, &stem, &ext);
+        let (target, part, file) = create_free(dir, &stem, &ext, rollback)?;
         let mut entry = archive.by_index(index).map_err(|_| invalid())?;
-        land(&mut entry, &target, rollback)?;
+        land(&mut entry, file, &part, &target, rollback)?;
         drop(entry);
         landed.push((number, target));
         if !tick() {
@@ -259,11 +326,15 @@ pub(super) fn extract(
             continue;
         };
         let target = dir.join(cover);
-        if exists(&target) || exists(&part_of(&target)) {
+        if exists(&target) {
             continue;
         }
+        let part = part_of(&target);
+        let Some(file) = create_new(&part, rollback)? else {
+            continue;
+        };
         let mut entry = archive.by_index(index).map_err(|_| invalid())?;
-        land(&mut entry, &target, rollback)?;
+        land(&mut entry, file, &part, &target, rollback)?;
         drop(entry);
         if !tick() {
             return Err(SourceError::Cancelled);
@@ -308,16 +379,18 @@ mod tests {
     fn entry_names_are_checked() {
         for bad in [
             "",
+            ".",
             "..",
             "../x.flac",
             "a/b.flac",
             "/x.flac",
-            "C:x.flac",
+            "\\x.flac",
             "a\\b.flac",
         ] {
             assert!(!entry_is_safe(bad), "{bad}");
         }
-        for ok in ["x.flac", "A - B - 01 Wait....flac", "cover.jpg"] {
+        // `:` n'est pas un chemin ici : le nom ne sert jamais tel quel
+        for ok in ["x.flac", "A - B - 01 Wait....flac", "cover.jpg", "C:x.flac"] {
             assert!(entry_is_safe(ok), "{ok}");
         }
     }
@@ -342,7 +415,46 @@ mod tests {
         assert_eq!(assign(&named, &tracks), vec![2, 1]);
         let plain = ["z.flac".to_string(), "y.flac".to_string()];
         assert_eq!(assign(&plain, &tracks), vec![2, 1]);
+        // trop d'entrées sans numéro : après le dernier titre, jamais un numéro pris
         let three = ["c.flac".into(), "a.flac".into(), "b.flac".into()];
-        assert_eq!(assign(&three, &tracks), vec![3, 1, 2]);
+        assert_eq!(assign(&three, &tracks), vec![5, 3, 4]);
+        // un doublon ne fait pas tomber les autres
+        let dup = [
+            "X - Y - 01 a.flac".to_string(),
+            "X - Y - 02 b.flac".to_string(),
+            "X - Y - 02 b (alt).flac".to_string(),
+        ];
+        assert_eq!(assign(&dup, &tracks), vec![1, 3, 2]);
+    }
+
+    #[test]
+    fn bonus_entry_keeps_its_number_and_title() {
+        let tracks: Vec<_> = (1..=10).map(|n| info(n, &format!("Track {n}"))).collect();
+        let root = tempfile::tempdir().unwrap();
+        let zip_path = root.path().join("a.zip");
+        let mut w = zip::ZipWriter::new(File::create(&zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for n in (1..=11).rev() {
+            let title = if n == 11 {
+                "Bonus: Live".into()
+            } else {
+                format!("T{n}")
+            };
+            w.start_file(format!("Art - Alb - {n:02} {title}.flac"), opts)
+                .unwrap();
+            w.write_all(format!("#{n}").as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        let dir = root.path().join("out");
+        let mut rb = Rollback::prepare(&dir).unwrap();
+        let landed = extract(&zip_path, &dir, &tracks, &|_| false, &mut rb, &mut || true).unwrap();
+        rb.commit();
+        assert_eq!(landed.len(), 11);
+        for (n, path) in &landed {
+            assert_eq!(std::fs::read(path).unwrap(), format!("#{n}").as_bytes());
+        }
+        assert_eq!(landed[2], (3, dir.join("03 - Track 3.flac")));
+        assert_eq!(landed[10], (11, dir.join("11 - Bonus_ Live.flac")));
     }
 }

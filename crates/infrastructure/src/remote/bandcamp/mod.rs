@@ -411,10 +411,9 @@ impl BandcampClient {
         let page_url = self
             .with_collection(|c| c.redownload_urls.get(&item.key).cloned())?
             .ok_or(SourceError::NotFound)?;
+        // Pas de test de `email-reauth-error` ici : la page normale en porte un modèle
+        // caché. Seule une réponse HTML à la place du fichier signale un lien expiré.
         let html = self.get_text(&page_url)?;
-        if html.contains(REAUTH) {
-            return Err(self.expired());
-        }
         let urls = parse::download_urls(&html, item.item_id).ok_or(SourceError::NotFound)?;
         let url = urls.get(&self.format).ok_or_else(|| {
             plain(&format!(
@@ -452,9 +451,12 @@ impl BandcampClient {
         Ok(resp)
     }
 
+    /// Extension du fichier reçu : celle de `Content-Disposition` si c'est une extension
+    /// audio connue, sinon celle du format.
     fn file_ext(&self, resp: &ureq::Response) -> String {
         resp.header("Content-Disposition")
             .and_then(parse::disposition_ext)
+            .filter(|e| unzip::AUDIO.contains(&e.as_str()))
             .unwrap_or_else(|| format_ext(&self.format).to_string())
     }
 
@@ -468,10 +470,9 @@ impl BandcampClient {
         let resp = self.file_response(item)?;
         let ext = self.file_ext(&resp);
         let mut rollback = unzip::Rollback::prepare(dir)?;
-        let target = unzip::free_name(dir, &application::offline_path::sanitize(&item.title), &ext);
-        let part = unzip::part_of(&target);
-        rollback.track(&part);
-        let mut out = BufWriter::new(File::create(&part).map_err(unzip::io)?);
+        let stem = application::offline_path::sanitize(&item.title);
+        let (target, part, file) = unzip::create_free(dir, &stem, &ext, &mut rollback)?;
+        let mut out = BufWriter::new(file);
         copy_progress(resp, &mut out, progress)?;
         out.flush().map_err(unzip::io)?;
         drop(out);
@@ -489,16 +490,19 @@ impl BandcampClient {
         skip: &HashSet<RemoteRef>,
         progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
     ) -> Result<Vec<(RemoteRef, PathBuf)>, SourceError> {
+        let skipped = |n: u32| skip.contains(&self.rref(format!("{}#{n}", item.key)));
+        if !tracks.is_empty() && tracks.iter().all(|t| skipped(t.number)) {
+            return Ok(Vec::new());
+        }
         let resp = self.file_response(item)?;
         let ext = self.file_ext(&resp);
         let mut rollback = unzip::Rollback::prepare(dir)?;
-        let tmp = unzip::part_of(&unzip::free_name(
-            dir,
-            &format!(".bandcamp-{}", item.key),
-            "zip",
-        ));
-        rollback.track(&tmp);
-        let mut out = BufWriter::new(File::create(&tmp).map_err(unzip::io)?);
+        let stem = format!(
+            ".bandcamp-{}",
+            application::offline_path::sanitize(&item.key)
+        );
+        let (_, tmp, file) = unzip::create_free(dir, &stem, "zip", &mut rollback)?;
+        let mut out = BufWriter::new(file);
         let (done, total) = {
             let mut last = (0, None);
             copy_progress(resp, &mut out, &mut |d, t| {
@@ -514,7 +518,6 @@ impl BandcampClient {
             .and_then(|mut f| f.read_exact(&mut magic))
             .is_ok()
             && magic == *b"PK\x03\x04";
-        let skipped = |n: u32| skip.contains(&self.rref(format!("{}#{n}", item.key)));
         let landed = if is_zip {
             let mut tick = || progress(done, total);
             unzip::extract(&tmp, dir, tracks, &skipped, &mut rollback, &mut tick)?
