@@ -1,0 +1,66 @@
+{
+  "meta_description": "listeningUnicorns — un lecteur de musique local et épuré, pour téléphone et ordinateur, construit en Rust.",
+  "skip": "Aller au contenu",
+  "nav_label": "Navigation principale",
+  "nav_features": "Fonctionnalités",
+  "nav_download": "Télécharger",
+  "nav_changes": "Nouveautés",
+  "theme": "Changer de thème",
+  "other_lang": "en",
+  "other_lang_href": "{{root}}",
+  "other_lang_label": "English",
+  "latest_stable": "dernière version stable",
+  "tagline": "Ta musique, chez toi, sur tous tes appareils.",
+  "lead": "Un lecteur de musique local et épuré, pour téléphone et ordinateur. Tes fichiers, tes serveurs personnels, et la musique qui passe d'un appareil à l'autre — <strong>sans compte, sans publicité, sans abonnement</strong>.",
+  "download": "Télécharger",
+  "download_for": "Télécharger pour",
+  "discover": "Découvrir les fonctionnalités",
+  "platforms_line": "Android · Windows · Linux · macOS (Apple Silicon) — mises à jour automatiques",
+  "figures_title": "En quelques chiffres",
+  "figures": "        <li><b>4</b><span>plateformes : Android, Windows, Linux et macOS</span></li>\n        <li><b>10</b><span>formats audio, du MP3 au FLAC</span></li>\n        <li><b>0</b><span>compte, publicité ou abonnement</span></li>\n        <li><b>1</b><span>geste pour envoyer la musique sur un autre appareil</span></li>",
+  "download_title": "Télécharger la",
+  "download_intro": "Choisis le fichier de ton système. Une fois installé, listeningUnicorns vérifie au démarrage si une nouvelle version existe et se met à jour en un clic.",
+  "download_tip": "<strong>Android :</strong> autorise l'installation depuis ton navigateur quand Android le demande. <strong>Windows :</strong> l'installateur <code>.msi</code> est recommandé (sans droits administrateur, avec un raccourci dans le menu Démarrer) ; le <code>.exe</code> est une version portable. <strong>Linux :</strong> rends le fichier exécutable avec <code>chmod +x listening-unicorns-linux-x86_64</code> puis lance-le. <strong>macOS :</strong> même chose avec <code>chmod +x</code> ; l'app n'est pas notarisée par Apple, au premier lancement fais clic droit › <em>Ouvrir</em>.",
+  "your_system": "Ton système",
+  "sha256": "Empreinte SHA-256",
+  "size_units": [
+    "o",
+    "Ko",
+    "Mo",
+    "Go"
+  ],
+  "decimal_separator": ",",
+  "cards": {
+    "apk": [
+      "Android",
+      "Application .apk — téléphones arm64"
+    ],
+    "msi": [
+      "Windows",
+      "Installateur .msi — recommandé"
+    ],
+    "exe": [
+      "Windows",
+      "Version portable .exe, sans installation"
+    ],
+    "linux": [
+      "Linux",
+      "Binaire x86_64"
+    ],
+    "macos": [
+      "macOS",
+      "Binaire, Apple Silicon (M1 et suivants)"
+    ],
+    "other": [
+      "",
+      "Fichier"
+    ]
+  },
+  "features_title": "Tout ce qu'il faut pour écouter, rien de plus",
+  "features": "        <li>\n          <h3>🎵 Bibliothèque</h3>\n          <ul>\n            <li>Titres, albums, artistes et dossiers (un dossier = un album)</li>\n            <li>Recherche instantanée, sans tenir compte des accents</li>\n            <li>Pochettes lues dans les tags ou <code>cover.jpg</code></li>\n            <li>Index : la bibliothèque s'ouvre tout de suite et seuls les nouveaux fichiers sont analysés</li>\n            <li>MP3, FLAC, OGG, Opus, M4A, AAC, WAV…</li>\n          </ul>\n        </li>\n        <li>\n          <h3>▶️ Lecteur</h3>\n          <ul>\n            <li>Lecture, pause, précédent, suivant, barre de progression</li>\n            <li>Aléatoire, répétition, file « À suivre »</li>\n            <li>Raccourcis clavier et touches média</li>\n            <li>Interface adaptée au téléphone comme à l'ordinateur</li>\n          </ul>\n        </li>\n        <li>\n          <h3>☁️ Serveurs personnels</h3>\n          <ul>\n            <li>Subsonic, Navidrome… : parcourir et écouter</li>\n            <li>Téléchargement des titres pour les écouter hors ligne</li>\n            <li>Les titres téléchargés rejoignent la bibliothèque</li>\n          </ul>\n        </li>\n        <li>\n          <h3>📡 Diffusion</h3>\n          <ul>\n            <li>Envoyer la musique vers un autre listeningUnicorns du même Wi-Fi</li>\n            <li>Accord demandé une seule fois par appareil</li>\n            <li>Le téléphone reste la télécommande : pause, avance, volume</li>\n            <li>Retour sur l'appareil d'origine en un geste</li>\n          </ul>\n        </li>\n        <li>\n          <h3>📱 Android</h3>\n          <ul>\n            <li>Notification de lecture et écran de verrouillage</li>\n            <li>Touches du casque Bluetooth</li>\n            <li>Widget pour l'écran d'accueil</li>\n            <li>Volume du système</li>\n          </ul>\n        </li>\n        <li>\n          <h3>🔄 Mises à jour</h3>\n          <ul>\n            <li>Vérification d'une nouvelle version au démarrage</li>\n            <li>Mise à jour en un clic, sur toutes les plateformes</li>\n          </ul>\n        </li>",
+  "changes_title": "Nouveautés de la",
+  "history_title": "Historique des versions",
+  "no_notes": "Pas de notes pour cette version.",
+  "all_releases": "Toutes les versions",
+  "footer": "Construit en Rust avec Rune"
+}

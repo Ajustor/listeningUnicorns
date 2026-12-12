@@ -101,11 +101,7 @@ jobs:
     needs: [desktop, android]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
     steps:
-      - id: version
-        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         with:
           path: assets
@@ -115,11 +111,8 @@ jobs:
           files: assets/*
           generate_release_notes: true
 
-  # Page de téléchargement sur GitHub Pages, comme pour les autres logiciels.
+  # Page de téléchargement sur GitHub Pages, au même style que les autres
+  # logiciels Unicorns (pages/, scripts/build-site.sh).
   pages:
     needs: [publish]
-    uses: Ajustor/workflows/.github/workflows/pages-deploy.yml@master
-    with:
-      package_name: listeningUnicorns
-      version: ${{ needs.publish.outputs.version }}
-      is_repo_public: true
+    uses: ./.github/workflows/pages.yml

@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="{{lang}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>listeningUnicorns {{version}}</title>
+  <meta name="description" content="{{t.meta_description}}">
+  <link rel="icon" href="{{root}}icon.png" type="image/png">
+  <link rel="stylesheet" href="{{root}}styles.css">
+  <link rel="alternate" hreflang="en" href="{{root}}">
+  <link rel="alternate" hreflang="fr" href="{{root}}fr/">
+  <link rel="alternate" hreflang="x-default" href="{{root}}">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fcfaff">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d0b14">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="listeningUnicorns">
+  <meta property="og:description" content="{{t.tagline}}">
+  <script>
+    // Before the first paint: otherwise the page flashes in the wrong theme.
+    try {
+      var choix = localStorage.getItem('theme');
+      if (choix === 'clair' || choix === 'sombre') document.documentElement.dataset.theme = choix;
+    } catch (e) {}
+    // English is the default page. A French browser is sent to /fr/ once,
+    // unless the visitor has already picked a language with the button.
+    try {
+      if (document.documentElement.lang === 'en' && !localStorage.getItem('langue')
+          && /^fr\b/i.test(navigator.language || '')) {
+        location.replace('{{root}}fr/' + location.hash);
+      }
+    } catch (e) {}
+  </script>
+</head>
+<body>
+<div class="page">
+  <a class="saut" href="#contenu">{{t.skip}}</a>
+
+  <header class="borne">
+    <a class="marque" href="./">
+      <img src="{{root}}icon.png" alt="" width="28" height="28">
+      <span>listeningUnicorns</span>
+    </a>
+    <nav aria-label="{{t.nav_label}}">
+      <a class="secondaire-nav" href="#fonctionnalites">{{t.nav_features}}</a>
+      <a class="secondaire-nav" href="#nouveautes">{{t.nav_changes}}</a>
+      <a href="#telecharger">{{t.nav_download}}</a>
+      <button type="button" class="theme" id="theme" aria-label="{{t.theme}}" title="{{t.theme}}"><span class="vers-clair" aria-hidden="true">☀</span><span class="vers-sombre" aria-hidden="true">☾</span></button>
+      <a class="langue" id="langue" href="{{t.other_lang_href}}" hreflang="{{t.other_lang}}" lang="{{t.other_lang}}" data-langue="{{t.other_lang}}">{{t.other_lang_label}}</a>
+    </nav>
+  </header>
+
+  <main id="contenu" class="borne">
+    <section class="hero">
+      <p class="etat mono">
+        <span class="point" aria-hidden="true"></span>
+        v{{version}} · {{t.latest_stable}}
+      </p>
+
+      <div class="logo"><img src="{{root}}icon.png" alt="" width="112" height="112"></div>
+
+      <h1>listening<span class="suffixe">Unicorns</span></h1>
+
+      <p class="accroche">{{t.tagline}}</p>
+
+      <p class="lead">{{t.lead}}</p>
+
+      <div class="actions">
+        <a class="bouton principal" id="cta" href="#telecharger" data-prefix="{{t.download_for}}">{{t.download}} v{{version}}</a>
+        <a class="bouton secondaire" href="#fonctionnalites">{{t.discover}}</a>
+      </div>
+      <p class="petit">{{t.platforms_line}}</p>
+    </section>
+
+    <section class="chiffres" aria-labelledby="chiffres-titre">
+      <h2 id="chiffres-titre" class="surtitre">{{t.figures_title}}</h2>
+      <ul>
+{{t.figures}}
+      </ul>
+    </section>
+
+    <section class="bloc" id="telecharger" aria-labelledby="telecharger-titre">
+      <h2 id="telecharger-titre">{{t.download_title}} v{{version}}</h2>
+      <p class="intro">{{t.download_intro}}</p>
+      <ul class="telechargements">
+{{downloads}}
+      </ul>
+      <p class="astuce">{{t.download_tip}}</p>
+    </section>
+
+    <section class="bloc" id="fonctionnalites" aria-labelledby="fonctionnalites-titre">
+      <h2 id="fonctionnalites-titre">{{t.features_title}}</h2>
+      <ul class="piliers">
+{{t.features}}
+      </ul>
+    </section>
+
+    <section class="bloc" id="nouveautes" aria-labelledby="nouveautes-titre">
+      <h2 id="nouveautes-titre">{{t.changes_title}} v{{version}}</h2>
+      <div class="prose">
+{{notes}}
+      </div>
+      <div class="historique">
+        <h3 class="surtitre">{{t.history_title}}</h3>
+{{history}}
+      </div>
+    </section>
+  </main>
+
+  <footer class="borne">
+    <p>🦄 listeningUnicorns v{{version}} · {{t.footer}}</p>
+    <span><a href="#nouveautes">{{t.nav_changes}}</a> · <a href="https://github.com/Ajustor/listeningUnicorns">GitHub</a> · <a href="https://github.com/Ajustor/listeningUnicorns/releases">{{t.all_releases}}</a></span>
+  </footer>
+</div>
+
+<script>
+  // Theme: the visitor's choice wins over the system's, and is remembered.
+  document.getElementById('theme').addEventListener('click', function () {
+    var racine = document.documentElement;
+    var sombre = racine.dataset.theme
+      ? racine.dataset.theme === 'sombre'
+      : matchMedia('(prefers-color-scheme: dark)').matches;
+    racine.dataset.theme = sombre ? 'clair' : 'sombre';
+    try { localStorage.setItem('theme', racine.dataset.theme); } catch (e) {}
+  });
+
+  // Language: remember an explicit choice so the root page stops redirecting.
+  var langue = document.getElementById('langue');
+  langue.addEventListener('click', function () {
+    try { localStorage.setItem('langue', langue.dataset.langue); } catch (e) {}
+    langue.href += location.hash;
+  });
+
+  // Visitor's system: highlight its card and point the main button at it.
+  (function () {
+    var p = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent).toLowerCase();
+    var ua = (navigator.userAgent || '').toLowerCase();
+    var os = ua.indexOf('android') >= 0 ? 'android' : p.indexOf('win') >= 0 ? 'windows' : p.indexOf('mac') >= 0 ? 'macos' : p.indexOf('linux') >= 0 ? 'linux' : null;
+    if (!os) return;
+    var carte = document.querySelector('.carte[data-os="' + os + '"]');
+    if (!carte) return;
+    carte.classList.add('votre-os');
+    var lien = carte.querySelector('a.bouton');
+    var cta = document.getElementById('cta');
+    cta.href = lien.href;
+    cta.textContent = cta.dataset.prefix + ' ' + carte.dataset.label;
+  })();
+</script>
+</body>
+</html>

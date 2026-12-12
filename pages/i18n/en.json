@@ -1,0 +1,66 @@
+{
+  "meta_description": "listeningUnicorns — a clean local music player for phone and computer, built in Rust.",
+  "skip": "Skip to content",
+  "nav_label": "Main navigation",
+  "nav_features": "Features",
+  "nav_download": "Download",
+  "nav_changes": "What's new",
+  "theme": "Toggle theme",
+  "other_lang": "fr",
+  "other_lang_href": "{{root}}fr/",
+  "other_lang_label": "Français",
+  "latest_stable": "latest stable release",
+  "tagline": "Your music, at home, on all your devices.",
+  "lead": "A clean local music player for phone and computer. Your files, your personal servers, and music that moves from one device to another — <strong>no account, no ads, no subscription</strong>.",
+  "download": "Download",
+  "download_for": "Download for",
+  "discover": "Discover the features",
+  "platforms_line": "Android · Windows · Linux · macOS (Apple Silicon) — automatic updates",
+  "figures_title": "At a glance",
+  "figures": "        <li><b>4</b><span>platforms: Android, Windows, Linux and macOS</span></li>\n        <li><b>10</b><span>audio formats, from MP3 to FLAC</span></li>\n        <li><b>0</b><span>account, ads or subscription</span></li>\n        <li><b>1</b><span>tap to send the music to another device</span></li>",
+  "download_title": "Download",
+  "download_intro": "Pick the file for your system. Once installed, listeningUnicorns checks for a new version at startup and updates in one click.",
+  "download_tip": "<strong>Android:</strong> allow installs from your browser when Android asks. <strong>Windows:</strong> the <code>.msi</code> installer is recommended (no admin rights, with a Start menu shortcut); the <code>.exe</code> is a portable version. <strong>Linux:</strong> make the file executable with <code>chmod +x listening-unicorns-linux-x86_64</code> and run it. <strong>macOS:</strong> same with <code>chmod +x</code>; the app is not notarized by Apple, so on first launch right-click › <em>Open</em>.",
+  "your_system": "Your system",
+  "sha256": "SHA-256 checksum",
+  "size_units": [
+    "B",
+    "KB",
+    "MB",
+    "GB"
+  ],
+  "decimal_separator": ".",
+  "cards": {
+    "apk": [
+      "Android",
+      "App .apk — arm64 phones"
+    ],
+    "msi": [
+      "Windows",
+      "Installer .msi — recommended"
+    ],
+    "exe": [
+      "Windows",
+      "Portable .exe, no install"
+    ],
+    "linux": [
+      "Linux",
+      "x86_64 binary"
+    ],
+    "macos": [
+      "macOS",
+      "Binary, Apple Silicon (M1 and later)"
+    ],
+    "other": [
+      "",
+      "File"
+    ]
+  },
+  "features_title": "Everything you need to listen, nothing more",
+  "features": "        <li>\n          <h3>🎵 Library</h3>\n          <ul>\n            <li>Tracks, albums, artists and folders (one folder = one album)</li>\n            <li>Instant search, accent-insensitive</li>\n            <li>Covers from the tags or <code>cover.jpg</code></li>\n            <li>Index: the library opens at once and only new files are scanned</li>\n            <li>MP3, FLAC, OGG, Opus, M4A, AAC, WAV…</li>\n          </ul>\n        </li>\n        <li>\n          <h3>▶️ Player</h3>\n          <ul>\n            <li>Play, pause, previous, next, seek bar</li>\n            <li>Shuffle, repeat, “Up next” queue</li>\n            <li>Keyboard shortcuts and media keys</li>\n            <li>A layout made for phones as well as computers</li>\n          </ul>\n        </li>\n        <li>\n          <h3>☁️ Personal servers</h3>\n          <ul>\n            <li>Subsonic, Navidrome…: browse and listen</li>\n            <li>Download tracks to listen offline</li>\n            <li>Downloaded tracks join your library</li>\n          </ul>\n        </li>\n        <li>\n          <h3>📡 Casting</h3>\n          <ul>\n            <li>Send the music to another listeningUnicorns on the same Wi-Fi</li>\n            <li>Each device is accepted only once</li>\n            <li>Your phone stays the remote: pause, seek, volume</li>\n            <li>Bring it back to the original device in one tap</li>\n          </ul>\n        </li>\n        <li>\n          <h3>📱 Android</h3>\n          <ul>\n            <li>Playback notification and lock screen</li>\n            <li>Bluetooth headset buttons</li>\n            <li>Home-screen widget</li>\n            <li>System volume</li>\n          </ul>\n        </li>\n        <li>\n          <h3>🔄 Updates</h3>\n          <ul>\n            <li>Checks for a new version at startup</li>\n            <li>One-click update, on every platform</li>\n          </ul>\n        </li>",
+  "changes_title": "What's new in",
+  "history_title": "Version history",
+  "no_notes": "No notes for this version.",
+  "all_releases": "All releases",
+  "footer": "Built in Rust with Rune"
+}

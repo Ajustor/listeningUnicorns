@@ -1,0 +1,76 @@
+name: Pages
+
+# The download page (GitHub Pages), same look as the other Unicorns apps.
+# Rebuilt after each release (called by release.yml) and when its sources
+# change on master, from the latest stable release's files.
+on:
+  workflow_call:
+  push:
+    branches: [master]
+    paths:
+      - 'pages/**'
+      - 'scripts/build-pages.py'
+      - 'scripts/build-site.sh'
+      - 'scripts/changelog.py'
+      - 'assets/icon.png'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  pages:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # tags and history: the release notes come from the commits
+      - name: Find latest stable release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+            --limit 1 --json tagName --jq '.[0].tagName // empty')
+          if [ -z "$tag" ]; then
+            echo "::error::No stable release to publish"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # A version bump pushed before its tag: the release will publish the site.
+          version=$(grep -m1 '^version' crates/app/Cargo.toml | cut -d'"' -f2)
+          if [ "v$version" != "$tag" ]; then
+            echo "crates/app is at $version but the latest release is $tag: the release will publish the site."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Download release files
+        if: steps.release.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "${{ steps.release.outputs.tag }}" --repo "$GITHUB_REPOSITORY" --dir artifacts
+      - id: pages
+        if: steps.release.outputs.skip != 'true'
+        uses: actions/configure-pages@v5
+      - name: Build site
+        if: steps.release.outputs.skip != 'true'
+        run: bash scripts/build-site.sh "${{ steps.release.outputs.tag }}" "${{ steps.pages.outputs.base_url }}" artifacts
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.release.outputs.skip != 'true'
+        with:
+          path: site
+      - id: deploy
+        if: steps.release.outputs.skip != 'true'
+        uses: actions/deploy-pages@v4
