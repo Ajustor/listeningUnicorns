@@ -40,6 +40,7 @@ impl PlayerUseCase {
             .find_by_id(id)?
             .ok_or_else(|| DomainError::NotFound(id.to_string()))?;
 
+        self.announce_next(Some(id));
         self.audio.play(&track.path, Duration::ZERO)?;
         self.external = None;
         self.before_external = None;
@@ -126,6 +127,28 @@ impl PlayerUseCase {
 
     pub fn set_queue(&mut self, track_ids: Vec<TrackId>) {
         self.queue.replace(track_ids);
+        self.announce_next(self.state.current_track_id.clone().as_ref());
+    }
+
+    /// Tell the output which track follows `playing` (the one about to play
+    /// or playing), so it can chain it. Nothing follows a track that is not
+    /// the queue's current one.
+    fn announce_next(&self, playing: Option<&TrackId>) {
+        let next = match (playing, self.queue.current()) {
+            (Some(p), Some(c)) if p == c => self.queue.peek_next(self.state.repeat),
+            _ => None,
+        };
+        let path = next.and_then(|id| {
+            let repo = self.repository.read().unwrap();
+            repo.find_by_id(id).ok().flatten().map(|t| t.path)
+        });
+        self.audio.set_next(path.as_deref());
+    }
+
+    /// The output changed the volume itself: the state follows, nothing is
+    /// sent back.
+    pub fn follow_volume(&mut self, v: f32) {
+        self.state.volume = v.clamp(0.0, 1.0);
     }
 
     /// Replace the queue and start playing the track at `index`.
@@ -216,6 +239,7 @@ impl PlayerUseCase {
         start: Duration,
         playing: bool,
     ) -> Result<(), DomainError> {
+        self.audio.set_next(None);
         self.audio.play(&track.path, start)?;
         if !playing {
             self.audio.pause()?;
@@ -277,6 +301,7 @@ impl PlayerUseCase {
         let Some(track) = self.current_track() else {
             return;
         };
+        self.announce_next(Some(&track.id));
         let loaded = self.audio.play(&track.path, position);
         if loaded.and_then(|()| self.audio.pause()).is_ok() {
             self.state.status = PlaybackStatus::Paused;
@@ -290,6 +315,7 @@ impl PlayerUseCase {
         } else {
             self.queue.unshuffle();
         }
+        self.announce_next(self.state.current_track_id.clone().as_ref());
     }
 
     pub fn cycle_repeat(&mut self) {
@@ -298,6 +324,7 @@ impl PlayerUseCase {
             RepeatMode::All => RepeatMode::One,
             RepeatMode::One => RepeatMode::None,
         };
+        self.announce_next(self.state.current_track_id.clone().as_ref());
     }
 
     pub fn queue(&self) -> &Queue {

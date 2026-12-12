@@ -1,3 +1,4 @@
+use super::player_state::RepeatMode;
 use super::track::TrackId;
 
 /// Ordered list of tracks to play.
@@ -82,6 +83,21 @@ impl Queue {
         self.tracks.get(next).cloned()
     }
 
+    /// The track that would follow the current one, without moving.
+    pub fn peek_next(&self, repeat: RepeatMode) -> Option<&TrackId> {
+        if self.tracks.is_empty() {
+            return None;
+        }
+        match repeat {
+            RepeatMode::One => self.current(),
+            RepeatMode::All => {
+                let next = self.current_index.map(|i| (i + 1) % self.tracks.len());
+                self.tracks.get(next.unwrap_or(0))
+            }
+            RepeatMode::None => self.tracks.get(self.current_index.map_or(0, |i| i + 1)),
+        }
+    }
+
     /// Randomise the play order. The current track (if any) moves to the
     /// front so playback continues seamlessly.
     pub fn shuffle(&mut self) {
@@ -129,6 +145,22 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peek_next_follows_repeat_mode_without_moving() {
+        let list = ids(3);
+        let mut q = Queue::new();
+        assert_eq!(q.peek_next(RepeatMode::All), None);
+        q.replace(list.clone());
+        q.set_current(1);
+        assert_eq!(q.peek_next(RepeatMode::None), Some(&list[2]));
+        assert_eq!(q.peek_next(RepeatMode::One), Some(&list[1]));
+        q.set_current(2);
+        assert_eq!(q.peek_next(RepeatMode::None), None);
+        assert_eq!(q.peek_next(RepeatMode::All), Some(&list[0]));
+        assert_eq!(q.peek_next(RepeatMode::One), Some(&list[2]));
+        assert_eq!(q.current_index(), Some(2));
+    }
 
     fn ids(n: usize) -> Vec<TrackId> {
         (0..n).map(|_| TrackId::new()).collect()

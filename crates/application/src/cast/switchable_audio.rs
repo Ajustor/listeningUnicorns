@@ -1,13 +1,15 @@
 use crate::ports::audio_port::AudioPort;
 use domain::errors::DomainError;
-use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 /// Sortie audio qui délègue à la sortie active : locale, ou un appareil distant.
 pub struct SwitchableAudio {
     local: Arc<dyn AudioPort>,
     current: RwLock<Arc<dyn AudioPort>>,
+    /// Last announced next track, given again to a new output.
+    next: Mutex<Option<PathBuf>>,
 }
 
 impl SwitchableAudio {
@@ -15,6 +17,7 @@ impl SwitchableAudio {
         SwitchableAudio {
             current: RwLock::new(local.clone()),
             local,
+            next: Mutex::new(None),
         }
     }
 
@@ -26,6 +29,8 @@ impl SwitchableAudio {
     }
 
     pub fn set_output(&self, out: Arc<dyn AudioPort>) {
+        let next = self.next.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        out.set_next(next.as_deref());
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = out;
     }
 
@@ -75,5 +80,9 @@ impl AudioPort for SwitchableAudio {
     }
     fn heal(&self) {
         self.cur().heal()
+    }
+    fn set_next(&self, next: Option<&Path>) {
+        *self.next.lock().unwrap_or_else(|e| e.into_inner()) = next.map(Path::to_path_buf);
+        self.cur().set_next(next)
     }
 }

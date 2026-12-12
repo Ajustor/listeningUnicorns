@@ -19,10 +19,13 @@ struct FakeAudio {
     played: Mutex<Vec<PathBuf>>,
     starts: Mutex<Vec<Duration>>,
     paused: Mutex<bool>,
+    calls: Mutex<Vec<String>>,
+    volumes: Mutex<Vec<f32>>,
 }
 
 impl AudioPort for FakeAudio {
     fn play(&self, path: &Path, start: Duration) -> Result<(), DomainError> {
+        self.calls.lock().unwrap().push(format!("play {}", path.display()));
         self.played.lock().unwrap().push(path.to_path_buf());
         self.starts.lock().unwrap().push(start);
         *self.finished.lock().unwrap() = false;
@@ -42,7 +45,8 @@ impl AudioPort for FakeAudio {
     fn seek(&self, _: Duration) -> Result<(), DomainError> {
         Ok(())
     }
-    fn set_volume(&self, _: f32) -> Result<(), DomainError> {
+    fn set_volume(&self, v: f32) -> Result<(), DomainError> {
+        self.volumes.lock().unwrap().push(v);
         Ok(())
     }
     fn position(&self) -> Duration {
@@ -59,6 +63,10 @@ impl AudioPort for FakeAudio {
     }
     fn heal(&self) {
         *self.heals.lock().unwrap() += 1;
+    }
+    fn set_next(&self, next: Option<&Path>) {
+        let what = next.map_or("none".to_string(), |p| p.display().to_string());
+        self.calls.lock().unwrap().push(format!("next {what}"));
     }
 }
 
@@ -302,4 +310,65 @@ fn ended_external_track_is_rewound() {
     p.tick();
     assert_eq!(p.get_state().status, PlaybackStatus::Stopped);
     assert_eq!(p.get_state().position, Duration::ZERO);
+}
+
+fn calls(a: &FakeAudio) -> Vec<String> {
+    a.calls.lock().unwrap().clone()
+}
+
+#[test]
+fn play_announces_next_before_playing() {
+    let (mut p, audio, ids) = setup(3);
+    p.play_queue(ids, 0).unwrap();
+    assert_eq!(calls(&audio), ["next /m/1.mp3", "play /m/0.mp3"]);
+}
+
+#[test]
+fn last_track_announces_nothing() {
+    let (mut p, audio, ids) = setup(3);
+    p.play_queue(ids, 2).unwrap();
+    assert_eq!(calls(&audio), ["next none", "play /m/2.mp3"]);
+}
+
+#[test]
+fn repeat_all_announces_the_first() {
+    let (mut p, audio, ids) = setup(3);
+    p.cycle_repeat();
+    p.play_queue(ids, 2).unwrap();
+    assert_eq!(calls(&audio).last().unwrap(), "play /m/2.mp3");
+    assert!(calls(&audio).contains(&"next /m/0.mp3".to_string()));
+}
+
+#[test]
+fn repeat_one_announces_itself() {
+    let (mut p, audio, ids) = setup(3);
+    p.cycle_repeat();
+    p.cycle_repeat();
+    p.play_queue(ids, 1).unwrap();
+    let c = calls(&audio);
+    assert_eq!(&c[c.len() - 2..], ["next /m/1.mp3", "play /m/1.mp3"]);
+}
+
+#[test]
+fn shuffle_announces_the_new_next() {
+    let (mut p, audio, ids) = setup(6);
+    p.play_queue(ids, 0).unwrap();
+    p.toggle_shuffle();
+    let next = p.queue().tracks()[1].clone();
+    let last = calls(&audio).last().unwrap().clone();
+    assert!(last.starts_with("next /m/"));
+    let expected = (0..6)
+        .map(|i| (TrackId::from_path(&PathBuf::from(format!("/m/{i}.mp3"))), i))
+        .find(|(id, _)| *id == next)
+        .unwrap()
+        .1;
+    assert_eq!(last, format!("next /m/{expected}.mp3"));
+}
+
+#[test]
+fn follow_volume_changes_state_only() {
+    let (mut p, audio, _) = setup(1);
+    p.follow_volume(0.3);
+    assert_eq!(p.get_state().volume, 0.3);
+    assert!(audio.volumes.lock().unwrap().is_empty());
 }

@@ -20,4 +20,8 @@ pub trait AudioPort: Send + Sync {
     /// audio (device gone to sleep, route changed) reopens itself and goes
     /// on where it was.
     fn heal(&self) {}
+
+    /// The track that follows the one being played (`None`: nothing does),
+    /// announced before each `play` so an output can chain it gaplessly.
+    fn set_next(&self, _next: Option<&Path>) {}
 }
