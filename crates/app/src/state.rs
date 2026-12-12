@@ -386,9 +386,14 @@ impl PlayerSnap {
     }
 
     /// The volume the slider shows: the system's where the app follows it
-    /// (Android), else the user's even while ducked.
+    /// (Android, playing here), else the user's even while ducked.
     fn shown(mut self, ducked: Option<f32>) -> Self {
-        if let Some(v) = platform::system_volume().or(ducked) {
+        let system = if services().audio.is_remote() {
+            None
+        } else {
+            platform::system_volume()
+        };
+        if let Some(v) = system.or(ducked) {
             self.volume = v;
         }
         self
@@ -745,6 +750,9 @@ pub struct App {
     pub cast_waiting: Option<String>,
     /// Devices listed without a hub (previews and tests).
     pub demo_devices: Vec<CastDevice>,
+    /// The system media volume last seen (Android): its changes while
+    /// cast are the volume keys, for the remote.
+    system_volume: Option<f32>,
     /// The configuration folder, if there is one.
     config_dir: Option<PathBuf>,
 }
@@ -861,6 +869,7 @@ impl App {
             pair_ask: None,
             cast_waiting: None,
             demo_devices: Vec::new(),
+            system_volume: None,
             config_dir,
         }
     }
@@ -1073,8 +1082,9 @@ impl App {
 
     pub fn set_volume(&mut self, v: f32) {
         // Android: the slider is the system media volume (the player
-        // itself stays at full volume, see `setup`).
-        if platform::set_system_volume(v) {
+        // itself stays at full volume, see `setup`); while cast, it is
+        // the remote's, which the player sets.
+        if !services().audio.is_remote() && platform::set_system_volume(v) {
             self.refresh();
             return;
         }
@@ -2854,6 +2864,18 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 
     if s.demo {
         return changed;
+    }
+
+    // Android, while cast: the volume keys move the system volume, which
+    // goes to the remote.
+    let system = platform::system_volume();
+    if system != s.system_volume {
+        if let (Some(v), Some(_)) = (system, s.system_volume)
+            && services().audio.is_remote()
+        {
+            let _ = services().player.lock().unwrap().set_volume(v);
+        }
+        s.system_volume = system;
     }
 
     // Playback (advanced by the `session` thread, which also runs while

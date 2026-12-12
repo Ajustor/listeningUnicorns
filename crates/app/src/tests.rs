@@ -1976,6 +1976,7 @@ mod cast {
         position: Mutex<Duration>,
         playing: AtomicBool,
         paused: AtomicBool,
+        volume: Mutex<Option<f32>>,
     }
 
     impl FakeAudio {
@@ -2011,7 +2012,8 @@ mod cast {
             *self.position.lock().unwrap() = position;
             Ok(())
         }
-        fn set_volume(&self, _volume: f32) -> Result<(), DomainError> {
+        fn set_volume(&self, volume: f32) -> Result<(), DomainError> {
+            *self.volume.lock().unwrap() = Some(volume);
             Ok(())
         }
         fn position(&self) -> Duration {
@@ -2437,6 +2439,27 @@ mod cast {
             m,
             Msg::CastSkipped(_)
         )));
+    }
+
+    #[test]
+    fn volume_set_while_cast_goes_to_the_receiver_then_here() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true)];
+        let (a, b) = casting(tracks, Duration::ZERO);
+        until("the receiver plays", || {
+            b.player.lock().unwrap().external().is_some()
+        });
+        a.player.lock().unwrap().set_volume(0.4).unwrap();
+        until("the receiver takes the volume", || {
+            *b.local.volume.lock().unwrap() == Some(0.4)
+        });
+        assert_ne!(*a.local.volume.lock().unwrap(), Some(0.4));
+        a.hub.cast_back();
+        assert_eq!(
+            *a.local.volume.lock().unwrap(),
+            Some(0.4),
+            "the local output plays at the volume chosen meanwhile"
+        );
     }
 
     #[test]

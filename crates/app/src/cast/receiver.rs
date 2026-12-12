@@ -11,6 +11,7 @@ use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use application::ports::cast_port::CastReceiverPort;
+use application::usecases::player_usecase::PlayerUseCase;
 use domain::entities::cast::{
     CastControl, CastMedia, CastState, CastStatus, ControlAction, PairReply, PairRequest,
 };
@@ -191,7 +192,10 @@ impl CastReceiverPort for Inner {
             ControlAction::Play if status != PlaybackStatus::Playing => p.toggle_play_pause(),
             ControlAction::Pause if status == PlaybackStatus::Playing => p.toggle_play_pause(),
             ControlAction::Seek => p.seek(Duration::from_millis(seek_ms(c.value))),
-            ControlAction::Volume => p.set_volume(volume(c.value)),
+            ControlAction::Volume => {
+                set_volume(&mut p, volume(c.value));
+                Ok(())
+            }
             _ => Ok(()),
         };
     }
@@ -205,7 +209,7 @@ impl CastReceiverPort for Inner {
             })
         };
         let mut p = lock(self.ctx.player);
-        let volume = p.get_state().volume;
+        let volume = platform::system_volume().unwrap_or(p.get_state().volume);
         let Some((url, loading, error, start_ms)) = current else {
             return CastStatus {
                 state: CastState::Stopped,
@@ -287,7 +291,7 @@ impl Inner {
             };
             let played = p.play_external(track, Duration::from_millis(start_ms), playing);
             if let Some(v) = volume {
-                let _ = p.set_volume(v);
+                set_volume(&mut p, v);
             }
             played
         };
@@ -394,6 +398,14 @@ fn seek_ms(value: Option<f64>) -> u64 {
 /// `/control` volume value: 0 to 1.
 fn volume(value: Option<f64>) -> f32 {
     value.unwrap_or(1.0).clamp(0.0, 1.0) as f32
+}
+
+/// The volume the sender asks for: the system media volume on Android (the
+/// player stays at full volume there), else the player's.
+fn set_volume(p: &mut PlayerUseCase, v: f32) {
+    if !platform::set_system_volume(v) {
+        let _ = p.set_volume(v);
+    }
 }
 
 /// Looks for the end of the received tracks while the hub lives.

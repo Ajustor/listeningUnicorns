@@ -366,7 +366,10 @@ impl Inner {
         let id = self.next_cast.fetch_add(1, Ordering::SeqCst) + 1;
         let publisher = Arc::new(SharePublisher {
             media: self.media.clone(),
-            host: self.host.clone().unwrap_or_else(|| lan_ip().to_string()),
+            host: self
+                .host
+                .clone()
+                .unwrap_or_else(|| local_ip_towards(&device.host, device.port).to_string()),
             port: self.port.load(Ordering::SeqCst),
             tokens: Mutex::new(Vec::new()),
         });
@@ -498,6 +501,7 @@ impl Inner {
             let audio = &self.ctx.audio;
             let mut p = lock(self.ctx.player);
             audio.set_output(audio.local());
+            restore_local_volume(&mut p);
             if p.get_state().status == PlaybackStatus::Playing {
                 let _ = p.toggle_play_pause();
             }
@@ -515,6 +519,7 @@ impl Inner {
         let local = audio.local();
         let mut p = lock(self.ctx.player);
         audio.set_output(local.clone());
+        restore_local_volume(&mut p);
         let status = p.get_state().status;
         if status == PlaybackStatus::Stopped {
             return;
@@ -536,6 +541,18 @@ impl Inner {
 }
 
 // ── Sender helpers ───────────────────────────────────────────────────────────
+
+/// The local output's gain once back here: full on Android (the system
+/// volume attenuates there), else the player's volume, maybe changed on
+/// the remote meanwhile.
+fn restore_local_volume(p: &mut PlayerUseCase) {
+    let v = if cfg!(target_os = "android") {
+        1.0
+    } else {
+        p.get_state().volume
+    };
+    let _ = p.set_volume(v);
+}
 
 /// The remote output as the player sees it: a title whose file is missing
 /// here is skipped (with a message) instead of stopping playback.
@@ -682,16 +699,39 @@ impl TrackInfo for LibraryInfo {
     }
 }
 
-/// This device's address on the local network: the source address of a
-/// route to the outside (no packet is sent); loopback when there is none.
-fn lan_ip() -> IpAddr {
-    UdpSocket::bind("0.0.0.0:0")
+/// This device's address as `host` reaches it: the source address of the
+/// route to it (no packet is sent), right under a VPN or on a Wi-Fi without
+/// internet; loopback when there is none.
+fn local_ip_towards(host: &str, port: u16) -> IpAddr {
+    let v6 = host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6());
+    let any = if v6 { "[::]:0" } else { "0.0.0.0:0" };
+    UdpSocket::bind(any)
         .and_then(|s| {
-            s.connect("8.8.8.8:80")?;
+            s.connect((host, port))?;
             s.local_addr()
         })
         .map(|a| a.ip())
         .ok()
         .filter(|ip| !ip.is_unspecified())
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_host_is_the_address_the_receiver_is_reached_from() {
+        assert_eq!(
+            local_ip_towards("127.0.0.1", 4242),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        // IPv6 where the machine has it.
+        if UdpSocket::bind("[::1]:0").is_ok() {
+            assert_eq!(
+                local_ip_towards("::1", 4242),
+                "::1".parse::<IpAddr>().unwrap()
+            );
+        }
+    }
 }
