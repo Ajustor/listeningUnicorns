@@ -38,6 +38,8 @@ struct State {
     idle_reason: Option<String>,
     current_time: f64,
     refuse_queue: bool,
+    /// Toute LOAD reçoit `LOAD_FAILED` (média illisible ou introuvable).
+    fail_load: bool,
     silent: bool,
     /// Commandes multimédia auxquelles répondre `{"type": "ERROR"}`.
     failing: Vec<String>,
@@ -69,6 +71,7 @@ impl FakeChromecast {
             idle_reason: None,
             current_time: 0.0,
             refuse_queue: false,
+            fail_load: false,
             silent: false,
             failing: Vec::new(),
             push: Vec::new(),
@@ -194,6 +197,12 @@ impl FakeChromecast {
             namespace: NS_CONNECTION.into(),
             payload: json!({ "type": "CLOSE" }).to_string(),
         });
+    }
+
+    /// Les LOAD suivantes sont refusées (`LOAD_FAILED`), comme celle d'un
+    /// média que l'appareil ne sait pas lire.
+    pub fn fail_load(&self, fail: bool) {
+        self.state.lock().unwrap().fail_load = fail;
     }
 
     pub fn refuse_queue(&self, refuse: bool) {
@@ -406,6 +415,12 @@ impl State {
             json!({ "type": "INVALID_REQUEST", "requestId": rid, "reason": "INVALID_PARAMS" });
         match kind {
             "LOAD" => {
+                if self.fail_load {
+                    self.loaded = false;
+                    self.items.clear();
+                    self.current = None;
+                    return json!({ "type": "LOAD_FAILED", "requestId": rid });
+                }
                 if v.get("queueData").is_some() && self.refuse_queue {
                     return invalid;
                 }

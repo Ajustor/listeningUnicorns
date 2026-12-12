@@ -12,6 +12,11 @@ pub trait CastReceiverPort: Send + Sync {
     fn status(&self) -> CastStatus;
 }
 
+/// Début du message d'erreur d'un `cast` que l'appareil a refusé par sa
+/// réponse (média illisible, introuvable…), par opposition à une erreur de
+/// transport (délai dépassé, connexion perdue).
+pub const DEVICE_REFUSAL: &str = "refusé par l'appareil";
+
 /// Côté émetteur du cast : parle au récepteur apparié.
 pub trait CastClientPort: Send + Sync {
     fn cast(&self, media: &CastMedia) -> Result<(), String>;

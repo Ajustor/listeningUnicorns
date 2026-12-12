@@ -17,7 +17,7 @@ use application::ports::library_port::LibraryIndexPort;
 use application::ports::music_source_port::MusicSourcePort;
 use application::usecases::download_usecase::{DownloadEvent, DownloadUseCase, JobId};
 use application::usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase};
-use domain::entities::cast::CastDevice;
+use domain::entities::cast::{CastDevice, DeviceKind};
 use domain::entities::player_state::{PlaybackStatus, RepeatMode};
 use domain::entities::source::{
     RemoteAlbum, RemoteArtist, RemoteRef, RemoteTrack, SearchResults, Source, SourceId, SourceKind,
@@ -1149,6 +1149,11 @@ impl App {
     /// Moves playback onto `device` (the answer comes as a message).
     pub fn cast_to(&mut self, device: CastDevice) {
         if let Some(hub) = &self.cast {
+            // A Chromecast takes a while to start its receiver: its row
+            // says so until the cast starts or fails.
+            if device.kind == DeviceKind::Chromecast {
+                self.cast_waiting = Some(device.id.clone());
+            }
             hub.cast_to(device);
         }
     }

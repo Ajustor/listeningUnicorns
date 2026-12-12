@@ -171,11 +171,21 @@ pub fn sheet(s: &App, p: &Palette, w: f32, h: f32, safe: [f32; 4]) -> Option<El>
         let chromecast = d.kind == DeviceKind::Chromecast;
         let enabled = chromecast || d.proto == CAST_PROTO;
         let on = s.casting_to.as_deref() == Some(d.name.as_str());
+        let waiting = s.cast_waiting.as_deref() == Some(d.id.as_str());
         let sub = if chromecast {
-            Some(if on { "Diffusion en cours" } else { "Chromecast" }.to_string())
+            Some(
+                if on {
+                    "Diffusion en cours"
+                } else if waiting {
+                    "Connexion…"
+                } else {
+                    "Chromecast"
+                }
+                .to_string(),
+            )
         } else if !enabled {
             Some("Mise à jour nécessaire".to_string())
-        } else if s.cast_waiting.as_deref() == Some(d.id.as_str()) {
+        } else if waiting {
             Some("En attente d'acceptation…".to_string())
         } else if on {
             Some("Diffusion en cours".to_string())
@@ -191,7 +201,8 @@ pub fn sheet(s: &App, p: &Palette, w: f32, h: f32, safe: [f32; 4]) -> Option<El>
             enabled,
             p,
         );
-        list = list.child(if enabled && !on {
+        // A Chromecast still connecting: a second tap would start over.
+        list = list.child(if enabled && !on && !(chromecast && waiting) {
             r.on_press(move |s: &mut App| s.cast_to(d.clone()))
         } else {
             r

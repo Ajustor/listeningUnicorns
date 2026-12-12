@@ -2463,7 +2463,10 @@ mod cast {
             Msg::CastStopped(reason) => Some(reason),
             _ => None,
         });
-        assert!(!reason.is_empty());
+        assert!(
+            reason.ends_with("arrêtée : les titres à suivre ne sont pas sur cet appareil"),
+            "{reason}"
+        );
         until("back on this device", || !a.audio.is_remote());
         assert_eq!(
             a.player.lock().unwrap().get_state().status,
@@ -3062,6 +3065,104 @@ mod cast {
         assert!(a.hub.casting_to().is_none());
     }
 
+    /// The reason the cast stops, the player ticking meanwhile.
+    fn stopped_while_ticking(a: &Device) -> String {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < end, "timed out");
+            a.player.lock().unwrap().tick();
+            match a.rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(Msg::CastStopped(reason)) => return reason,
+                Ok(Msg::CastFailed(e)) => panic!("cast failed: {e}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn track_refused_at_load_is_skipped_with_message() {
+        let fake = FakeChromecast::start();
+        let dir = super::config_dir().join("music");
+        let tracks = vec![file_song(&dir, "A", "m4a"), file_song(&dir, "B", "mp3")];
+        let a = Device::new("Pixel 8", tracks.clone());
+        a.player
+            .lock()
+            .unwrap()
+            .play_queue(tracks.iter().map(|t| t.id.clone()).collect(), 0)
+            .unwrap();
+        // A (ALAC, say): the Chromecast answers its LOAD with LOAD_FAILED.
+        fake.fail_load(true);
+        a.hub.cast_to(fake.device());
+        let mut toasts = Vec::new();
+        a.wait(|m| match m {
+            Msg::CastToast(text) => {
+                toasts.push(text);
+                None
+            }
+            Msg::CastStarted(_) => Some(()),
+            Msg::CastFailed(e) => panic!("cast failed: {e}"),
+            _ => None,
+        });
+        assert_eq!(toasts, ["A : format non lu par Faux Chromecast : sauté"]);
+        fake.fail_load(false);
+        until("B is loaded", || {
+            a.player.lock().unwrap().tick();
+            loads(&fake)
+                .last()
+                .is_some_and(|l| l.to_string().contains("\"title\":\"B\""))
+        });
+        assert_eq!(
+            a.player.lock().unwrap().current_track().map(|t| t.id),
+            Some(tracks[1].id.clone())
+        );
+        assert!(a.audio.is_remote());
+    }
+
+    #[test]
+    fn three_refusals_at_load_stop_the_cast() {
+        let fake = FakeChromecast::start();
+        let dir = super::config_dir().join("music");
+        let tracks: Vec<Track> = ["A", "B", "C", "D"]
+            .iter()
+            .map(|t| file_song(&dir, t, "mp3"))
+            .collect();
+        fake.fail_load(true);
+        let a = Device::new("Pixel 8", tracks.clone());
+        a.player
+            .lock()
+            .unwrap()
+            .play_queue(tracks.iter().map(|t| t.id.clone()).collect(), 0)
+            .unwrap();
+        a.hub.cast_to(fake.device());
+        let reason = stopped_while_ticking(&a);
+        assert_eq!(
+            reason,
+            "Diffusion sur Faux Chromecast arrêtée : trois morceaux refusés"
+        );
+        until("back on this device", || !a.audio.is_remote());
+        assert!(a.hub.casting_to().is_none());
+    }
+
+    #[test]
+    fn loop_of_unplayable_formats_says_so() {
+        let fake = FakeChromecast::start();
+        let dir = super::config_dir().join("music");
+        let tracks = vec![file_song(&dir, "A", "wma"), file_song(&dir, "B", "wma")];
+        let a = Device::new("Pixel 8", tracks.clone());
+        {
+            let mut p = a.player.lock().unwrap();
+            p.cycle_repeat(); // all
+            p.play_queue(tracks.iter().map(|t| t.id.clone()).collect(), 0)
+                .unwrap();
+        }
+        a.hub.cast_to(fake.device());
+        let reason = stopped_while_ticking(&a);
+        assert_eq!(
+            reason,
+            "Diffusion sur Faux Chromecast arrêtée : les titres à suivre ne sont pas lisibles par cet appareil"
+        );
+    }
+
     #[test]
     fn paused_cast_stops_after_the_limit() {
         let fake = FakeChromecast::start();
@@ -3351,6 +3452,33 @@ mod cast_ui {
             rt.state.cast_waiting.is_none(),
             "« Cet appareil » forgets it"
         );
+    }
+
+    #[test]
+    fn chromecast_connecting_is_shown_and_cannot_be_tapped_again() {
+        use crate::state::Msg;
+        let mut rt = playing();
+        rt.state.demo_devices = vec![CastDevice {
+            kind: DeviceKind::Chromecast,
+            ..device("tv", "Télé", 0)
+        }];
+        rt.state.open_cast_sheet();
+        rt.state.cast_waiting = Some("tv".into());
+        settle(&mut rt);
+        let shown = texts(&rt);
+        assert!(shown.iter().any(|t| t == "Connexion…"), "{shown:?}");
+        assert!(!shown.iter().any(|t| t == "Chromecast"), "{shown:?}");
+        tap(&mut rt, "cast/device/tv");
+        assert_eq!(rt.state.cast_waiting.as_deref(), Some("tv"));
+
+        rt.state
+            .tx
+            .send(Msg::CastFailed("Diffusion sur Télé impossible".into()))
+            .unwrap();
+        rt.state.drain();
+        assert!(rt.state.cast_waiting.is_none());
+        settle(&mut rt);
+        assert!(texts(&rt).iter().any(|t| t == "Chromecast"));
     }
 
     #[test]

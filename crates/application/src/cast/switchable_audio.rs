@@ -85,4 +85,8 @@ impl AudioPort for SwitchableAudio {
         *self.next.lock().unwrap_or_else(|e| e.into_inner()) = next.map(Path::to_path_buf);
         self.cur().set_next(next)
     }
+    fn set_next_before_play(&self, next: Option<&Path>) {
+        *self.next.lock().unwrap_or_else(|e| e.into_inner()) = next.map(Path::to_path_buf);
+        self.cur().set_next_before_play(next)
+    }
 }

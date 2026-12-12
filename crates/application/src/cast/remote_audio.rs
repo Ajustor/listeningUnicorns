@@ -1,5 +1,5 @@
 use crate::ports::audio_port::AudioPort;
-use crate::ports::cast_port::CastClientPort;
+use crate::ports::cast_port::{CastClientPort, DEVICE_REFUSAL};
 use domain::entities::cast::{CastControl, CastMedia, CastState, CastStatus, ControlAction};
 use domain::entities::track::Track;
 use domain::errors::DomainError;
@@ -21,6 +21,10 @@ const VOLUME_STEP: f32 = 0.01;
 
 /// Motif de l'échec de `play` pour un format que l'appareil ne lit pas.
 pub const UNSUPPORTED: &str = "format non pris en charge";
+
+/// Motif de l'échec de `play` pour un morceau que l'appareil a refusé à son
+/// chargement (mode refus) : il est compté comme refusé, à sauter.
+pub const REFUSED: &str = "morceau refusé par l'appareil";
 
 /// Type MIME d'un fichier d'après son extension (insensible à la casse) ;
 /// `None` : format qu'un Chromecast ne lit pas.
@@ -117,6 +121,9 @@ struct State {
     loads: u64,
     /// Suivant à transmettre au récepteur (le plus récent seulement).
     pending_next: Option<PendingNext>,
+    /// Suivant annoncé juste avant un `play` : gardé pour lui. Une LOAD
+    /// l'emporte ; un `play` adopté le transmet.
+    held_next: Option<PendingNext>,
 }
 
 /// Un suivant en attente d'envoi : `media` (`None` : plus de suivant),
@@ -230,6 +237,7 @@ impl RemoteAudio {
                 volume: None,
                 loads: 0,
                 pending_next: None,
+                held_next: None,
             }),
             stop_flag: AtomicBool::new(false),
             refusals: AtomicBool::new(false),
@@ -282,6 +290,78 @@ impl RemoteAudio {
                 }
             }
         });
+    }
+
+    /// Transmet le suivant en attente : dans l'appel même en test, sinon
+    /// sur le fil des suivants.
+    fn kick_next(&self) {
+        if self.sync_next {
+            self.flush_next();
+        } else {
+            self.spawn_next_worker();
+        }
+    }
+
+    /// Annonce le suivant ; `now` : transmis au récepteur, sinon gardé pour
+    /// le `play` qui suit.
+    fn announce(&self, next: Option<&Path>, now: bool) {
+        let known = next.and_then(|p| {
+            let s = self.lock();
+            s.next
+                .iter()
+                .chain(&s.superseded)
+                .find(|n| n.path == p)
+                .cloned()
+        });
+        let slot = known.or_else(|| {
+            let path = next?;
+            // Format non diffusable : pas de suivant annoncé.
+            let content_type = self.publisher.content_type(path)?;
+            let (url, cover_url) = self.publisher.publish(path)?;
+            Some(Next {
+                path: path.to_path_buf(),
+                media: self.media(path, url, cover_url, content_type, 0),
+            })
+        });
+        let forward = {
+            let mut s = self.lock();
+            let old = std::mem::replace(&mut s.next, slot.clone());
+            if let Some(old) = old {
+                if slot.as_ref().map(|n| &n.media.url) != Some(&old.media.url)
+                    && !s.superseded.iter().any(|n| n.media.url == old.media.url)
+                {
+                    s.superseded.push(old);
+                }
+            }
+            // Plus récent que ce qui était gardé.
+            s.held_next = None;
+            // Seulement si un morceau à nous est là-bas : sinon la prochaine
+            // LOAD emporte le suivant. Fini sans enchaînement : un `play` arrive.
+            let forward = !s.dead
+                && !s.casting
+                && s.last_url.is_some()
+                && (s.state != CastState::Ended || s.adopted.is_some());
+            if forward {
+                let p = PendingNext {
+                    media: slot.map(|n| n.media),
+                    loads: s.loads,
+                };
+                if now {
+                    s.pending_next = Some(p);
+                } else {
+                    // Le `play` qui suit charge un autre morceau (la LOAD
+                    // emporte le suivant) ou adopte l'enchaîné (transmis
+                    // alors) : rien à faire attendre maintenant.
+                    s.held_next = Some(p);
+                }
+            }
+            forward && now
+        };
+        // Plusieurs allers-retours sur un Chromecast : hors de l'appel (le
+        // lecteur est verrouillé), sauf en test.
+        if forward {
+            self.kick_next();
+        }
     }
 
     /// Mode refus (Chromecast) : un morceau en erreur est sauté
@@ -629,6 +709,19 @@ impl AudioPort for RemoteAudio {
             .content_type(path)
             .ok_or_else(|| DomainError::Audio(UNSUPPORTED.into()))?;
         if self.adopt(path) {
+            let kick = {
+                let mut s = self.lock();
+                match s.held_next.take() {
+                    Some(h) if h.loads == s.loads && !s.dead => {
+                        s.pending_next = Some(h);
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if kick {
+                self.kick_next();
+            }
             return Ok(());
         }
         let start_ms = start_position.as_millis() as u64;
@@ -655,6 +748,7 @@ impl AudioPort for RemoteAudio {
             let mut s = self.lock();
             s.loads += 1;
             s.pending_next = None;
+            s.held_next = None;
         }
         let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
         {
@@ -672,19 +766,48 @@ impl AudioPort for RemoteAudio {
         }
         if let Err(e) = self.client.cast(&media) {
             self.publisher.clear();
-            let mut s = self.lock();
-            s.generation += 1;
-            s.casting = false;
-            s.last_url = None;
-            // Publications effacées : le suivant n'est plus joignable.
-            s.next = None;
-            s.superseded.clear();
-            return Err(DomainError::Audio(e));
+            let refused = self.refusals.load(Ordering::SeqCst) && e.starts_with(DEVICE_REFUSAL);
+            let failed = {
+                let mut s = self.lock();
+                s.generation += 1;
+                s.casting = false;
+                s.last_url = None;
+                // Publications effacées : le suivant n'est plus joignable.
+                s.next = None;
+                s.superseded.clear();
+                if !refused {
+                    return Err(DomainError::Audio(e));
+                }
+                // Refusé au chargement : compté comme un refus en lecture.
+                s.refusals += 1;
+                s.refused = false;
+                s.loading_since = None;
+                s.state = CastState::Ended;
+                s.at = (self.clock)();
+                if s.refusals >= MAX_REFUSALS {
+                    s.dead = true;
+                }
+                s.dead
+            };
+            if failed {
+                (self.events)(RemoteEvent::Failed);
+                return Err(DomainError::Audio(e));
+            }
+            return Err(DomainError::Audio(REFUSED.into()));
         }
         let now = (self.clock)();
         let mut s = self.lock();
         s.generation += 1;
         s.casting = false;
+        // Ce qu'un statut a pu faire passer pour enchaîné pendant l'envoi
+        // n'a plus lieu d'être : la LOAD a remplacé la file.
+        s.adopted = None;
+        if s.next
+            .as_ref()
+            .is_some_and(|n| Some(&n.media.url) == s.last_url.as_ref())
+        {
+            s.next = None;
+        }
         s.state = CastState::Playing;
         s.position_ms = start_ms;
         s.duration_ms = media.duration_ms;
@@ -719,6 +842,7 @@ impl AudioPort for RemoteAudio {
         s.generation += 1;
         s.loads += 1;
         s.pending_next = None;
+        s.held_next = None;
         s.state = CastState::Stopped;
         s.position_ms = 0;
         s.last_url = None;
@@ -765,56 +889,10 @@ impl AudioPort for RemoteAudio {
     }
 
     fn set_next(&self, next: Option<&Path>) {
-        let known = next.and_then(|p| {
-            let s = self.lock();
-            s.next
-                .iter()
-                .chain(&s.superseded)
-                .find(|n| n.path == p)
-                .cloned()
-        });
-        let slot = known.or_else(|| {
-            let path = next?;
-            // Format non diffusable : pas de suivant annoncé.
-            let content_type = self.publisher.content_type(path)?;
-            let (url, cover_url) = self.publisher.publish(path)?;
-            Some(Next {
-                path: path.to_path_buf(),
-                media: self.media(path, url, cover_url, content_type, 0),
-            })
-        });
-        let forward = {
-            let mut s = self.lock();
-            let old = std::mem::replace(&mut s.next, slot.clone());
-            if let Some(old) = old {
-                if slot.as_ref().map(|n| &n.media.url) != Some(&old.media.url)
-                    && !s.superseded.iter().any(|n| n.media.url == old.media.url)
-                {
-                    s.superseded.push(old);
-                }
-            }
-            // Seulement si un morceau à nous est là-bas : sinon la prochaine
-            // LOAD emporte le suivant. Fini sans enchaînement : un `play` arrive.
-            let forward = !s.dead
-                && !s.casting
-                && s.last_url.is_some()
-                && (s.state != CastState::Ended || s.adopted.is_some());
-            if forward {
-                s.pending_next = Some(PendingNext {
-                    media: slot.map(|n| n.media),
-                    loads: s.loads,
-                });
-            }
-            forward
-        };
-        // Plusieurs allers-retours sur un Chromecast : hors de l'appel (le
-        // lecteur est verrouillé), sauf en test.
-        if forward {
-            if self.sync_next {
-                self.flush_next();
-            } else {
-                self.spawn_next_worker();
-            }
-        }
+        self.announce(next, true);
+    }
+
+    fn set_next_before_play(&self, next: Option<&Path>) {
+        self.announce(next, false);
     }
 }

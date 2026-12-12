@@ -1,9 +1,9 @@
 use application::cast::{
-    content_type_of, MediaPublisher, RemoteAudio, RemoteEvent, SwitchableAudio, TrackInfo,
+    content_type_of, MediaPublisher, RemoteAudio, RemoteEvent, SwitchableAudio, TrackInfo, REFUSED,
     UNSUPPORTED,
 };
 use application::ports::audio_port::AudioPort;
-use application::ports::cast_port::CastClientPort;
+use application::ports::cast_port::{CastClientPort, DEVICE_REFUSAL};
 use domain::entities::cast::{CastControl, CastMedia, CastState, CastStatus};
 use domain::entities::track::Track;
 use domain::errors::DomainError;
@@ -19,6 +19,8 @@ struct FakeClient {
     controls: Mutex<Vec<CastControl>>,
     statuses: Mutex<VecDeque<Result<CastStatus, String>>>,
     fail_cast: std::sync::atomic::AtomicBool,
+    /// `cast()` answered by the device with a refusal (LOAD_FAILED).
+    refuse_cast: std::sync::atomic::AtomicBool,
     status_calls: AtomicUsize,
     /// Appelé au milieu de `cast()`.
     cast_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -35,6 +37,9 @@ impl CastClientPort for FakeClient {
         }
         if self.fail_cast.load(Ordering::SeqCst) {
             return Err("refused".into());
+        }
+        if self.refuse_cast.load(Ordering::SeqCst) {
+            return Err(format!("{DEVICE_REFUSAL} (LOAD_FAILED)"));
         }
         self.casts.lock().unwrap().push(m.clone());
         Ok(())
@@ -997,12 +1002,9 @@ fn set_next_does_not_wait_for_the_device_and_the_last_wins() {
     });
     std::thread::sleep(Duration::from_millis(400));
     let nexts = client.nexts.lock().unwrap().clone();
-    // b may have left before being replaced; c never does; d is the last.
+    // The one on its way when the others came (b, or c if the worker
+    // started late) may have left; never both; d is the last.
     assert!(nexts.len() <= 2, "{nexts:?}");
-    assert!(
-        !nexts.iter().flatten().any(|u| u.contains("c.mp3")),
-        "{nexts:?}"
-    );
     assert!(nexts.last().unwrap().as_deref().unwrap().contains("d.mp3"));
 }
 
@@ -1022,4 +1024,161 @@ fn next_requested_before_a_load_leaves_with_it() {
     assert_eq!(casts.len(), 2);
     let c_url = casts[1].next_url.clone().expect("c goes with the LOAD");
     assert!(c_url.contains("c.mp3"), "{c_url}");
+}
+
+#[test]
+fn next_said_before_a_play_leaves_with_its_load() {
+    let r = chained(false);
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    // Skipping to d: the player says d's next, then plays d.
+    r.audio.set_next_before_play(Some(Path::new("/m/e.mp3")));
+    r.audio.play(Path::new("/m/d.mp3"), Duration::ZERO).unwrap();
+    assert!(
+        r.client.nexts.lock().unwrap().is_empty(),
+        "no queue edit before the LOAD"
+    );
+    let c = r.client.casts.lock().unwrap();
+    assert_eq!(c[1].url, url_of("/m/d.mp3"));
+    assert_eq!(c[1].next_url, Some(url_of("/m/e.mp3")));
+}
+
+#[test]
+fn play_after_a_next_said_before_it_does_not_wait_for_the_queue() {
+    let (audio, client) = slow_rig();
+    audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    let t = Instant::now();
+    audio.set_next_before_play(Some(Path::new("/m/e.mp3")));
+    audio.play(Path::new("/m/d.mp3"), Duration::ZERO).unwrap();
+    assert!(
+        t.elapsed() < Duration::from_millis(200),
+        "{:?}",
+        t.elapsed()
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(client.nexts.lock().unwrap().is_empty());
+    assert_eq!(client.casts.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn next_said_before_an_adopted_play_is_forwarded() {
+    let r = chained(false);
+    r.audio.set_next(Some(Path::new("/m/b.mp3")));
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    push(&r, CastState::Playing, "/m/b.mp3");
+    r.audio.poll_once();
+    r.audio.set_next_before_play(Some(Path::new("/m/c.mp3")));
+    assert!(r.client.nexts.lock().unwrap().is_empty());
+    r.audio.play(Path::new("/m/b.mp3"), Duration::ZERO).unwrap();
+    assert_eq!(r.client.casts.lock().unwrap().len(), 1, "b adopted");
+    assert_eq!(
+        *r.client.nexts.lock().unwrap(),
+        vec![Some(url_of("/m/c.mp3"))]
+    );
+}
+
+/// Publisher that runs a hook while publishing (the window between the
+/// adoption check and the LOAD).
+struct HookPublisher(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+impl MediaPublisher for HookPublisher {
+    fn publish(&self, p: &Path) -> Option<(String, Option<String>)> {
+        let hook = self.0.lock().unwrap().take();
+        if let Some(h) = hook {
+            h();
+        }
+        Some((url_of(p.to_str().unwrap()), None))
+    }
+    fn clear(&self) {}
+    fn content_type(&self, p: &Path) -> Option<String> {
+        content_type_of(p).map(Into::into)
+    }
+}
+
+#[test]
+fn chaining_seen_during_a_load_is_not_adopted_later() {
+    let client = Arc::new(FakeClient::default());
+    let publisher = Arc::new(HookPublisher(Mutex::new(None)));
+    let audio = RemoteAudio::without_thread(
+        client.clone(),
+        publisher.clone(),
+        Arc::new(FakeInfo),
+        Box::new(|_| {}),
+        Arc::new(Instant::now),
+    );
+    audio.set_next(Some(Path::new("/m/b.mp3")));
+    audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    // The user picks d; while it is being sent, the device moves on to b.
+    let weak = Arc::downgrade(&audio);
+    let c = client.clone();
+    *publisher.0.lock().unwrap() = Some(Box::new(move || {
+        c.statuses.lock().unwrap().push_back(Ok(status(
+            CastState::Playing,
+            0,
+            &url_of("/m/b.mp3"),
+        )));
+        weak.upgrade().unwrap().poll_once();
+    }));
+    audio.set_next_before_play(None);
+    audio.play(Path::new("/m/d.mp3"), Duration::ZERO).unwrap();
+    client
+        .statuses
+        .lock()
+        .unwrap()
+        .push_back(Ok(status(CastState::Ended, 0, &url_of("/m/d.mp3"))));
+    audio.poll_once();
+    // b next, later: the LOAD replaced the device's queue, b is sent.
+    audio.play(Path::new("/m/b.mp3"), Duration::ZERO).unwrap();
+    let casts = client.casts.lock().unwrap();
+    assert_eq!(casts.len(), 3, "b is loaded, not adopted");
+    assert_eq!(casts[2].url, url_of("/m/b.mp3"));
+}
+
+#[test]
+fn load_refused_is_a_refusal_then_three_stop() {
+    let r = chained(true);
+    r.client.refuse_cast.store(true, Ordering::SeqCst);
+    for p in ["/m/a.mp3", "/m/b.mp3"] {
+        match r.audio.play(Path::new(p), Duration::ZERO) {
+            Err(DomainError::Audio(m)) => assert_eq!(m, REFUSED),
+            other => panic!("{other:?}"),
+        }
+        assert!(r.audio.is_finished());
+    }
+    assert!(events(&r).is_empty());
+    match r.audio.play(Path::new("/m/c.mp3"), Duration::ZERO) {
+        Err(DomainError::Audio(m)) => assert_ne!(m, REFUSED),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(events(&r), vec![RemoteEvent::Failed]);
+    assert!(r.audio.pause().is_err());
+}
+
+#[test]
+fn load_refused_counts_with_refusals_while_playing() {
+    let r = chained(true);
+    r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    push(&r, CastState::Error, "/m/a.mp3");
+    r.audio.poll_once();
+    r.client.refuse_cast.store(true, Ordering::SeqCst);
+    let _ = r.audio.play(Path::new("/m/b.mp3"), Duration::ZERO);
+    let _ = r.audio.play(Path::new("/m/c.mp3"), Duration::ZERO);
+    assert_eq!(events(&r), vec![RemoteEvent::Refused, RemoteEvent::Failed]);
+}
+
+#[test]
+fn load_refused_without_refusals_or_transport_error_is_a_plain_error() {
+    let r = chained(false);
+    r.client.refuse_cast.store(true, Ordering::SeqCst);
+    match r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO) {
+        Err(DomainError::Audio(m)) => assert!(m.starts_with(DEVICE_REFUSAL), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    let r = chained(true);
+    r.client.fail_cast.store(true, Ordering::SeqCst);
+    for _ in 0..4 {
+        match r.audio.play(Path::new("/m/a.mp3"), Duration::ZERO) {
+            Err(DomainError::Audio(m)) => assert_eq!(m, "refused"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(events(&r).is_empty(), "transport errors are not refusals");
 }

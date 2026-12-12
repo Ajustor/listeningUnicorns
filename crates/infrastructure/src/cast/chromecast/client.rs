@@ -3,7 +3,7 @@
 pub use super::channel::Timing;
 use super::channel::{Channel, NS_CONNECTION, NS_MEDIA, NS_RECEIVER, RECEIVER};
 use super::codec::CastMessage;
-use application::ports::cast_port::CastClientPort;
+use application::ports::cast_port::{CastClientPort, DEVICE_REFUSAL};
 use domain::entities::cast::{
     CastControl, CastDevice, CastMedia, CastState, CastStatus, ControlAction,
 };
@@ -414,7 +414,7 @@ fn refused(v: &Value) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
         .take(40)
         .collect();
-    format!("refusé par l'appareil ({kind})")
+    format!("{DEVICE_REFUSAL} ({kind})")
 }
 
 /// Toute réponse d'un autre type que celui attendu est un refus.
@@ -616,6 +616,29 @@ mod tests {
         assert!(of_type(&fake, "QUEUE_INSERT").is_empty());
         fake.advance();
         assert_eq!(c.status().unwrap().state, CastState::Ended);
+    }
+
+    #[test]
+    fn load_failed_is_a_device_refusal() {
+        let fake = FakeChromecast::start();
+        let c = connect(&fake);
+        fake.fail_load(true);
+        for next in [None, Some("http://h/b")] {
+            let err = c.cast(&media("http://h/a", next)).unwrap_err();
+            assert!(err.starts_with(DEVICE_REFUSAL), "{err}");
+            assert!(err.contains("LOAD_FAILED"), "{err}");
+        }
+        fake.fail_load(false);
+        c.cast(&media("http://h/a", None)).unwrap();
+    }
+
+    #[test]
+    fn silent_device_is_not_a_refusal() {
+        let fake = FakeChromecast::start();
+        let c = connect(&fake);
+        fake.go_silent();
+        let err = c.cast(&media("http://h/a", None)).unwrap_err();
+        assert!(!err.starts_with(DEVICE_REFUSAL), "{err}");
     }
 
     #[test]

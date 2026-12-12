@@ -24,4 +24,10 @@ pub trait AudioPort: Send + Sync {
     /// The track that follows the one being played (`None`: nothing does),
     /// announced before each `play` so an output can chain it gaplessly.
     fn set_next(&self, _next: Option<&Path>) {}
+
+    /// Like `set_next`, said right before a `play`: an output may keep it
+    /// for that `play` instead of telling its device at once.
+    fn set_next_before_play(&self, next: Option<&Path>) {
+        self.set_next(next)
+    }
 }
