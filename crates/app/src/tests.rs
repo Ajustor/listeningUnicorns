@@ -1252,6 +1252,29 @@ mod sources {
     }
 
     #[test]
+    fn set_bandcamp_cookie_fills_open_form() {
+        let mut s = app();
+        s.set_bandcamp_cookie("abc".into());
+        assert!(s.source_form.is_none());
+        s.open_source_form_kind(SourceKind::Bandcamp);
+        s.set_bandcamp_cookie("abc".into());
+        assert_eq!(s.source_form.as_ref().unwrap().password.text, "abc");
+        s.open_source_form(None);
+        s.set_bandcamp_cookie("abc".into());
+        assert!(s.source_form.as_ref().unwrap().password.text.is_empty());
+    }
+
+    #[test]
+    fn received_cookie_fills_form_and_starts_the_test() {
+        let mut s = app();
+        s.open_source_form_kind(SourceKind::Bandcamp);
+        s.receive_bandcamp_cookie("abc".into());
+        let f = s.source_form.as_ref().unwrap();
+        assert_eq!(f.password.text, "abc");
+        assert!(f.testing);
+    }
+
+    #[test]
     fn bandcamp_form_debug_hides_the_cookie() {
         let mut s = app();
         s.open_source_form_kind(SourceKind::Bandcamp);

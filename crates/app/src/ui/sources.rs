@@ -191,6 +191,20 @@ fn bandcamp_fields(f: &SourceForm, p: &Palette) -> El {
             |f| &mut f.password,
             p,
         ))
+        .children(cfg!(target_os = "android").then(|| {
+            pill(
+                "sources/form/login",
+                None,
+                "Se connecter à Bandcamp",
+                false,
+                p,
+                |s: &mut App| {
+                    if !crate::platform::bandcamp_login() {
+                        s.toast("Connexion intégrée indisponible : colle le cookie");
+                    }
+                },
+            )
+        }))
         .child(
             text("Navigateur connecté à bandcamp.com › outils de développement › Stockage › Cookies › identity")
                 .key("sources/form/cookie-help")

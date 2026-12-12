@@ -305,6 +305,37 @@ fn push_media_command(code: i32, arg: i64) {
     }
 }
 
+static BANDCAMP_COOKIE: Mutex<Option<String>> = Mutex::new(None);
+
+/// The login page hands over the `identity` cookie (never logged).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn push_bandcamp_cookie(value: String) {
+    *BANDCAMP_COOKIE.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+    if let Some(w) = WAKER.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        w();
+    }
+}
+
+/// The cookie the login page sent since the last call, once.
+pub fn take_bandcamp_cookie() -> Option<String> {
+    BANDCAMP_COOKIE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
+/// Opens the in-app Bandcamp login (Android); `false` where there is none.
+pub fn bandcamp_login() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        android::call("bandcampLogin")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        false
+    }
+}
+
 pub fn take_media_commands() -> Vec<MediaCommand> {
     std::mem::take(&mut *MEDIA.lock().unwrap_or_else(|e| e.into_inner()))
 }
@@ -594,6 +625,17 @@ mod android {
         }
     }
 
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_ajustor_listeningunicorns_BandcampLoginActivity_nativeBandcampCookie(
+        mut env: JNIEnv,
+        _class: jni::objects::JClass,
+        value: jni::objects::JString,
+    ) {
+        if let Ok(v) = env.get_string(&value) {
+            super::push_bandcamp_cookie(v.into());
+        }
+    }
+
     /// Calls `updateDownloads(IILjava/lang/String;)V` of the running MusicActivity.
     pub fn call_downloads(done: u32, total: u32, title: &str) -> bool {
         with_activity(|env, activity| {
@@ -789,6 +831,13 @@ mod tests {
         );
         assert_eq!(MediaCommand::from_code(3, 0), Some(MediaCommand::Next));
         assert_eq!(MediaCommand::from_code(9, 0), None);
+    }
+
+    #[test]
+    fn bandcamp_cookie_queue_is_taken_once() {
+        push_bandcamp_cookie("abc".into());
+        assert_eq!(take_bandcamp_cookie().as_deref(), Some("abc"));
+        assert_eq!(take_bandcamp_cookie(), None);
     }
 
     #[test]

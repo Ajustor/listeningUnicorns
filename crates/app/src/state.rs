@@ -1238,7 +1238,12 @@ impl App {
         if warned {
             self.toast("Réglages non enregistrés : dossier de l'app introuvable");
         }
-        drain_messages(self) || warned
+        let mut cookie = false;
+        if let Some(value) = platform::take_bandcamp_cookie() {
+            self.receive_bandcamp_cookie(value);
+            cookie = true;
+        }
+        drain_messages(self) || warned || cookie
     }
 
     // ── Cast ──────────────────────────────────────────────────────────────────
@@ -1593,6 +1598,18 @@ impl App {
         {
             form.password = TextEdit::new(value).secure();
             form.result = None;
+        }
+    }
+
+    /// The login page sent the cookie: fills the open Bandcamp form and tests it.
+    pub fn receive_bandcamp_cookie(&mut self, value: String) {
+        if self
+            .source_form
+            .as_ref()
+            .is_some_and(|f| f.kind == SourceKind::Bandcamp)
+        {
+            self.set_bandcamp_cookie(value);
+            self.test_source();
         }
     }
 

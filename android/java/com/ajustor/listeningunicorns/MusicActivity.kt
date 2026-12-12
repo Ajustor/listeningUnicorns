@@ -125,6 +125,13 @@ class MusicActivity : RuneActivity() {
      */
     fun setMulticast(on: Boolean) = setMulticast(applicationContext, on)
 
+    /** Called from Rust: opens the Bandcamp login page. */
+    fun bandcampLogin() {
+        runOnUiThread {
+            startActivity(Intent(this, BandcampLoginActivity::class.java))
+        }
+    }
+
     // ── Downloads ────────────────────────────────────────────────────────────
 
     /** Called from Rust, on any thread: a download batch starts. */
