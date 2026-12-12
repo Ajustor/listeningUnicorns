@@ -1582,13 +1582,13 @@ mod remote {
         let f = s.source_form.as_ref().unwrap();
         assert_eq!(f.password.text, "abc");
         assert!(f.testing);
-        let end = Instant::now() + Duration::from_secs(10);
-        while fake.pings.load(SeqCst) == 0 {
-            assert!(Instant::now() < end, "no ping");
+        let end = Instant::now() + Duration::from_secs(2);
+        while s.source_form.as_ref().unwrap().result.is_none() {
+            assert!(Instant::now() < end, "no result");
+            s.drain();
             std::thread::sleep(Duration::from_millis(5));
         }
-        s.drain();
-        assert!(s.source_form.as_ref().unwrap().result.is_some());
+        assert_eq!(fake.pings.load(SeqCst), 1);
     }
 
     fn browser(s: App, size: (f32, f32)) -> Runtime<App> {

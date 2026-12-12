@@ -15,11 +15,12 @@ class BandcampLoginActivity : Activity() {
     private lateinit var web: WebView
     private var sent = false
 
+    /** The identity seen on the login page (an anonymous visitor's), if any. */
+    private var anon: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val cookies = CookieManager.getInstance()
-        // A visitor may already carry an identity: start from a clean session.
-        clearCookies()
         cookies.setAcceptCookie(true)
         web = WebView(this)
         web.settings.javaScriptEnabled = true
@@ -27,10 +28,12 @@ class BandcampLoginActivity : Activity() {
         cookies.setAcceptThirdPartyCookies(web, true)
         web.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String?) {
-                // The login page itself may set an identity for a visitor.
-                if (sent || isLogin(url)) return
+                if (sent) return
                 val identity = identityOf(CookieManager.getInstance().getCookie(SITE))
-                if (identity != null) {
+                if (isLogin(url)) {
+                    // The login page may hand an anonymous visitor an identity.
+                    anon = identity
+                } else if (identity != null && identity != anon) {
                     sent = true
                     nativeBandcampCookie(identity)
                     finish()
@@ -38,7 +41,8 @@ class BandcampLoginActivity : Activity() {
             }
         }
         setContentView(web)
-        web.loadUrl("$SITE/login")
+        // Start from a clean session; load the login page only once it is clean.
+        cookies.removeAllCookies { web.loadUrl("$SITE/login") }
     }
 
     override fun finish() {
