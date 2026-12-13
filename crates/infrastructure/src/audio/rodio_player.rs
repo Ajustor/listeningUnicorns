@@ -1,6 +1,7 @@
+use crate::remote::stream_cache::StreamCache;
 use application::ports::audio_port::AudioPort;
 use domain::errors::DomainError;
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink};
+use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -59,6 +60,8 @@ pub struct RodioPlayer {
     volume: Arc<Mutex<f32>>,
     idle_since: Mutex<Option<Instant>>,
     watch: Mutex<StallWatch>,
+    /// Files still downloading are read through it, waiting for their bytes.
+    stream_cache: Option<Arc<StreamCache>>,
 }
 
 impl RodioPlayer {
@@ -73,8 +76,30 @@ impl RodioPlayer {
             volume: Arc::new(Mutex::new(0.8)),
             idle_since: Mutex::new(None),
             watch: Mutex::new(StallWatch::default()),
+            stream_cache: None,
         };
         Ok((player, stream))
+    }
+
+    /// Plays files the cache is still downloading without stopping at their
+    /// provisional end.
+    pub fn with_stream_cache(mut self, cache: Arc<StreamCache>) -> Self {
+        self.stream_cache = Some(cache);
+        self
+    }
+
+    /// Decoder for `path`: through the stream cache while it downloads, else the file.
+    fn decode(&self, path: &Path) -> Result<Box<dyn Source<Item = i16> + Send>, DomainError> {
+        let growing = self.stream_cache.as_ref().and_then(|c| c.open_reader(path));
+        if let Some(reader) = growing {
+            let source = Decoder::new(BufReader::new(reader))
+                .map_err(|e| DomainError::Audio(e.to_string()))?;
+            return Ok(Box::new(source));
+        }
+        let file = File::open(path).map_err(|e| DomainError::Io(e.to_string()))?;
+        let source =
+            Decoder::new(BufReader::new(file)).map_err(|e| DomainError::Audio(e.to_string()))?;
+        Ok(Box::new(source))
     }
 
     /// Opens a new output stream in place of the current one. The old one is
@@ -105,9 +130,7 @@ impl RodioPlayer {
 
     /// New sink for `path` at `start`, paused or not, on the current output.
     fn open_sink(&self, path: &Path, start: Duration, paused: bool) -> Result<(), DomainError> {
-        let file = File::open(path).map_err(|e| DomainError::Io(e.to_string()))?;
-        let source =
-            Decoder::new(BufReader::new(file)).map_err(|e| DomainError::Audio(e.to_string()))?;
+        let source = self.decode(path)?;
 
         let sink = Sink::try_new(&self.stream_handle.lock().unwrap())
             .map_err(|e| DomainError::Audio(e.to_string()))?;
