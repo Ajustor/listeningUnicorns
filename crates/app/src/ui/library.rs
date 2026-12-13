@@ -723,7 +723,14 @@ fn folder_albums_page(s: &App, p: &Palette, pad: f32, width: f32) -> El {
         return page.child(library_empty(s, p));
     }
     let loose = loose_tracks(s, 0);
-    if folders.is_empty() && loose.is_empty() {
+    // The servers' albums with nothing on the device, after the folders.
+    let remote_albums: Vec<usize> = s
+        .filtered_albums()
+        .into_iter()
+        .filter(|&a| !s.albums[a].has_local)
+        .collect();
+    page = page.children(filter_bar(s, "albums", p, pad));
+    if folders.is_empty() && loose.is_empty() && remote_albums.is_empty() {
         return page.child(empty(
             "no-match",
             &icons::SEARCH,
@@ -740,6 +747,16 @@ fn folder_albums_page(s: &App, p: &Palette, pad: f32, width: f32) -> El {
         pad,
         width,
     ));
+    if !remote_albums.is_empty() {
+        page = page.child(album_grid(
+            s,
+            "remote-album-grid",
+            &remote_albums,
+            p,
+            pad,
+            width,
+        ));
+    }
     if !loose.is_empty() {
         page = page
             .child(section_title("loose-title", "Hors album", p, pad))
@@ -969,8 +986,8 @@ fn album_page(s: &App, a: usize, p: &Palette, pad: f32, wide: bool) -> El {
     let download = al
         .tracks
         .iter()
-        .find_map(|&t| s.remote_track(t))
-        .and_then(|r| Some((r.r#ref.source.clone(), r.album_id.clone()?)));
+        .filter_map(|&t| s.remote_track(t))
+        .find_map(|r| Some((r.r#ref.source.clone(), r.album_id.clone()?)));
     let mut info = format!(
         "{} · {}",
         plural(list.len(), "titre", "titres"),

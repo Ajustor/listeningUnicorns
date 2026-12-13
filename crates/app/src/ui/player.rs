@@ -327,6 +327,10 @@ pub fn mini(s: &App, cx: &mut Cx<App>, p: &Palette) -> El {
                         .truncate(),
                 )
                 .child(match super::cast::target(s) {
+                    _ if s.player.loading => text("Chargement…")
+                        .font(font::SMALL)
+                        .color(p.dim)
+                        .truncate(),
                     Some(on) => text(on).font(font::SMALL).color(p.accent).truncate(),
                     None => text(tr.artist.clone())
                         .font(font::SMALL)

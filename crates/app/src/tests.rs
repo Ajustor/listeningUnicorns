@@ -2774,6 +2774,46 @@ mod remote {
     }
 
     #[test]
+    fn default_sort_albums_page_shows_remote_albums_and_pills() {
+        use crate::state::{LibraryFilter, Sort};
+        let (mut s, _fake, id, _root) = setup();
+        synced(&mut s, &id);
+        assert_eq!(s.sort, Sort::Folders, "the default sort");
+        let reflux = album_index(&s, "Reflux");
+        let card = format!("album-{}", s.albums[reflux].key);
+        s.go(View::Albums);
+        let mut rt = browser(s, (1120.0, 1800.0));
+        settle(&mut rt);
+        assert!(rt.find("albums/filter/all").is_some());
+        assert!(rt.find(&card).is_some());
+        assert!(rt.find(&format!("album/{reflux}/cloud")).is_some());
+        tap(&mut rt, "albums/filter/local");
+        assert_eq!(rt.state.library_filter, LibraryFilter::Local);
+        assert!(rt.find(&card).is_none());
+        tap(&mut rt, "albums/filter/all");
+        rt.state.online = false;
+        settle(&mut rt);
+        assert!((opacity_of(&rt, &card) - 0.5).abs() < 0.01);
+        tap(&mut rt, &card);
+        assert_eq!(rt.state.view, View::Album(reflux));
+    }
+
+    #[test]
+    fn mini_player_shows_chargement() {
+        let (mut s, _fake, id, _root) = setup();
+        synced(&mut s, &id);
+        let t = index_of(&s, "Sel");
+        s.player.current = Some(s.tracks[t].id.clone());
+        let mut rt = browser(s, (390.0, 844.0));
+        settle(&mut rt);
+        assert!(rt.find("mini").is_some());
+        assert!(!on_screen(&rt, "Chargement…"));
+        rt.state.player.loading = true;
+        settle(&mut rt);
+        assert!(on_screen(&rt, "Chargement…"));
+    }
+
+    #[test]
     fn loading_shows_chargement() {
         let (mut rt, _id, _fake) = library_rt(View::Albums);
         let t = index_of(&rt.state, "Sel");
