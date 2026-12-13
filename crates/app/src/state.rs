@@ -3438,21 +3438,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-pub fn normalize(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'à' | 'á' | 'â' | 'ä' | 'ã' | 'å' | 'À' | 'Á' | 'Â' | 'Ä' => 'a',
-            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
-            'î' | 'ï' | 'í' | 'ì' | 'Î' | 'Ï' => 'i',
-            'ô' | 'ö' | 'ó' | 'ò' | 'õ' | 'Ô' | 'Ö' => 'o',
-            'ù' | 'û' | 'ü' | 'ú' | 'Ù' | 'Û' | 'Ü' => 'u',
-            'ç' | 'Ç' => 'c',
-            'ñ' | 'Ñ' => 'n',
-            c => c,
-        })
-        .flat_map(char::to_lowercase)
-        .collect()
-}
+pub use application::catalog::normalize;
 
 pub fn fmt_time(sec: f64) -> String {
     let s = if sec.is_finite() && sec > 0.0 {

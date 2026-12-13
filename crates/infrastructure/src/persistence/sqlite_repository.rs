@@ -69,6 +69,7 @@ impl SqliteTrackRepository {
             track_number: row.get(6)?,
             year: row.get(7)?,
             genre: row.get(8)?,
+            remote: None,
         })
     }
 }

@@ -24,6 +24,8 @@ pub struct PlayerState {
     pub volume: f32,
     pub shuffle: bool,
     pub repeat: RepeatMode,
+    /// Un titre distant est en cours de chargement.
+    pub loading: bool,
 }
 
 impl Default for PlayerState {
@@ -36,6 +38,7 @@ impl Default for PlayerState {
             volume: 0.8,
             shuffle: false,
             repeat: RepeatMode::None,
+            loading: false,
         }
     }
 }

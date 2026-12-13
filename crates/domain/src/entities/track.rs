@@ -1,3 +1,4 @@
+use crate::entities::source::RemoteRef;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -14,10 +15,12 @@ impl TrackId {
     /// Stable identifier derived from the file path: rescanning the same
     /// library yields the same ids, so tracks are never duplicated.
     pub fn from_path(path: &std::path::Path) -> Self {
-        Self(Uuid::new_v5(
-            &Uuid::NAMESPACE_URL,
-            path.to_string_lossy().as_bytes(),
-        ))
+        Self::from_name(&path.to_string_lossy())
+    }
+
+    /// Identifiant stable (UUID v5, `NAMESPACE_URL`) dérivé d'un nom quelconque.
+    pub fn from_name(name: &str) -> Self {
+        Self(Uuid::new_v5(&Uuid::NAMESPACE_URL, name.as_bytes()))
     }
 }
 
@@ -44,6 +47,9 @@ pub struct Track {
     pub track_number: Option<u32>,
     pub year: Option<u32>,
     pub genre: Option<String>,
+    /// Titre porté par un serveur : `path` est alors vide et la lecture passe par la source.
+    #[serde(default)]
+    pub remote: Option<RemoteRef>,
 }
 
 impl Track {
@@ -63,6 +69,7 @@ impl Track {
             track_number: None,
             year: None,
             genre: None,
+            remote: None,
         }
     }
 
