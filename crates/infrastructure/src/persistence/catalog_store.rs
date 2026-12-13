@@ -16,6 +16,7 @@ pub struct Catalog {
     pub tracks: Vec<RemoteTrack>,
 }
 
+#[derive(Clone)]
 pub struct CatalogStore {
     dir: PathBuf,
 }

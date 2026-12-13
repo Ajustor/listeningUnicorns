@@ -283,6 +283,7 @@ fn with_session<R>(f: impl FnOnce(&mut Session, &mut PlayerUseCase) -> R) -> R {
     let out = f(session, &mut player);
     let fx = session.sync(&*player);
     let track = player.get_state().current_track_id.clone();
+    let remote = player.current_track().is_some_and(|t| t.remote.is_some());
     drop(player);
     // Taken before the session is released so two threads publish in the order
     // their effects were computed. Order: SESSION, then PUBLISH.
@@ -293,7 +294,7 @@ fn with_session<R>(f: impl FnOnce(&mut Session, &mut PlayerUseCase) -> R) -> R {
             Effect::RequestFocus => platform::request_audio_focus(),
             Effect::AbandonFocus => platform::abandon_audio_focus(),
             Effect::Show(mut now) => {
-                now.cover = cover_of(track.as_ref());
+                now.cover = cover_of(track.as_ref(), remote);
                 platform::show_playback(&now);
             }
             Effect::Hide => platform::hide_playback(),
@@ -305,11 +306,16 @@ fn with_session<R>(f: impl FnOnce(&mut Session, &mut PlayerUseCase) -> R) -> R {
 /// The track whose picture is cached, and that picture.
 static COVER: Mutex<Option<(TrackId, Option<Vec<u8>>)>> = Mutex::new(None);
 
+/// Whether the media notification shows a cover: only on Android, elsewhere
+/// `show_playback` does nothing.
+pub const SHOWS_COVER: bool = cfg!(target_os = "android");
+
 /// The embedded picture of the track, looked up only when the track changes.
-/// Called with no lock held.
-fn cover_of(track: Option<&TrackId>) -> Option<Vec<u8>> {
-    // Only Android shows a cover; elsewhere `show_playback` does nothing.
-    if !cfg!(target_os = "android") {
+/// A server's title has no file: its cover comes from the server through
+/// `set_cover`, and nothing is kept for it until then. Called with no lock
+/// held.
+fn cover_of(track: Option<&TrackId>, remote: bool) -> Option<Vec<u8>> {
+    if !SHOWS_COVER {
         return None;
     }
     let id = track?;
@@ -317,6 +323,9 @@ fn cover_of(track: Option<&TrackId>) -> Option<Vec<u8>> {
         && cached == id
     {
         return cover.clone();
+    }
+    if remote {
+        return None;
     }
     let cover = services()
         .library
@@ -326,6 +335,26 @@ fn cover_of(track: Option<&TrackId>) -> Option<Vec<u8>> {
         .map(|a| a.data);
     *COVER.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.clone(), cover.clone()));
     cover
+}
+
+/// The cover of a server's title, fetched by the UI: kept for the track and
+/// shown again if it is still the current one.
+pub fn set_cover(id: TrackId, cover: Option<Vec<u8>>) {
+    *COVER.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.clone(), cover));
+    with_session(|s, p| {
+        if p.get_state().current_track_id.as_ref() == Some(&id) {
+            s.republish = true;
+        }
+    });
+}
+
+/// What is kept for `id`: `Some(cover)` once looked up.
+#[cfg(test)]
+pub fn cached_cover(id: &TrackId) -> Option<Option<Vec<u8>>> {
+    match COVER.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some((cached, cover)) if cached == id => Some(cover.clone()),
+        _ => None,
+    }
 }
 
 /// The user played, paused, skipped…: follow the new state right away.

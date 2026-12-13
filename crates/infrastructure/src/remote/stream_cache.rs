@@ -18,6 +18,7 @@ use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -186,6 +187,8 @@ pub struct StreamCache {
     state: Mutex<State>,
     /// Notifiée (avec `state`) quand un téléchargement se termine.
     settled: Condvar,
+    /// Octets reçus des serveurs depuis le lancement : le réseau répond.
+    network_bytes: AtomicU64,
 }
 
 impl StreamCache {
@@ -229,6 +232,7 @@ impl StreamCache {
             clients: Mutex::new(HashMap::new()),
             state: Mutex::new(State::default()),
             settled: Condvar::new(),
+            network_bytes: AtomicU64::new(0),
         })
     }
 
@@ -305,6 +309,11 @@ impl StreamCache {
             let p = d.lock();
             p.status == Status::Running && p.path == path
         })
+    }
+
+    /// Octets reçus des serveurs depuis le lancement, tous titres confondus.
+    pub fn network_bytes(&self) -> u64 {
+        self.network_bytes.load(Ordering::Relaxed)
     }
 
     /// Part (0 à 1) du fichier `path` déjà reçue pendant son téléchargement, 0 si sa
@@ -541,6 +550,7 @@ impl StreamCache {
                 return Outcome::Stopped;
             }
             p.received += n as u64;
+            self.network_bytes.fetch_add(n as u64, Ordering::Relaxed);
             *retries = 0;
             d.changed.notify_all();
         }
@@ -1319,6 +1329,21 @@ mod tests {
         let path = media_path(dir.path(), &b);
         assert_eq!(cache.resolve(&b), Resolved::Ready(path.clone()));
         assert_eq!(std::fs::read(&path).unwrap(), data);
+    }
+
+    #[test]
+    fn network_bytes_counts_every_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = SourceId::new();
+        let (fake, _opens) = Fake::new(&[("a", bytes(10 * KIB, 1)), ("b", bytes(3 * KIB, 2))], &[]);
+        let cache = fast(dir.path(), u64::MAX);
+        cache.set_client(src.clone(), fake);
+        assert_eq!(cache.network_bytes(), 0);
+        cache.resolve(&track(&src, "a"));
+        cache.wait_idle();
+        cache.resolve(&track(&src, "b"));
+        cache.wait_idle();
+        assert_eq!(cache.network_bytes(), 13 * KIB as u64);
     }
 
     #[test]

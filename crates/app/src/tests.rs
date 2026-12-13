@@ -1370,6 +1370,8 @@ mod remote {
         skips: std::sync::Mutex<Vec<std::collections::HashSet<RemoteRef>>>,
         /// Streams send nothing while set.
         hold_stream: Arc<AtomicBool>,
+        /// Covers are served (`cover:<id>`) while set.
+        covers: AtomicBool,
     }
 
     impl FakeSource {
@@ -1385,6 +1387,7 @@ mod remote {
                 whole: AtomicBool::new(false),
                 skips: std::sync::Mutex::new(Vec::new()),
                 hold_stream: Arc::new(AtomicBool::new(false)),
+                covers: AtomicBool::new(false),
             })
         }
 
@@ -1504,7 +1507,10 @@ mod remote {
             })
         }
 
-        fn cover(&self, _cover: &str, _size: u32) -> Result<Vec<u8>, SourceError> {
+        fn cover(&self, cover: &str, _size: u32) -> Result<Vec<u8>, SourceError> {
+            if self.covers.load(SeqCst) {
+                return Ok(format!("cover:{cover}").into_bytes());
+            }
             Err(SourceError::NotFound)
         }
 
@@ -1534,6 +1540,7 @@ mod remote {
             let mut all = self.tracks_of("al1");
             let mut houle = self.track("t4", "Houle", "Marées", 4);
             houle.album_id = Some("al1".into());
+            houle.cover = Some("cv-t4".into());
             all.push(houle);
             all.extend(self.tracks_of("al2"));
             Ok(all)
@@ -2567,6 +2574,121 @@ mod remote {
             s.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
         );
         assert!(s.cast_waiting.is_none());
+    }
+
+    /// Puts the player's output on a silent stand-in for a cast device until
+    /// dropped.
+    struct FakeCast;
+
+    impl FakeCast {
+        fn start() -> FakeCast {
+            let audio = &crate::state::services().audio;
+            audio.set_output(Arc::new(crate::null_audio::NullAudio));
+            assert!(audio.is_remote());
+            FakeCast
+        }
+    }
+
+    impl Drop for FakeCast {
+        fn drop(&mut self) {
+            let audio = &crate::state::services().audio;
+            audio.set_output(audio.local());
+        }
+    }
+
+    fn player_state() -> (Option<domain::entities::track::TrackId>, usize) {
+        let p = crate::state::services().player.lock().unwrap();
+        (
+            p.get_state().current_track_id.clone(),
+            p.queue().tracks().len(),
+        )
+    }
+
+    #[test]
+    fn remote_tracks_are_refused_while_casting() {
+        let (mut s, _fake, id, _root) = setup();
+        synced(&mut s, &id);
+        let (sel, houle) = (index_of(&s, "Sel"), index_of(&s, "Houle"));
+        let _cast = FakeCast::start();
+        let before = player_state();
+        let refused = |s: &App| {
+            s.toasts
+                .iter()
+                .filter(|t| t.text == "Cast des titres en streaming : bientôt")
+                .count()
+        };
+
+        s.play_list(&[sel, houle], 0);
+        assert_eq!(refused(&s), 1);
+        assert_eq!(player_state(), before, "nothing starts");
+
+        s.enqueue(&[sel, houle]);
+        assert_eq!(refused(&s), 2);
+        assert_eq!(player_state(), before, "nothing is added");
+        assert!(!s.toasts.iter().any(|t| t.text.contains("ajouté")));
+    }
+
+    #[test]
+    fn remote_track_cover_reaches_the_notification() {
+        let (mut s, fake, id, _root) = setup();
+        synced(&mut s, &id);
+        fake.covers.store(true, SeqCst);
+        let houle = index_of(&s, "Houle");
+        let houle_id = s.tracks[houle].id.clone();
+        // Nothing is known yet: no cover, and none is kept for the track.
+        assert_eq!(crate::session::cached_cover(&houle_id), None);
+        s.play_list(&[houle], 0);
+        wait_for(&mut s, |_| {
+            crate::session::cached_cover(&houle_id) == Some(Some(b"cover:cv-t4".to_vec()))
+        });
+        crate::state::services()
+            .player
+            .lock()
+            .unwrap()
+            .stop()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_network_failure_puts_the_library_offline() {
+        let (mut s, _fake, _id, _root) = setup();
+        assert!(s.online);
+        s.on_playback_error("Sel : lecture impossible (aucune sortie)".into());
+        assert!(s.online, "not a network failure");
+        s.on_playback_error("Houle : lecture impossible (réseau)".into());
+        assert!(!s.online);
+        assert!(
+            s.toasts
+                .iter()
+                .any(|t| t.text == "Houle : lecture impossible (réseau)")
+        );
+        // Bytes from a server: back online.
+        s.on_stream_bytes(0);
+        assert!(!s.online, "nothing new received");
+        s.on_stream_bytes(4096);
+        assert!(s.online);
+    }
+
+    #[test]
+    fn deleted_source_keeps_no_catalog_file_after_its_sync() {
+        let (mut s, fake, id, _root) = setup();
+        let file = s
+            .config_dir
+            .clone()
+            .unwrap()
+            .join(format!("catalog-{}.json", id.0.hyphenated()));
+        synced(&mut s, &id);
+        assert!(file.exists(), "saved by the sync");
+        fake.hold_browse.store(true, SeqCst);
+        s.sync_catalog(&id);
+        s.ask_delete_source(&id);
+        fake.hold_browse.store(false, SeqCst);
+        // Written by the sync thread (now), or never (before): then gone.
+        let end = Instant::now() + Duration::from_secs(1);
+        while !file.exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        wait_for(&mut s, |_| !file.exists());
     }
 
     #[test]

@@ -747,6 +747,8 @@ enum CoverFor {
     Page(String),
     /// An album of the library that has no file on the device.
     Album(usize),
+    /// The media notification, for this server's title (see `session::set_cover`).
+    Session(TrackId),
 }
 
 /// A cover to fetch: where it goes, the client to ask and the server's cover id.
@@ -875,8 +877,11 @@ pub(crate) enum Msg {
     CatalogLoaded(SourceId, Catalog),
     /// Every saved catalog was read: the launch syncs may start.
     CatalogsReady,
-    /// The answer of a sync of a server's catalog.
-    CatalogSynced(SourceId, Result<Catalog, SourceError>),
+    /// The answer of a sync of a server's catalog, and why it could not be
+    /// saved on the device, if so.
+    CatalogSynced(SourceId, Result<Catalog, SourceError>, Option<String>),
+    /// The cover of a server's title for the media notification.
+    SessionCover(TrackId, Option<Vec<u8>>),
 }
 
 // ── State ────────────────────────────────────────────────────────────────────
@@ -959,6 +964,11 @@ pub struct App {
     /// Covers of the server pages, by `source/cover id`.
     remote_covers: HashMap<String, Cover>,
     remote_art_tx: Option<Sender<CoverRequest>>,
+    /// The server's title whose notification cover was asked for last.
+    session_cover: Option<TrackId>,
+    /// Bytes the streaming cache had received at the last look (see
+    /// `on_stream_bytes`).
+    stream_bytes: u64,
     /// Downloaded files the user is asked to confirm deleting.
     pending_remote_delete: Option<Vec<PathBuf>>,
     /// Where the downloads go (`platform::offline_root` when unset).
@@ -1002,7 +1012,7 @@ pub struct App {
     /// Devices listed without a hub (previews and tests).
     pub demo_devices: Vec<CastDevice>,
     /// The configuration folder, if there is one.
-    config_dir: Option<PathBuf>,
+    pub(crate) config_dir: Option<PathBuf>,
 
     /// The servers' catalogs, as last synced.
     pub catalogs: HashMap<SourceId, Catalog>,
@@ -1117,6 +1127,8 @@ impl App {
             remote_gen: 0,
             remote_covers: HashMap::new(),
             remote_art_tx: None,
+            session_cover: None,
+            stream_bytes: 0,
             pending_remote_delete: None,
             offline_dir: None,
             client_override: None,
@@ -1349,6 +1361,9 @@ impl App {
             self.toast("Hors connexion");
             return;
         }
+        if self.refused_while_casting(list) {
+            return;
+        }
         let ids: Vec<TrackId> = list.iter().map(|&i| self.tracks[i].id.clone()).collect();
         let res = services().player.lock().unwrap().play_queue(ids, index);
         self.after(res);
@@ -1364,6 +1379,9 @@ impl App {
             self.toast("Hors connexion");
             return;
         }
+        if self.refused_while_casting(list) {
+            return;
+        }
         let ids: Vec<TrackId> = list.iter().map(|&i| self.tracks[i].id.clone()).collect();
         let n = ids.len();
         let res = services().player.lock().unwrap().enqueue(ids);
@@ -1375,6 +1393,35 @@ impl App {
             });
         }
         self.after(res);
+    }
+
+    /// Titles of servers cannot be cast yet: while casting, a list holding
+    /// one is refused, with a toast.
+    fn refused_while_casting(&mut self, list: &[usize]) -> bool {
+        let refused = services().audio.is_remote() && list.iter().any(|&i| self.is_remote(i));
+        if refused {
+            self.toast("Cast des titres en streaming : bientôt");
+        }
+        refused
+    }
+
+    /// What the player could not play, shown once. A title of a server that
+    /// the network failed puts the library offline (its titles are greyed)
+    /// until a sync or a stream gets through again.
+    pub(crate) fn on_playback_error(&mut self, error: String) {
+        if error.ends_with("lecture impossible (réseau)") {
+            self.online = false;
+        }
+        self.toast(error);
+    }
+
+    /// `total`: bytes the streaming cache has received from the servers so
+    /// far. Any new byte means the network is back.
+    pub(crate) fn on_stream_bytes(&mut self, total: u64) {
+        if total > self.stream_bytes {
+            self.stream_bytes = total;
+            self.online = true;
+        }
     }
 
     pub fn shuffle_list(&mut self, list: &[usize]) {
@@ -2248,29 +2295,42 @@ impl App {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         let id = id.clone();
+        let store = self.catalog_store.clone();
         std::thread::spawn(move || {
             let result = client.catalog(&mut |_| {}).map(|tracks| Catalog {
                 synced_at: unix_now(),
                 tracks,
             });
-            let _ = tx.send(Msg::CatalogSynced(id, result));
+            // A big catalog is written here, not on the UI thread.
+            let unsaved = match (&result, &store) {
+                (Ok(catalog), Some(store)) => store.save(&id, catalog).err().map(|e| e.to_string()),
+                _ => None,
+            };
+            let _ = tx.send(Msg::CatalogSynced(id, result, unsaved));
             if let Some(w) = waker {
                 w();
             }
         });
     }
 
-    fn on_catalog_synced(&mut self, id: SourceId, result: Result<Catalog, SourceError>) {
+    fn on_catalog_synced(
+        &mut self,
+        id: SourceId,
+        result: Result<Catalog, SourceError>,
+        unsaved: Option<String>,
+    ) {
         self.syncing.remove(&id);
         let manual = self.manual_sync.remove(&id);
-        // Deleted meanwhile: nothing is kept.
+        // Deleted meanwhile: nothing is kept, not even what the sync saved.
         if !self.is_subsonic(&id) {
+            if let Some(store) = &self.catalog_store {
+                store.remove(&id);
+            }
             return;
         }
         match result {
             Ok(catalog) => {
-                if let Some(store) = &self.catalog_store
-                    && let Err(e) = store.save(&id, &catalog)
+                if let Some(e) = unsaved
                     && manual
                 {
                     self.toast(format!("Catalogue non enregistré : {e}"));
@@ -3591,7 +3651,31 @@ impl App {
     fn request_current_cover(&mut self) {
         if let Some(t) = self.current() {
             self.request_cover(self.album_of[t]);
+            if self.is_remote(t) {
+                self.request_session_cover(t);
+            }
         }
+    }
+
+    /// The media notification's cover of a server's title: fetched from the
+    /// server (it has no file), once per title becoming current.
+    fn request_session_cover(&mut self, track: usize) {
+        if !(session::SHOWS_COVER || cfg!(test)) {
+            return;
+        }
+        let id = self.tracks[track].id.clone();
+        if self.session_cover.as_ref() == Some(&id) {
+            return;
+        }
+        let Some(cover) = self.remote_track(track).and_then(|t| t.cover.clone()) else {
+            return;
+        };
+        let source = self.tracks[track].remote.as_ref().map(|r| r.source.clone());
+        let Some(client) = source.and_then(|s| self.client(&s)) else {
+            return;
+        };
+        self.session_cover = Some(id.clone());
+        self.remote_art_sender().send((CoverFor::Session(id), client, cover)).ok();
     }
 }
 
@@ -3614,6 +3698,7 @@ fn spawn_remote_art_worker(tx: Sender<Msg>, waker: Option<Waker>) -> Sender<Cove
             let msg = match target {
                 CoverFor::Page(key) => Msg::RemoteCover(key, art),
                 CoverFor::Album(album) => Msg::Artwork(album, art),
+                CoverFor::Session(id) => Msg::SessionCover(id, art),
             };
             if tx.send(msg).is_err() {
                 break;
@@ -3819,7 +3904,11 @@ fn drain_messages(s: &mut App) -> bool {
                     s.sync_catalog(&id);
                 }
             }
-            Msg::CatalogSynced(id, result) => s.on_catalog_synced(id, result),
+            Msg::CatalogSynced(id, result, unsaved) => s.on_catalog_synced(id, result, unsaved),
+            Msg::SessionCover(id, cover) => {
+                session::set_cover(id, cover);
+                redraw = false;
+            }
         }
         changed |= redraw;
     }
@@ -3954,8 +4043,9 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         p.take_error()
     };
     // What failed here, or on the playback thread meanwhile.
+    s.on_stream_bytes(services().stream_cache.network_bytes());
     for e in session::take_errors().into_iter().chain(error) {
-        s.toast(e);
+        s.on_playback_error(e);
         changed = true;
     }
     let snap = PlayerSnap::read().shown(session::ducked());
