@@ -1,9 +1,11 @@
 use crate::ports::audio_port::AudioPort;
+use crate::ports::media_resolver_port::{MediaResolver, Resolved};
 use domain::entities::player_state::{PlaybackStatus, PlayerState, RepeatMode};
 use domain::entities::queue::Queue;
 use domain::entities::track::{Track, TrackId};
 use domain::errors::DomainError;
 use domain::repositories::track_repository::TrackRepository;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -17,6 +19,16 @@ pub struct PlayerUseCase {
     /// What was current before the cast tracks: track, position, duration
     /// and status, given back when the cast ends.
     before_external: Option<(TrackId, Duration, Duration, PlaybackStatus)>,
+    /// Gives the file of a remote track (none: remote tracks cannot play).
+    resolver: Option<Arc<dyn MediaResolver>>,
+    /// Whether the resolver was ever told about a remote track: until then a
+    /// local-only queue never calls it.
+    streamed: bool,
+    /// Last track that could not be played, for the UI to show once.
+    error: Option<String>,
+    /// Tracks skipped in a row because they failed: stops a queue where
+    /// nothing plays from looping.
+    failures: usize,
 }
 
 impl PlayerUseCase {
@@ -29,7 +41,20 @@ impl PlayerUseCase {
             state,
             external: None,
             before_external: None,
+            resolver: None,
+            streamed: false,
+            error: None,
+            failures: 0,
         }
+    }
+
+    pub fn set_resolver(&mut self, r: Arc<dyn MediaResolver>) {
+        self.resolver = Some(r);
+    }
+
+    /// The last track that could not be played, once.
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
     }
 
     pub fn play_track(&mut self, id: &TrackId) -> Result<(), DomainError> {
@@ -41,24 +66,109 @@ impl PlayerUseCase {
             .ok_or_else(|| DomainError::NotFound(id.to_string()))?;
 
         self.announce_next(Some(id), true);
+        if track.remote.is_some() {
+            return self.play_remote(track);
+        }
+        if self.streamed {
+            // Nothing remote plays any more: the resolver drops its download.
+            if let Some(r) = &self.resolver {
+                r.resolve(&track);
+            }
+        }
         self.audio.play(&track.path, Duration::ZERO)?;
+        self.failures = 0;
         self.external = None;
         self.before_external = None;
         self.state.current_track_id = Some(id.clone());
         self.state.status = PlaybackStatus::Playing;
+        self.state.loading = false;
         self.state.duration = track.duration.unwrap_or(Duration::ZERO);
         self.state.position = Duration::ZERO;
         Ok(())
     }
 
+    /// Where a remote track stands with the resolver.
+    fn resolve(&mut self, track: &Track) -> Resolved {
+        match &self.resolver {
+            Some(r) => {
+                self.streamed = true;
+                r.resolve(track)
+            }
+            None => Resolved::Failed(format!("{} : lecture impossible (réseau)", track.title)),
+        }
+    }
+
+    /// A remote track becomes current: it plays if its file is ready, else it
+    /// loads (playing, at 0) until a `tick` finds it ready.
+    fn play_remote(&mut self, track: Track) -> Result<(), DomainError> {
+        let resolved = self.resolve(&track);
+        if let Resolved::Pending = resolved {
+            // Whatever played before must not go on while this one loads.
+            self.audio.stop()?;
+        }
+        self.external = None;
+        self.before_external = None;
+        self.state.current_track_id = Some(track.id.clone());
+        self.state.status = PlaybackStatus::Playing;
+        self.state.duration = track.duration.unwrap_or(Duration::ZERO);
+        self.state.position = Duration::ZERO;
+        self.state.loading = true;
+        self.settle(resolved)
+    }
+
+    /// Acts on what the resolver said of the current (loading) track.
+    fn settle(&mut self, resolved: Resolved) -> Result<(), DomainError> {
+        match resolved {
+            Resolved::Pending => Ok(()),
+            Resolved::Ready(path) => self.start_loaded(&path),
+            Resolved::Failed(m) => self.skip_failed(m),
+        }
+    }
+
+    /// The loading track's file is ready: it plays from the start.
+    fn start_loaded(&mut self, path: &Path) -> Result<(), DomainError> {
+        self.state.loading = false;
+        self.state.position = Duration::ZERO;
+        if self.audio.play(path, Duration::ZERO).is_err() {
+            // A file cut short by the network is the likely cause.
+            let title = self.current_track().map(|t| t.title).unwrap_or_default();
+            return self.skip_failed(format!("{title} : lecture impossible (réseau)"));
+        }
+        self.failures = 0;
+        Ok(())
+    }
+
+    /// The current track cannot be played: the error is kept for the UI and
+    /// the queue moves on, as at the end of a track. When nothing in the queue
+    /// plays (or it repeats this very track), playback stops.
+    fn skip_failed(&mut self, message: String) -> Result<(), DomainError> {
+        self.error = Some(message);
+        self.state.loading = false;
+        self.failures += 1;
+        if self.state.repeat == RepeatMode::One || self.failures >= self.queue.len().max(1) {
+            self.failures = 0;
+            self.audio.stop()?;
+            self.state.status = PlaybackStatus::Stopped;
+            self.state.position = Duration::ZERO;
+            return Ok(());
+        }
+        self.handle_finished()
+    }
+
     pub fn toggle_play_pause(&mut self) -> Result<(), DomainError> {
         match self.state.status {
+            // While loading nothing is on the output: only the state changes,
+            // and a `tick` starts the track once playing again.
             PlaybackStatus::Playing => {
-                self.audio.pause()?;
+                if !self.state.loading {
+                    self.audio.pause()?;
+                }
                 self.state.status = PlaybackStatus::Paused;
             }
             PlaybackStatus::Paused => {
-                self.audio.resume()?;
+                if !self.state.loading {
+                    self.audio.resume()?;
+                }
                 self.state.status = PlaybackStatus::Playing;
             }
             PlaybackStatus::Stopped => {
@@ -76,6 +186,8 @@ impl PlayerUseCase {
         self.audio.stop()?;
         self.external = None;
         self.before_external = None;
+        self.failures = 0;
+        self.state.loading = false;
         self.state.status = PlaybackStatus::Stopped;
         self.state.current_track_id = None;
         self.state.position = Duration::ZERO;
@@ -134,19 +246,31 @@ impl PlayerUseCase {
     /// or playing), so it can chain it. Nothing follows a track that is not
     /// the queue's current one. `before_play`: a `play` of `playing` comes
     /// right after, the output may keep the news for it.
-    fn announce_next(&self, playing: Option<&TrackId>, before_play: bool) {
+    /// A remote next track has no file to chain: the resolver fetches it.
+    fn announce_next(&mut self, playing: Option<&TrackId>, before_play: bool) {
         let next = match (playing, self.queue.current()) {
             (Some(p), Some(c)) if p == c => self.queue.peek_next(self.state.repeat),
             _ => None,
         };
-        let path = next.and_then(|id| {
+        let next = next.and_then(|id| {
             let repo = self.repository.read().unwrap();
-            repo.find_by_id(id).ok().flatten().map(|t| t.path)
+            repo.find_by_id(id).ok().flatten()
         });
+        let remote = next.as_ref().filter(|t| t.remote.is_some());
+        let path: Option<PathBuf> = match &next {
+            Some(t) if t.remote.is_none() => Some(t.path.clone()),
+            _ => None,
+        };
         if before_play {
             self.audio.set_next_before_play(path.as_deref());
         } else {
             self.audio.set_next(path.as_deref());
+        }
+        if let Some(r) = &self.resolver {
+            if remote.is_some() || self.streamed {
+                r.prefetch(remote);
+                self.streamed = true;
+            }
         }
     }
 
@@ -163,6 +287,7 @@ impl PlayerUseCase {
     }
 
     pub fn play_queue_at(&mut self, index: usize) -> Result<(), DomainError> {
+        self.failures = 0;
         if self.queue.is_shuffled() {
             self.queue.unshuffle();
         }
@@ -173,6 +298,25 @@ impl PlayerUseCase {
         if let Some(id) = self.queue.current().cloned() {
             self.play_track(&id)?;
         }
+        Ok(())
+    }
+
+    /// Add tracks to the queue, in order, without cutting playback (after the
+    /// current track when shuffled). When nothing plays, the first one starts.
+    pub fn enqueue(&mut self, ids: Vec<TrackId>) -> Result<(), DomainError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let idle = self.state.status == PlaybackStatus::Stopped
+            && self.state.current_track_id.is_none();
+        if idle {
+            // Last of the original order: `play_queue_at` counts from there.
+            let at = self.queue.len();
+            self.queue.append(ids);
+            return self.play_queue_at(at);
+        }
+        self.queue.append(ids);
+        self.announce_next(self.state.current_track_id.clone().as_ref(), false);
         Ok(())
     }
 
@@ -191,6 +335,17 @@ impl PlayerUseCase {
 
     /// Sync position from audio engine and handle end-of-track.
     pub fn tick(&mut self) {
+        if self.state.status == PlaybackStatus::Playing && self.state.loading {
+            // Still loading: asked again until its file is ready (or failed).
+            if let Some(track) = self.current_track() {
+                let resolved = self.resolve(&track);
+                if let Resolved::Ready(_) = resolved {
+                    self.announce_next(Some(&track.id), true);
+                }
+                let _ = self.settle(resolved);
+            }
+            return;
+        }
         if self.state.status == PlaybackStatus::Playing {
             self.audio.heal();
             self.state.position = self.audio.position();
@@ -246,6 +401,7 @@ impl PlayerUseCase {
     ) -> Result<(), DomainError> {
         self.audio.set_next_before_play(None);
         self.audio.play(&track.path, start)?;
+        self.state.loading = false;
         if !playing {
             self.audio.pause()?;
         }
@@ -270,6 +426,10 @@ impl PlayerUseCase {
     /// The output was paused or resumed from elsewhere (the device cast
     /// to): the state follows it, without sending it any command.
     pub fn follow_output(&mut self) {
+        if self.state.loading {
+            // Nothing on the output yet: it has nothing to say.
+            return;
+        }
         match self.state.status {
             PlaybackStatus::Playing if self.audio.is_paused() => {
                 self.state.status = PlaybackStatus::Paused;
@@ -306,8 +466,17 @@ impl PlayerUseCase {
         let Some(track) = self.current_track() else {
             return;
         };
+        let path = if track.remote.is_some() {
+            match self.resolve(&track) {
+                Resolved::Ready(p) => p,
+                // Not on the device any more: left stopped, play loads it again.
+                _ => return,
+            }
+        } else {
+            track.path.clone()
+        };
         self.announce_next(Some(&track.id), true);
-        let loaded = self.audio.play(&track.path, position);
+        let loaded = self.audio.play(&path, position);
         if loaded.and_then(|()| self.audio.pause()).is_ok() {
             self.state.status = PlaybackStatus::Paused;
         }

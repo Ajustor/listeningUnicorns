@@ -25,7 +25,10 @@ struct FakeAudio {
 
 impl AudioPort for FakeAudio {
     fn play(&self, path: &Path, start: Duration) -> Result<(), DomainError> {
-        self.calls.lock().unwrap().push(format!("play {}", path.display()));
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("play {}", path.display()));
         self.played.lock().unwrap().push(path.to_path_buf());
         self.starts.lock().unwrap().push(start);
         *self.finished.lock().unwrap() = false;
@@ -371,4 +374,266 @@ fn follow_volume_changes_state_only() {
     p.follow_volume(0.3);
     assert_eq!(p.get_state().volume, 0.3);
     assert!(audio.volumes.lock().unwrap().is_empty());
+}
+
+// --- Remote tracks, loading and enqueue ---
+
+use application::ports::media_resolver_port::{MediaResolver, Resolved};
+use domain::entities::source::{RemoteRef, SourceId};
+
+/// Answers scripted by track title (`Pending` by default); records every call.
+#[derive(Default)]
+struct FakeResolver {
+    answers: Mutex<HashMap<String, Resolved>>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl FakeResolver {
+    fn answer(&self, title: &str, r: Resolved) {
+        self.answers.lock().unwrap().insert(title.to_string(), r);
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl MediaResolver for FakeResolver {
+    fn resolve(&self, track: &Track) -> Resolved {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("resolve {}", track.title));
+        self.answers
+            .lock()
+            .unwrap()
+            .get(&track.title)
+            .cloned()
+            .unwrap_or(Resolved::Pending)
+    }
+    fn prefetch(&self, next: Option<&Track>) {
+        let what = next.map_or("none", |t| t.title.as_str());
+        self.calls.lock().unwrap().push(format!("prefetch {what}"));
+    }
+}
+
+/// One track per entry: `true` is remote (titled `r<i>`, no local file),
+/// `false` local (`t<i>` at `/m/<i>.mp3`).
+fn setup_mixed(
+    remote: &[bool],
+) -> (
+    PlayerUseCase,
+    Arc<FakeAudio>,
+    Arc<FakeResolver>,
+    Vec<TrackId>,
+) {
+    let mut repo = Repo::default();
+    let ids = remote
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| {
+            let t = if r {
+                let mut t = Track::new(format!("r{i}"), "a", "b", PathBuf::new());
+                t.id = TrackId::new();
+                t.remote = Some(RemoteRef {
+                    source: SourceId::new(),
+                    item: format!("item{i}"),
+                });
+                t
+            } else {
+                Track::new(
+                    format!("t{i}"),
+                    "a",
+                    "b",
+                    PathBuf::from(format!("/m/{i}.mp3")),
+                )
+            };
+            let id = t.id.clone();
+            repo.save(t).unwrap();
+            id
+        })
+        .collect();
+    let audio = Arc::new(FakeAudio::default());
+    let resolver = Arc::new(FakeResolver::default());
+    let repo: Arc<RwLock<dyn TrackRepository>> = Arc::new(RwLock::new(repo));
+    let mut p = PlayerUseCase::new(audio.clone(), repo);
+    p.set_resolver(resolver.clone());
+    (p, audio, resolver, ids)
+}
+
+fn played(a: &FakeAudio) -> Vec<PathBuf> {
+    a.played.lock().unwrap().clone()
+}
+
+#[test]
+fn remote_track_loads_then_plays_on_tick() {
+    let (mut p, audio, resolver, ids) = setup_mixed(&[true]);
+    p.play_queue(ids.clone(), 0).unwrap();
+    let s = p.get_state();
+    assert_eq!(s.current_track_id.as_ref(), Some(&ids[0]));
+    assert_eq!(s.status, PlaybackStatus::Playing);
+    assert!(s.loading);
+    assert_eq!(s.position, Duration::ZERO);
+    assert!(played(&audio).is_empty(), "nothing to play yet");
+
+    p.tick();
+    assert!(p.get_state().loading);
+    assert!(played(&audio).is_empty());
+
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.tick();
+    assert!(!p.get_state().loading);
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert_eq!(played(&audio), [PathBuf::from("/cache/r0.mp3")]);
+    assert_eq!(
+        resolver
+            .calls()
+            .iter()
+            .filter(|c| *c == "resolve r0")
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn ready_remote_track_plays_at_once() {
+    let (mut p, audio, resolver, ids) = setup_mixed(&[true]);
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.play_queue(ids, 0).unwrap();
+    assert!(!p.get_state().loading);
+    assert_eq!(played(&audio), [PathBuf::from("/cache/r0.mp3")]);
+}
+
+#[test]
+fn failed_remote_track_skips_to_next_and_reports() {
+    let (mut p, audio, resolver, ids) = setup_mixed(&[true, true, false]);
+    resolver.answer(
+        "r0",
+        Resolved::Failed("r0 : lecture impossible (réseau)".into()),
+    );
+    p.play_queue(ids.clone(), 0).unwrap();
+    // r0 failed at once: r1 is loading.
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert!(p.get_state().loading);
+    assert_eq!(
+        p.take_error().as_deref(),
+        Some("r0 : lecture impossible (réseau)")
+    );
+    assert_eq!(p.take_error(), None, "an error is reported once");
+
+    // r1 fails while loading: the local t2 plays.
+    resolver.answer(
+        "r1",
+        Resolved::Failed("r1 : lecture impossible (réseau)".into()),
+    );
+    p.tick();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[2]));
+    assert!(!p.get_state().loading);
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert_eq!(played(&audio), [PathBuf::from("/m/2.mp3")]);
+    assert_eq!(
+        p.take_error().as_deref(),
+        Some("r1 : lecture impossible (réseau)")
+    );
+}
+
+#[test]
+fn nothing_playable_stops_instead_of_looping() {
+    let (mut p, audio, resolver, ids) = setup_mixed(&[true, true]);
+    resolver.answer("r0", Resolved::Failed("r0 ko".into()));
+    resolver.answer("r1", Resolved::Failed("r1 ko".into()));
+    p.cycle_repeat(); // All
+    p.play_queue(ids.clone(), 0).unwrap();
+    assert_eq!(p.get_state().status, PlaybackStatus::Stopped);
+    assert!(!p.get_state().loading);
+    assert!(played(&audio).is_empty());
+    assert!(p.take_error().is_some());
+
+    p.cycle_repeat(); // One
+    p.play_queue(ids, 0).unwrap();
+    assert_eq!(p.get_state().status, PlaybackStatus::Stopped);
+}
+
+#[test]
+fn pause_while_loading_waits() {
+    let (mut p, audio, resolver, ids) = setup_mixed(&[true]);
+    p.play_queue(ids, 0).unwrap();
+    p.toggle_play_pause().unwrap();
+    assert_eq!(p.get_state().status, PlaybackStatus::Paused);
+    assert!(p.get_state().loading);
+
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    let asked = resolver.calls().len();
+    p.tick();
+    assert_eq!(resolver.calls().len(), asked, "paused: not asked again");
+    assert!(played(&audio).is_empty(), "paused: nothing plays");
+
+    p.toggle_play_pause().unwrap();
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert!(played(&audio).is_empty(), "plays on the next tick");
+    p.tick();
+    assert_eq!(played(&audio), [PathBuf::from("/cache/r0.mp3")]);
+    assert!(!p.get_state().loading);
+}
+
+#[test]
+fn prefetch_is_told_the_next_remote_track() {
+    let (mut p, audio, resolver, ids) = setup_mixed(&[false, true]);
+    p.play_queue(ids, 0).unwrap();
+    assert!(resolver.calls().contains(&"prefetch r1".to_string()));
+    // A remote track has no local file to chain.
+    assert_eq!(calls(&audio), ["next none", "play /m/0.mp3"]);
+}
+
+#[test]
+fn enqueue_appends_without_interrupting() {
+    let (mut p, audio, ids) = setup(4);
+    p.play_queue(ids[..2].to_vec(), 1).unwrap();
+    p.enqueue(ids[2..].to_vec()).unwrap();
+    assert_eq!(p.queue().tracks(), &ids[..]);
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert_eq!(played(&audio), [PathBuf::from("/m/1.mp3")]);
+    // What now follows is chained.
+    assert_eq!(calls(&audio).last().unwrap(), "next /m/2.mp3");
+}
+
+#[test]
+fn enqueue_starts_when_stopped() {
+    let (mut p, audio, ids) = setup(3);
+    p.enqueue(ids[1..].to_vec()).unwrap();
+    assert_eq!(p.queue().tracks(), &ids[1..]);
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert_eq!(played(&audio), [PathBuf::from("/m/1.mp3")]);
+}
+
+#[test]
+fn enqueue_in_shuffle_goes_after_current() {
+    let (mut p, audio, ids) = setup(10);
+    p.play_queue(ids[..6].to_vec(), 2).unwrap();
+    p.toggle_shuffle();
+    let at = p.queue().current_index().unwrap();
+    p.enqueue(ids[6..9].to_vec()).unwrap();
+    assert_eq!(p.queue().len(), 9);
+    assert_eq!(&p.queue().tracks()[at + 1..at + 4], &ids[6..9]);
+    assert_eq!(p.queue().current(), Some(&ids[2]));
+    assert_eq!(played(&audio).len(), 1, "playback not cut");
+    // Unshuffled, they come last.
+    p.toggle_shuffle();
+    assert_eq!(p.queue().tracks(), &ids[..9]);
+}
+
+#[test]
+fn local_tracks_never_touch_the_resolver() {
+    let (mut p, audio, resolver, ids) = setup_mixed(&[false, false, false]);
+    p.play_queue(ids[..2].to_vec(), 0).unwrap();
+    p.tick();
+    p.skip_to_next().unwrap();
+    p.enqueue(ids[2..].to_vec()).unwrap();
+    p.toggle_shuffle();
+    p.cycle_repeat();
+    *audio.finished.lock().unwrap() = true;
+    p.tick();
+    assert!(resolver.calls().is_empty(), "{:?}", resolver.calls());
+    assert_eq!(calls(&audio)[..2], ["next /m/1.mp3", "play /m/0.mp3"]);
 }

@@ -23,6 +23,19 @@ impl Queue {
         self.tracks.push(id);
     }
 
+    /// Add tracks, in the given order, without moving the current one: at the
+    /// end, or right after the current track when shuffled (they still go last
+    /// in the original order). Returns where the first one landed.
+    pub fn append(&mut self, ids: Vec<TrackId>) -> usize {
+        self.original.extend(ids.iter().cloned());
+        let at = match (self.shuffled, self.current_index) {
+            (true, Some(i)) => i + 1,
+            _ => self.tracks.len(),
+        };
+        self.tracks.splice(at..at, ids);
+        at
+    }
+
     pub fn replace(&mut self, tracks: Vec<TrackId>) {
         self.original = tracks.clone();
         self.tracks = tracks;
@@ -194,6 +207,25 @@ mod tests {
         q.unshuffle();
         assert_eq!(q.tracks(), &list[..]);
         assert_eq!(q.current(), Some(&cur));
+    }
+
+    #[test]
+    fn append_goes_last_or_after_current_when_shuffled() {
+        let list = ids(6);
+        let mut q = Queue::new();
+        q.replace(list[..3].to_vec());
+        q.set_current(1);
+        assert_eq!(q.append(list[3..5].to_vec()), 3);
+        assert_eq!(q.tracks(), &list[..5]);
+        assert_eq!(q.current_index(), Some(1));
+
+        q.shuffle();
+        let at = q.current_index().unwrap();
+        assert_eq!(q.append(vec![list[5].clone()]), at + 1);
+        assert_eq!(q.tracks()[at + 1], list[5]);
+        assert_eq!(q.current(), Some(&list[1]));
+        q.unshuffle();
+        assert_eq!(q.tracks(), &list[..]);
     }
 
     #[test]
