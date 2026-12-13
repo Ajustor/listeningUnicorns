@@ -2057,12 +2057,20 @@ impl App {
             return;
         }
         let cookie = cookie.unwrap_or_default();
+        let id = source.id.clone();
         let stored = if editing {
             self.sources.update(source, (!keep).then_some(cookie.as_str()))
         } else {
             self.sources.add(source, &cookie)
         };
+        let ok = stored.is_ok();
         self.stored(stored);
+        if ok {
+            // A new cookie: the kept client (and the cache's) is replaced.
+            self.forget_client(&id);
+            self.connect_source(&id);
+            self.sync_catalog(&id);
+        }
     }
 
     /// Pings the server with the form's values, off the UI thread.
@@ -2243,9 +2251,9 @@ impl App {
 
     // ── Servers' catalogs ─────────────────────────────────────────────────────
 
-    /// Lets the streaming cache reach a Subsonic source.
+    /// Lets the streaming cache reach a streaming source.
     pub(crate) fn connect_source(&self, id: &SourceId) {
-        if !self.is_subsonic(id) {
+        if !self.streams_from(id) {
             return;
         }
         if let Some(client) = self.client(id) {
@@ -2265,25 +2273,30 @@ impl App {
         ))
     }
 
-    fn is_subsonic(&self, id: &SourceId) -> bool {
+    /// Does this source stream its catalog (Subsonic, Bandcamp)?
+    pub fn streams_from(&self, id: &SourceId) -> bool {
         self.sources
             .sources()
             .iter()
-            .any(|s| &s.id == id && s.kind == SourceKind::Subsonic)
+            .any(|s| &s.id == id && streams(&s.kind))
     }
 
     /// « Actualiser »: syncs the catalog, and says so if it fails.
     pub fn refresh_catalog(&mut self, id: &SourceId) {
-        if self.is_subsonic(id) {
+        if self.streams_from(id) {
             self.manual_sync.insert(id.clone());
         }
         self.sync_catalog(id);
     }
 
-    /// Asks a Subsonic server for its whole catalog, off the UI thread (one
+    /// Asks a streaming source for its whole catalog, off the UI thread (one
     /// sync at a time per source). The answer comes as `CatalogSynced`.
     pub fn sync_catalog(&mut self, id: &SourceId) {
-        if self.syncing.contains(id) || !self.is_subsonic(id) {
+        if self.syncing.contains(id) || !self.streams_from(id) {
+            return;
+        }
+        // The demo (and the tests) never reach a real server.
+        if self.demo && self.client_override.is_none() {
             return;
         }
         let Some(client) = self.client(id) else {
@@ -2321,7 +2334,7 @@ impl App {
         self.syncing.remove(&id);
         let manual = self.manual_sync.remove(&id);
         // Deleted meanwhile: nothing is kept, not even what the sync saved.
-        if !self.is_subsonic(&id) {
+        if !self.streams_from(&id) {
             if let Some(store) = &self.catalog_store {
                 store.remove(&id);
             }
@@ -2351,7 +2364,7 @@ impl App {
 
     /// A catalog read from the device: kept unless a sync brought a newer one.
     fn on_catalog_loaded(&mut self, id: SourceId, catalog: Catalog) {
-        if !self.is_subsonic(&id)
+        if !self.streams_from(&id)
             || self.catalogs.get(&id).is_some_and(|c| c.synced_at >= catalog.synced_at)
         {
             return;
@@ -2369,7 +2382,7 @@ impl App {
             .sources
             .sources()
             .iter()
-            .filter(|s| s.kind == SourceKind::Subsonic)
+            .filter(|s| streams(&s.kind))
             .map(|s| s.id.clone())
             .collect();
         self.catalogs_loading = true;
@@ -2400,7 +2413,7 @@ impl App {
             .sources
             .sources()
             .iter()
-            .filter(|s| s.kind == SourceKind::Subsonic)
+            .filter(|s| streams(&s.kind))
             .map(|s| s.id.clone())
             .filter(|id| {
                 sync_due(
@@ -3589,13 +3602,13 @@ impl App {
     }
 
     /// The servers' titles to add to these local tracks, with `remote_index`
-    /// filled for them. The Subsonic sources are taken in their stored order.
+    /// filled for them. The streaming sources are taken in their stored order.
     fn merge_catalogs(&mut self, local: &[Track]) -> Vec<Track> {
         self.remote_index.clear();
         let downloaded: HashSet<RemoteRef> = self.book().index.refs().cloned().collect();
         let mut out = Vec::new();
         for source in self.sources.sources() {
-            if source.kind != SourceKind::Subsonic {
+            if !streams(&source.kind) {
                 continue;
             }
             let Some(cat) = self.catalogs.get(&source.id) else {
@@ -4069,13 +4082,18 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
     // The servers' catalogs are synced again from time to time.
     s.sync_due_catalogs();
-    if s.sources.sources().iter().any(|x| x.kind == SourceKind::Subsonic) {
+    if s.sources.sources().iter().any(|x| streams(&x.kind)) {
         tx.wake_after(Duration::from_secs(60));
     }
     changed
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+
+/// The kinds of source whose catalog shows in the library and streams.
+fn streams(kind: &SourceKind) -> bool {
+    matches!(kind, SourceKind::Subsonic | SourceKind::Bandcamp)
+}
 
 pub use application::catalog::normalize;
 

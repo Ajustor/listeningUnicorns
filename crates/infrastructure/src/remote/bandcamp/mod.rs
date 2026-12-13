@@ -8,12 +8,12 @@ mod unzip;
 #[cfg(test)]
 mod fake;
 
-use application::ports::music_source_port::MusicSourcePort;
+use application::ports::music_source_port::{MusicSourcePort, StreamBody};
 use domain::entities::source::{
     RemoteAlbum, RemoteArtist, RemoteRef, RemoteTrack, SearchResults, Source, SourceId,
 };
 use domain::errors::SourceError;
-use parse::{Item, TrackInfo};
+use parse::{Item, StreamUrl, TrackInfo};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
@@ -29,6 +29,12 @@ const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/201001
 const MAX_REDIRECTS: usize = 5;
 const PAGE_SIZE: u32 = 100;
 const COLLECTION_TTL: Duration = Duration::from_secs(10 * 60);
+/// Écart minimal entre deux pages d'album lues pendant une synchronisation.
+const PAGE_GAP: Duration = Duration::from_secs(1);
+/// Durée de vie des adresses d'écoute d'un album.
+const STREAM_TTL: Duration = Duration::from_secs(10 * 60);
+/// Extension des écoutes (`mp3-128`).
+const STREAM_EXT: &str = "mp3";
 /// Garde-fou contre une pagination qui ne finirait jamais.
 const MAX_PAGES: usize = 500;
 
@@ -66,6 +72,12 @@ fn format_ext(key: &str) -> &'static str {
         .map_or("flac", |(_, _, ext)| ext)
 }
 
+/// Adresses d'écoute d'un album, par numéro de titre.
+type Streams = HashMap<u32, StreamUrl>;
+
+/// Réponse d'un échange : la réponse, ou le statut et la réponse d'une erreur HTTP.
+type Exchange = Result<ureq::Response, (u16, ureq::Response)>;
+
 #[derive(Default)]
 struct Collection {
     items: Vec<Item>,
@@ -83,6 +95,12 @@ pub struct BandcampClient {
     agent: ureq::Agent,
     fan_id: Mutex<Option<u64>>,
     collection: Mutex<Option<(Instant, Collection)>>,
+    page_gap: Duration,
+    /// `COLLECTION_TTL` et `STREAM_TTL`, réglables par les tests.
+    collection_ttl: Duration,
+    stream_ttl: Duration,
+    /// Adresses d'écoute par clé d'achat, lues sur la page de l'album.
+    streams: Mutex<HashMap<String, (Instant, Streams)>>,
 }
 
 // Implémentation manuelle : le cookie ne doit jamais être affiché.
@@ -206,7 +224,17 @@ impl BandcampClient {
             agent,
             fan_id: Mutex::new(None),
             collection: Mutex::new(None),
+            page_gap: PAGE_GAP,
+            collection_ttl: COLLECTION_TTL,
+            stream_ttl: STREAM_TTL,
+            streams: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Écart entre deux pages d'album pendant `catalog` (tests : `Duration::ZERO`).
+    pub fn with_page_gap(mut self, gap: Duration) -> Self {
+        self.page_gap = gap;
+        self
     }
 
     /// Le cookie n'est envoyé qu'à l'origine exacte du site (schéma, hôte, port).
@@ -222,6 +250,20 @@ impl BandcampClient {
         url: &str,
         body: Option<String>,
     ) -> Result<ureq::Response, SourceError> {
+        self.send_with(method, url, body, None)?
+            .map_err(|(code, resp)| self.status_error(code, resp))
+    }
+
+    /// Comme `send`, avec un en-tête `Range` facultatif repris à chaque saut. Une réponse
+    /// d'erreur HTTP est rendue telle quelle (`Ok(Err((statut, réponse)))`) pour que
+    /// l'appelant décide de son sens.
+    fn send_with(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<String>,
+        range: Option<&str>,
+    ) -> Result<Exchange, SourceError> {
         let (mut method, mut url, mut body) = (method.to_string(), url.to_string(), body);
         let mut hops = 0;
         loop {
@@ -232,16 +274,20 @@ impl BandcampClient {
             if self.may_send_cookie(&url) {
                 req = req.set("Cookie", &format!("identity={}", self.identity));
             }
+            if let Some(range) = range {
+                req = req.set("Range", range);
+            }
             let result = match &body {
                 Some(b) => req.set("Content-Type", "application/json").send_string(b),
                 None => req.call(),
             };
             let resp = match result {
                 Ok(resp) => resp,
+                Err(ureq::Error::Status(code, resp)) => return Ok(Err((code, resp))),
                 Err(e) => return Err(self.map_error(e)),
             };
             if !matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
-                return Ok(resp);
+                return Ok(Ok(resp));
             }
             hops += 1;
             let next = resp.header("Location").map(|l| resolve(&url, l));
@@ -259,20 +305,22 @@ impl BandcampClient {
         }
     }
 
+    fn status_error(&self, code: u16, resp: ureq::Response) -> SourceError {
+        let text = resp.into_string().unwrap_or_default();
+        if parse::is_challenge(&text) {
+            plain(CHALLENGE)
+        } else {
+            match code {
+                401 | 403 => self.auth_lost(),
+                404 => SourceError::NotFound,
+                _ => SourceError::Server(format!("HTTP {code}")),
+            }
+        }
+    }
+
     fn map_error(&self, e: ureq::Error) -> SourceError {
         match e {
-            ureq::Error::Status(code, resp) => {
-                let text = resp.into_string().unwrap_or_default();
-                if parse::is_challenge(&text) {
-                    plain(CHALLENGE)
-                } else {
-                    match code {
-                        401 | 403 => self.auth_lost(),
-                        404 => SourceError::NotFound,
-                        _ => SourceError::Server(format!("HTTP {code}")),
-                    }
-                }
-            }
+            ureq::Error::Status(code, resp) => self.status_error(code, resp),
             // Pas de Display de l'erreur : il contient l'URL complète.
             ureq::Error::Transport(t) => SourceError::Unreachable(format!(
                 "{} ({})",
@@ -284,6 +332,34 @@ impl BandcampClient {
 
     fn get_text(&self, url: &str) -> Result<String, SourceError> {
         let resp = self.send("GET", url, None)?;
+        let text = resp
+            .into_string()
+            .map_err(|_| SourceError::Server("réponse illisible".into()))?;
+        if parse::is_challenge(&text) {
+            return Err(plain(CHALLENGE));
+        }
+        Ok(text)
+    }
+
+    /// Page d'album (`item_url`). Sur une autre origine que le site (sous-domaine de
+    /// l'artiste, domaine propre), aucun cookie n'est envoyé : un refus 401, 403, 404 ou
+    /// 410 y signifie une page absente (`NotFound`), pas une session perdue.
+    fn album_page(&self, url: &str) -> Result<String, SourceError> {
+        let resp = match self.send_with("GET", url, None, None)? {
+            Ok(resp) => resp,
+            Err((code, resp)) => {
+                let foreign = !self.may_send_cookie(resp.get_url());
+                if foreign && matches!(code, 401 | 403 | 404 | 410) {
+                    let text = resp.into_string().unwrap_or_default();
+                    return Err(if parse::is_challenge(&text) {
+                        plain(CHALLENGE)
+                    } else {
+                        SourceError::NotFound
+                    });
+                }
+                return Err(self.status_error(code, resp));
+            }
+        };
         let text = resp
             .into_string()
             .map_err(|_| SourceError::Server("réponse illisible".into()))?;
@@ -363,7 +439,7 @@ impl BandcampClient {
         {
             let mut guard = self.collection.lock().unwrap();
             if let Some((at, col)) = guard.as_mut() {
-                if at.elapsed() < COLLECTION_TTL {
+                if at.elapsed() < self.collection_ttl {
                     return Ok(f(col));
                 }
             }
@@ -440,7 +516,7 @@ impl BandcampClient {
             return Ok((item, t));
         }
         let url = item.item_url.clone().ok_or(SourceError::NotFound)?;
-        let html = self.get_text(&url)?;
+        let html = self.album_page(&url)?;
         let tracks = parse::album_page_tracks(&html)
             .ok_or_else(|| SourceError::Server("page d'album illisible".into()))?;
         if let Some((_, col)) = self.collection.lock().unwrap().as_mut() {
@@ -480,7 +556,7 @@ impl BandcampClient {
                 parse::Stat::Ok => url.clone(),
                 parse::Stat::Url(u) => u,
                 parse::Stat::Unknown => {
-                    return Err(SourceError::Server("réponse inattendue".into()))
+                    return Err(SourceError::Server("réponse inattendue".into()));
                 }
             }
         } else {
@@ -597,6 +673,127 @@ impl BandcampClient {
             .into_iter()
             .map(|(n, p)| (self.rref(format!("{}#{n}", item.key)), p))
             .collect())
+    }
+
+    /// Titres de toute la collection `col` ; les pages d'album lues sont gardées dans
+    /// `col.tracks`. Une page absente (404) ou sans `data-tralbum` fait sauter l'album.
+    fn catalog_of(
+        &self,
+        col: &mut Collection,
+        progress: &mut dyn FnMut(usize),
+    ) -> Result<Vec<RemoteTrack>, SourceError> {
+        let mut all = Vec::new();
+        let mut page_read = false;
+        for item in &col.items {
+            if item.single {
+                all.push(self.track_of(item, &Self::single_info(item), true));
+                progress(all.len());
+                continue;
+            }
+            let tracks = match col.tracks.get(&item.key) {
+                Some(t) => t.clone(),
+                None => {
+                    let Some(url) = item.item_url.as_deref() else {
+                        continue;
+                    };
+                    if page_read {
+                        std::thread::sleep(self.page_gap);
+                    }
+                    page_read = true;
+                    let html = match self.album_page(url) {
+                        Ok(html) => html,
+                        Err(SourceError::NotFound) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let Some(tracks) = parse::album_page_tracks(&html) else {
+                        continue;
+                    };
+                    col.tracks.insert(item.key.clone(), tracks.clone());
+                    tracks
+                }
+            };
+            all.extend(tracks.iter().map(|t| self.track_of(item, t, false)));
+            progress(all.len());
+        }
+        Ok(all)
+    }
+
+    /// Adresse d'écoute du titre `number` de l'achat `item` (l'unique titre de la page si
+    /// `number` vaut `None`). La page de l'album est gardée `STREAM_TTL`.
+    fn stream_url(&self, item: &Item, number: Option<u32>) -> Result<StreamUrl, SourceError> {
+        let cached = self
+            .streams
+            .lock()
+            .unwrap()
+            .get(&item.key)
+            .filter(|(at, _)| at.elapsed() < self.stream_ttl)
+            .map(|(_, urls)| urls.clone());
+        let urls = match cached {
+            Some(urls) => urls,
+            None => {
+                let url = item.item_url.as_deref().ok_or(SourceError::NotFound)?;
+                let html = self.album_page(url)?;
+                // page sans `data-tralbum` : pas d'écoute à lire
+                let urls = parse::album_page_streams(&html).ok_or(SourceError::NotFound)?;
+                self.streams
+                    .lock()
+                    .unwrap()
+                    .insert(item.key.clone(), (Instant::now(), urls.clone()));
+                urls
+            }
+        };
+        let found = match number {
+            Some(n) => urls.get(&n).cloned(),
+            None if urls.len() == 1 => urls.into_values().next(),
+            None => None,
+        };
+        found.ok_or(SourceError::NotFound)
+    }
+
+    /// Requête d'écoute. `Ok(None)` : adresse refusée (403, 404 ou 410).
+    fn fetch_stream(&self, url: &StreamUrl, from: u64) -> Result<Option<StreamBody>, SourceError> {
+        let range = (from > 0).then(|| format!("bytes={from}-"));
+        let resp = match self.send_with("GET", &url.0, None, range.as_deref())? {
+            Ok(resp) => resp,
+            Err((code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                return if parse::is_challenge(&text) {
+                    Err(plain(CHALLENGE))
+                } else if matches!(code, 403 | 404 | 410) {
+                    Ok(None)
+                } else {
+                    Err(SourceError::Server(format!("HTTP {code}")))
+                };
+            }
+        };
+        if resp.content_type() == "text/html" {
+            let mut text = String::new();
+            let _ = resp
+                .into_reader()
+                .take(1024 * 1024)
+                .read_to_string(&mut text);
+            return Err(if parse::is_challenge(&text) {
+                plain(CHALLENGE)
+            } else {
+                SourceError::Server("réponse inattendue".into())
+            });
+        }
+        if from > 0 && resp.status() != 206 {
+            return Err(SourceError::Server("reprise refusée".into()));
+        }
+        let length = resp
+            .header("Content-Length")
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let total = resp
+            .header("Content-Range")
+            .filter(|_| resp.status() == 206)
+            .and_then(|v| v.rsplit_once('/')?.1.trim().parse().ok())
+            .or(length.map(|l| l + from));
+        Ok(Some(StreamBody {
+            reader: Box::new(resp.into_reader()),
+            total,
+            ext: STREAM_EXT.to_string(),
+        }))
     }
 }
 
@@ -778,6 +975,48 @@ impl MusicSourcePort for BandcampClient {
             return self.land_single(&item, dir, progress);
         }
         self.land_album(&item, &tracks, dir, skip, progress)
+    }
+
+    /// Relit la collection (sans le cache), puis la remet en cache si tout a réussi.
+    fn catalog(&self, progress: &mut dyn FnMut(usize)) -> Result<Vec<RemoteTrack>, SourceError> {
+        let mut col = self.fetch_collection()?;
+        let all = self.catalog_of(&mut col, progress)?;
+        *self.collection.lock().unwrap() = Some((Instant::now(), col));
+        Ok(all)
+    }
+
+    /// Écoute MP3 128 de la page de l'album. `NotFound` : pas d'écoute pour ce titre.
+    fn open_stream(&self, track: &RemoteRef, from: u64) -> Result<StreamBody, SourceError> {
+        let (key, number) = split_item(&track.item);
+        // Une collection périmée suffit pour trouver la page de l'album : elle n'est relue
+        // (avec le cookie) que si l'achat n'y est pas, ou s'il n'y en a aucune.
+        let find = |c: &Collection| c.items.iter().find(|i| i.key == key).cloned();
+        let stale = self
+            .collection
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, c)| find(c));
+        let item = match stale {
+            Some(item) => item,
+            None => self
+                .with_collection(|c| find(c))?
+                .ok_or(SourceError::NotFound)?,
+        };
+        let number = if item.single {
+            None
+        } else {
+            Some(number.ok_or(SourceError::NotFound)?)
+        };
+        for _ in 0..2 {
+            let url = self.stream_url(&item, number)?;
+            if let Some(body) = self.fetch_stream(&url, from)? {
+                return Ok(body);
+            }
+            // adresse refusée : la page sera relue une fois
+            self.streams.lock().unwrap().remove(&item.key);
+        }
+        Err(SourceError::NotFound)
     }
 
     fn whole_albums(&self) -> bool {

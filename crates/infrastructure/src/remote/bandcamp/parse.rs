@@ -108,26 +108,67 @@ pub(super) struct TrackInfo {
     pub duration: Option<f64>,
 }
 
+/// Numéro d'un titre : `track_num`, sinon `tracknum`, sinon sa position (1, 2…).
+fn track_number(t: &Value, index: usize) -> u32 {
+    t["track_num"]
+        .as_u64()
+        .or_else(|| t["tracknum"].as_u64())
+        .map_or(index as u32 + 1, |n| n as u32)
+}
+
 fn track_infos(list: &[Value]) -> Vec<TrackInfo> {
     list.iter()
         .enumerate()
         .map(|(i, t)| TrackInfo {
             title: t["title"].as_str().unwrap_or_default().to_string(),
-            number: t["track_num"]
-                .as_u64()
-                .or_else(|| t["tracknum"].as_u64())
-                .map_or(i as u32 + 1, |n| n as u32),
+            number: track_number(t, i),
             duration: t["duration"].as_f64(),
         })
         .collect()
 }
 
-/// Titres lus dans `data-tralbum` → `trackinfo` de la page d'un album.
-pub(super) fn album_page_tracks(html: &str) -> Option<Vec<TrackInfo>> {
+/// `trackinfo` de `data-tralbum` sur la page d'un album.
+fn album_trackinfo(html: &str) -> Option<Vec<Value>> {
     let at = html.find("data-tralbum=\"")?;
     let tag = &html[html[..at].rfind('<')?..];
-    let json: Value = serde_json::from_str(&attr(tag, "data-tralbum")?).ok()?;
-    Some(track_infos(json["trackinfo"].as_array()?))
+    let mut json: Value = serde_json::from_str(&attr(tag, "data-tralbum")?).ok()?;
+    match json["trackinfo"].take() {
+        Value::Array(list) => Some(list),
+        _ => None,
+    }
+}
+
+/// Titres lus dans `data-tralbum` → `trackinfo` de la page d'un album.
+pub(super) fn album_page_tracks(html: &str) -> Option<Vec<TrackInfo>> {
+    Some(track_infos(&album_trackinfo(html)?))
+}
+
+/// Adresse d'écoute signée : son `Debug` ne la montre jamais.
+#[derive(Clone, PartialEq)]
+pub(super) struct StreamUrl(pub String);
+
+impl std::fmt::Debug for StreamUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StreamUrl(..)")
+    }
+}
+
+/// Clé du format d'écoute dans `trackinfo[].file`.
+pub(super) const STREAM_FORMAT: &str = "mp3-128";
+
+/// Adresses d'écoute (`file["mp3-128"]`) de la page d'un album, par numéro de titre.
+/// Les titres sans écoute sont absents de la table.
+pub(super) fn album_page_streams(html: &str) -> Option<HashMap<u32, StreamUrl>> {
+    Some(
+        album_trackinfo(html)?
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let url = t["file"][STREAM_FORMAT].as_str()?;
+                Some((track_number(t, i), StreamUrl(url.to_string())))
+            })
+            .collect(),
+    )
 }
 
 /// Achat de la collection (album ou titre seul).

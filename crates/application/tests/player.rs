@@ -24,6 +24,8 @@ struct FakeAudio {
     seeks: Mutex<Vec<Duration>>,
     /// What `received_share` answers.
     share: Mutex<Option<f64>>,
+    /// `play` of this path fails, as a decoder on a file cut short would.
+    broken: Mutex<Option<PathBuf>>,
 }
 
 impl AudioPort for FakeAudio {
@@ -32,6 +34,9 @@ impl AudioPort for FakeAudio {
             .lock()
             .unwrap()
             .push(format!("play {}", path.display()));
+        if self.broken.lock().unwrap().as_deref() == Some(path) {
+            return Err(DomainError::Audio("flux interrompu".into()));
+        }
         self.played.lock().unwrap().push(path.to_path_buf());
         self.starts.lock().unwrap().push(start);
         *self.finished.lock().unwrap() = false;
@@ -392,12 +397,18 @@ use domain::entities::source::{RemoteRef, SourceId};
 #[derive(Default)]
 struct FakeResolver {
     answers: Mutex<HashMap<String, Resolved>>,
+    /// Answers given once each, before `answers`.
+    once: Mutex<HashMap<String, Vec<Resolved>>>,
     calls: Mutex<Vec<String>>,
 }
 
 impl FakeResolver {
     fn answer(&self, title: &str, r: Resolved) {
         self.answers.lock().unwrap().insert(title.to_string(), r);
+    }
+    fn answer_once(&self, title: &str, r: Resolved) {
+        let mut once = self.once.lock().unwrap();
+        once.entry(title.to_string()).or_default().push(r);
     }
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
@@ -410,6 +421,16 @@ impl MediaResolver for FakeResolver {
             .lock()
             .unwrap()
             .push(format!("resolve {}", track.title));
+        let first = self
+            .once
+            .lock()
+            .unwrap()
+            .get_mut(&track.title)
+            .filter(|q| !q.is_empty())
+            .map(|q| q.remove(0));
+        if let Some(r) = first {
+            return r;
+        }
         self.answers
             .lock()
             .unwrap()
@@ -582,6 +603,28 @@ fn failed_remote_track_skips_to_next_and_reports() {
     assert_eq!(
         p.take_error().as_deref(),
         Some("r1 : lecture impossible (réseau)")
+    );
+}
+
+#[test]
+fn unplayable_ready_file_reports_the_resolver_verdict() {
+    let (mut p, audio, resolver, ids) = setup_mixed(&[true, false]);
+    let cached = PathBuf::from("/cache/r0.mp3");
+    *audio.broken.lock().unwrap() = Some(cached.clone());
+    resolver.answer_once("r0", Resolved::Ready(cached.clone()));
+    resolver.answer("r0", Resolved::Failed("r0 : écoute indisponible".into()));
+    p.play_queue(ids.clone(), 0).unwrap();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert_eq!(p.take_error().as_deref(), Some("r0 : écoute indisponible"));
+
+    // Nothing more said by the resolver: the network is blamed, as before.
+    let (mut p, audio, resolver, ids) = setup_mixed(&[true, false]);
+    *audio.broken.lock().unwrap() = Some(cached.clone());
+    resolver.answer("r0", Resolved::Ready(cached));
+    p.play_queue(ids, 0).unwrap();
+    assert_eq!(
+        p.take_error().as_deref(),
+        Some("r0 : lecture impossible (réseau)")
     );
 }
 
