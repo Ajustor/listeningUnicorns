@@ -157,9 +157,18 @@ impl PlayerUseCase {
         self.state.loading = false;
         self.state.position = Duration::ZERO;
         if self.audio.play(path, Duration::ZERO).is_err() {
-            // A file cut short by the network is the likely cause.
-            let title = self.current_track().map(|t| t.title).unwrap_or_default();
-            return self.skip_failed(format!("{title} : lecture impossible (réseau)"));
+            // The resolver knows when the source refused the track midway (no
+            // stream, session expired); otherwise the network is the likely cause.
+            let track = self.current_track();
+            let verdict = track.as_ref().map(|t| self.resolve(t));
+            let message = match verdict {
+                Some(Resolved::Failed(m)) => m,
+                _ => {
+                    let title = track.map(|t| t.title).unwrap_or_default();
+                    format!("{title} : lecture impossible (réseau)")
+                }
+            };
+            return self.skip_failed(message);
         }
         self.failures = 0;
         Ok(())

@@ -42,9 +42,13 @@ pub fn cache_key(r: &RemoteRef) -> String {
     format!("{:016x}", h.finish())
 }
 
-fn unavailable(track: &Track) -> Resolved {
-    Resolved::Failed(format!("{} : écoute indisponible", track.title))
+/// Refus définitif d'un titre : « <titre> : <raison> ».
+fn refused(track: &Track, reason: &str) -> Resolved {
+    Resolved::Failed(format!("{} : {reason}", track.title))
 }
+
+/// Raison d'un refus sans message de la source (`SourceError::NotFound`).
+const NO_STREAM: &str = "écoute indisponible";
 
 fn failure(track: &Track) -> Resolved {
     Resolved::Failed(format!("{} : lecture impossible (réseau)", track.title))
@@ -109,7 +113,8 @@ enum Status {
     Running,
     Complete,
     Failed,
-    /// La source n'a pas d'écoute pour ce titre : inutile de reprendre.
+    /// La source refuse ce titre (pas d'écoute, session expirée…) : inutile de reprendre.
+    /// La raison est dans `Progress::reason`.
     Unavailable,
     Cancelled,
 }
@@ -120,6 +125,9 @@ struct Progress {
     received: u64,
     total: Option<u64>,
     status: Status,
+    /// Message de la source pour un refus `SourceError::Plain` (texte fixe, sans URL) ;
+    /// sinon le refus est `NO_STREAM`.
+    reason: Option<String>,
     /// Demandé comme titre en cours, et pas seulement préchargé.
     current: bool,
     probe: Probe,
@@ -131,6 +139,21 @@ enum Probe {
     Waiting,
     Running,
     Done,
+}
+
+impl Progress {
+    /// Raison d'un refus `Unavailable`.
+    fn refusal(&self) -> &str {
+        self.reason.as_deref().unwrap_or(NO_STREAM)
+    }
+
+    /// Erreur rendue au lecteur d'un téléchargement qui a échoué.
+    fn read_error(&self) -> std::io::Error {
+        match self.status {
+            Status::Unavailable => std::io::Error::other(self.refusal().to_string()),
+            _ => network(),
+        }
+    }
 }
 
 /// Un téléchargement, partagé entre son fil et les lecteurs du fichier.
@@ -438,6 +461,7 @@ impl StreamCache {
                 received: 0,
                 total: None,
                 status: Status::Running,
+                reason: None,
                 current,
                 probe: Probe::Waiting,
             }),
@@ -500,6 +524,11 @@ impl StreamCache {
             let outcome = match client.open_stream(&d.r#ref, from) {
                 Ok(body) => self.receive(d, body, &mut file, &mut named, &mut retries),
                 Err(SourceError::NotFound) => {
+                    return self.finish(d, Status::Unavailable);
+                }
+                // Message déjà en français, sans URL : refus définitif, sans reprise.
+                Err(SourceError::Plain(msg)) => {
+                    d.lock().reason = Some(msg);
                     return self.finish(d, Status::Unavailable);
                 }
                 Err(_) => Outcome::Cut,
@@ -731,9 +760,10 @@ impl MediaResolver for StreamCache {
                 }
                 // Échec d'un préchargement : un nouveau téléchargement part.
                 Status::Unavailable if p.current => {
+                    let reason = p.refusal().to_string();
                     drop(p);
                     st.downloads.remove(&key);
-                    return unavailable(track);
+                    return refused(track, &reason);
                 }
                 Status::Failed | Status::Unavailable => {
                     drop(p);
@@ -794,7 +824,7 @@ impl GrowingReader {
                 Status::Cancelled => return Err(stopped()),
                 _ if p.received >= target => return Ok(p.received),
                 Status::Complete => return Ok(p.received),
-                Status::Failed | Status::Unavailable => return Err(network()),
+                Status::Failed | Status::Unavailable => return Err(p.read_error()),
                 Status::Running => p = d.changed.wait(p).unwrap(),
             }
         }
@@ -809,7 +839,7 @@ impl GrowingReader {
                 (Status::Cancelled, _) => return Err(stopped()),
                 (_, Some(t)) => return Ok(t),
                 (Status::Complete, None) => return Ok(p.received),
-                (Status::Failed | Status::Unavailable, None) => return Err(network()),
+                (Status::Failed | Status::Unavailable, None) => return Err(p.read_error()),
                 (Status::Running, None) => p = d.changed.wait(p).unwrap(),
             }
         }
@@ -874,6 +904,8 @@ mod tests {
         data: HashMap<String, Vec<u8>>,
         manual: HashSet<String>,
         fail_opens: Mutex<usize>,
+        /// Erreur rendue par toutes les ouvertures qui suivent, si elle est donnée.
+        fail_with: Mutex<Option<SourceError>>,
         opens: Mutex<Vec<(String, u64)>>,
         open_tx: Mutex<Sender<Open>>,
     }
@@ -888,6 +920,7 @@ mod tests {
                     .collect(),
                 manual: manual.iter().map(|s| s.to_string()).collect(),
                 fail_opens: Mutex::new(0),
+                fail_with: Mutex::new(None),
                 opens: Mutex::new(Vec::new()),
                 open_tx: Mutex::new(tx),
             };
@@ -968,6 +1001,10 @@ mod tests {
             if failing {
                 let _ = tx.send((track.item.clone(), from, None));
                 return Err(SourceError::Unreachable("hors ligne".into()));
+            }
+            if let Some(e) = self.fail_with.lock().unwrap().clone() {
+                let _ = tx.send((track.item.clone(), from, None));
+                return Err(e);
             }
             let data = self.data.get(&track.item).ok_or(SourceError::NotFound)?;
             let total = Some(data.len() as u64);
@@ -1353,6 +1390,83 @@ mod tests {
             "aucun .dl ne reste : {:?}",
             files(dir.path())
         );
+    }
+
+    const EXPIRED: &str = "Session Bandcamp expirée : reconnecte-toi";
+
+    #[test]
+    fn plain_error_fails_at_once_with_its_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = SourceId::new();
+        let (fake, _opens) = Fake::new(&[("a", bytes(KIB, 1))], &[]);
+        *fake.fail_with.lock().unwrap() = Some(SourceError::Plain(EXPIRED.into()));
+        let cache = fast(dir.path(), u64::MAX);
+        cache.set_client(src.clone(), fake.clone());
+        let a = track(&src, "a");
+        assert_eq!(cache.resolve(&a), Resolved::Pending);
+        cache.wait_idle();
+        assert_eq!(fake.open_count(), 1, "aucune reprise");
+        let text = format!("Titre a : {EXPIRED}");
+        assert!(!text.ends_with("lecture impossible (réseau)"));
+        assert_eq!(cache.resolve(&a), Resolved::Failed(text));
+        assert!(
+            files(dir.path()).iter().all(|f| !f.ends_with(".dl")),
+            "aucun .dl ne reste : {:?}",
+            files(dir.path())
+        );
+    }
+
+    #[test]
+    fn plain_error_prefetch_is_tried_again_when_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = SourceId::new();
+        let (fake, _opens) = Fake::new(&[("b", bytes(KIB, 1))], &[]);
+        *fake.fail_with.lock().unwrap() = Some(SourceError::Plain(EXPIRED.into()));
+        let cache = fast(dir.path(), u64::MAX);
+        cache.set_client(src.clone(), fake.clone());
+        let b = track(&src, "b");
+        cache.prefetch(Some(&b));
+        cache.wait_idle();
+        assert_eq!(fake.open_count(), 1);
+
+        assert_eq!(cache.resolve(&b), Resolved::Pending);
+        cache.wait_idle();
+        assert_eq!(fake.open_count(), 2, "nouvelle tentative");
+        assert_eq!(
+            cache.resolve(&b),
+            Resolved::Failed(format!("Titre b : {EXPIRED}"))
+        );
+    }
+
+    /// Un lecteur qui attend un titre refusé en cours de route reçoit le texte du refus.
+    #[test]
+    fn waiting_reader_gets_the_refusal_text() {
+        for (error, want) in [
+            (SourceError::NotFound, "écoute indisponible"),
+            (SourceError::Plain(EXPIRED.into()), EXPIRED),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = SourceId::new();
+            let data = bytes(900 * KIB, 9);
+            let (fake, opens) = Fake::new(&[("a", data)], &["a"]);
+            let cache = fast(dir.path(), u64::MAX);
+            cache.set_client(src.clone(), fake.clone());
+            let a = track(&src, "a");
+            cache.resolve(&a);
+            let ctl = opens.recv_timeout(WAIT).unwrap().2.unwrap();
+            ctl.send(Cmd::Bytes(600 * KIB)).unwrap();
+            cache.wait_received(&rref(&a), (600 * KIB) as u64);
+            let path = media_path(dir.path(), &a);
+            let mut reader = cache.open_reader(&path).expect("en cours");
+            let reading = std::thread::spawn(move || {
+                let mut out = Vec::new();
+                reader.read_to_end(&mut out).map_err(|e| e.to_string())
+            });
+            *fake.fail_with.lock().unwrap() = Some(error);
+            ctl.send(Cmd::Cut).unwrap();
+            cache.wait_idle();
+            assert_eq!(reading.join().unwrap().unwrap_err(), want);
+        }
     }
 
     #[test]
