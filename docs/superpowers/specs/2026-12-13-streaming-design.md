@@ -94,8 +94,9 @@ L'utilisateur veut écouter les albums de son serveur sans les télécharger d'a
 
 ### La lecture
 
-- **`AudioPort::play`** reçoit désormais une source à lire plutôt qu'un chemin seul. C'est soit un fichier, soit un flux distant décrit par un lecteur `Read + Seek` qui connaît sa taille quand elle est connue. `set_next` suit le même changement. `RodioPlayer` décode les deux de la même façon.
-  - La forme exacte est laissée au développeur. Contrainte : `application` ne dépend ni de `ureq` ni de `rodio`.
+- **`AudioPort::play` garde un chemin.** Pour un titre distant, ce chemin est celui de son fichier de cache. `RodioPlayer` reçoit le gestionnaire du cache : pour un fichier encore en cours de téléchargement, il ouvre un lecteur qui attend les octets au lieu de s'arrêter à la fin provisoire du fichier. Les autres sorties (cast, sortie muette) ne changent pas.
+  - Choix fait au plan : ça évite de changer toutes les implémentations d'`AudioPort`. Contrainte : `application` ne dépend ni de `ureq` ni de `rodio`.
+- **Résolution :** `PlayerUseCase` reçoit un port `MediaResolver`. Pour un titre distant, il demande son chemin de cache. Tant que le début du titre n'est pas arrivé, le lecteur est « en chargement », et c'est son `tick` qui lance la lecture dès que le début est là. L'interface n'est jamais bloquée en attendant le réseau.
 - **Cache progressif :**
   - Un titre distant est téléchargé dans `<dossier de cache>/stream/<hash de la ref>.<ext>` par un fil dédié.
   - Le lecteur lit ce fichier pendant qu'il grossit. Une lecture au-delà de ce qui est reçu attend les octets, et un saut au-delà de ce qui est reçu attend aussi.
@@ -131,7 +132,7 @@ L'utilisateur veut écouter les albums de son serveur sans les télécharger d'a
 
 ## Ce qui est laissé au développeur
 
-- La forme du type « source à lire » de `AudioPort` et la façon dont `RodioPlayer` construit le décodeur sur un fichier qui grossit (`symphonia` via `rodio::Decoder` accepte un `Read + Seek`).
+- La façon dont `RodioPlayer` construit le décodeur sur un fichier qui grossit (`rodio::Decoder` accepte un `Read + Seek`).
 - Où vit le gestionnaire du cache de streaming. Il doit pouvoir être testé sans réseau, avec une fausse source.
 - Le découpage du travail entre `domain`, `application`, `infrastructure` et `app`, dans le respect de l'architecture actuelle.
 - Le moment où la page Albums se reconstruit après une synchronisation, sans coupure de la lecture ni perte de la position de défilement.
