@@ -44,6 +44,16 @@ impl StallWatch {
     fn reset(&mut self) {
         self.last = None;
     }
+
+    /// Like `observe`, but a decoder `waiting` for a file still downloading
+    /// is not a dead output: the watch starts over instead.
+    fn observe_unless_waiting(&mut self, pos: Duration, now: Instant, waiting: bool) -> bool {
+        if waiting {
+            self.reset();
+            return false;
+        }
+        self.observe(pos, now)
+    }
 }
 
 struct SinkState {
@@ -266,17 +276,27 @@ impl AudioPort for RodioPlayer {
     }
 
     fn heal(&self) {
-        let pos = {
+        let (pos, path) = {
             let guard = self.inner.lock().unwrap();
             match guard.as_ref() {
-                Some(s) if !s.sink.is_paused() && !s.sink.empty() => s.sink.get_pos(),
+                Some(s) if !s.sink.is_paused() && !s.sink.empty() => {
+                    (s.sink.get_pos(), s.path.clone())
+                }
                 _ => {
                     self.watch.lock().unwrap().reset();
                     return;
                 }
             }
         };
-        let stalled = self.watch.lock().unwrap().observe(pos, Instant::now());
+        let waiting = self
+            .stream_cache
+            .as_ref()
+            .is_some_and(|c| c.is_growing(&path));
+        let stalled =
+            self.watch
+                .lock()
+                .unwrap()
+                .observe_unless_waiting(pos, Instant::now(), waiting);
         if stalled {
             eprintln!("sortie audio bloquée : réouverture");
             self.restart_on_new_output(false);
@@ -287,6 +307,23 @@ impl AudioPort for RodioPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_still_downloading_never_stalls() {
+        let mut w = StallWatch::default();
+        let t = Instant::now();
+        let pos = Duration::from_secs(7);
+        assert!(!w.observe_unless_waiting(pos, t, false));
+        // Playback caught up with the download: the decoder waits for bytes.
+        for s in 1..10u64 {
+            assert!(!w.observe_unless_waiting(pos, t + Duration::from_secs(s), true));
+        }
+        // Download done: a frozen position counts again, from now on.
+        let done = t + Duration::from_secs(10);
+        assert!(!w.observe_unless_waiting(pos, done, false));
+        assert!(!w.observe_unless_waiting(pos, done + Duration::from_millis(1900), false));
+        assert!(w.observe_unless_waiting(pos, done + STALL, false));
+    }
 
     #[test]
     fn moving_position_never_stalls() {

@@ -245,6 +245,18 @@ impl StreamCache {
         })
     }
 
+    /// Vrai tant que le fichier `path` se télécharge : sa lecture peut attendre des octets.
+    pub fn is_growing(&self, path: &Path) -> bool {
+        let Some(key) = path.file_stem().and_then(|k| k.to_str()) else {
+            return false;
+        };
+        let st = self.state.lock().unwrap();
+        st.downloads.get(key).is_some_and(|d| {
+            let p = d.lock();
+            p.status == Status::Running && p.path == path
+        })
+    }
+
     fn media_of(&self, key: &str) -> Option<PathBuf> {
         let prefix = format!("{key}.");
         let files: Vec<(String, PathBuf)> = std::fs::read_dir(&self.dir)
@@ -924,6 +936,31 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), data);
         assert!(cache.open_reader(&path).is_none(), "fichier complet");
         assert_eq!(fake.open_count(), 1);
+    }
+
+    #[test]
+    fn is_growing_until_the_download_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = SourceId::new();
+        let data = bytes(600 * KIB, 9);
+        let (fake, opens) = Fake::new(&[("a", data.clone())], &["a"]);
+        let cache = fast(dir.path(), u64::MAX);
+        cache.set_client(src.clone(), fake);
+        let a = track(&src, "a");
+        let path = media_path(dir.path(), &a);
+        assert!(!cache.is_growing(&path), "pas encore demandé");
+
+        cache.resolve(&a);
+        let (_, _, ctl) = opens.recv_timeout(WAIT).unwrap();
+        let ctl = ctl.unwrap();
+        ctl.send(Cmd::Bytes(512 * KIB)).unwrap();
+        cache.wait_received(&rref(&a), (512 * KIB) as u64);
+        assert!(cache.is_growing(&path));
+        assert!(!cache.is_growing(&dir.path().join("autre.mp3")));
+
+        ctl.send(Cmd::Bytes(data.len())).unwrap();
+        cache.wait_idle();
+        assert!(!cache.is_growing(&path), "fichier complet");
     }
 
     #[test]
