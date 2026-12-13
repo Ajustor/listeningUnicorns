@@ -13,6 +13,7 @@ use application::ports::media_resolver_port::{MediaResolver, Resolved};
 use application::ports::music_source_port::{MusicSourcePort, StreamBody};
 use domain::entities::source::{RemoteRef, SourceId};
 use domain::entities::track::Track;
+use domain::errors::SourceError;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -39,6 +40,10 @@ pub fn cache_key(r: &RemoteRef) -> String {
     let mut h = DefaultHasher::new();
     format!("{}/{}", r.source.0, r.item).hash(&mut h);
     format!("{:016x}", h.finish())
+}
+
+fn unavailable(track: &Track) -> Resolved {
+    Resolved::Failed(format!("{} : écoute indisponible", track.title))
 }
 
 fn failure(track: &Track) -> Resolved {
@@ -104,6 +109,8 @@ enum Status {
     Running,
     Complete,
     Failed,
+    /// La source n'a pas d'écoute pour ce titre : inutile de reprendre.
+    Unavailable,
     Cancelled,
 }
 
@@ -492,6 +499,9 @@ impl StreamCache {
             // Erreurs du serveur ou du flux ignorées : elles peuvent porter l'URL.
             let outcome = match client.open_stream(&d.r#ref, from) {
                 Ok(body) => self.receive(d, body, &mut file, &mut named, &mut retries),
+                Err(SourceError::NotFound) => {
+                    return self.finish(d, Status::Unavailable);
+                }
                 Err(_) => Outcome::Cut,
             };
             match outcome {
@@ -583,7 +593,10 @@ impl StreamCache {
                 touch(&p.path);
                 p.status = Status::Complete;
             } else {
-                p.status = Status::Failed;
+                p.status = match status {
+                    Status::Unavailable => Status::Unavailable,
+                    _ => Status::Failed,
+                };
                 let _ = std::fs::remove_file(&p.path);
                 let _ = std::fs::remove_file(self.sidecar(&d.key, RUNNING));
             }
@@ -717,7 +730,12 @@ impl MediaResolver for StreamCache {
                     return failure(track);
                 }
                 // Échec d'un préchargement : un nouveau téléchargement part.
-                Status::Failed => {
+                Status::Unavailable if p.current => {
+                    drop(p);
+                    st.downloads.remove(&key);
+                    return unavailable(track);
+                }
+                Status::Failed | Status::Unavailable => {
                     drop(p);
                     st.downloads.remove(&key);
                 }
@@ -776,7 +794,7 @@ impl GrowingReader {
                 Status::Cancelled => return Err(stopped()),
                 _ if p.received >= target => return Ok(p.received),
                 Status::Complete => return Ok(p.received),
-                Status::Failed => return Err(network()),
+                Status::Failed | Status::Unavailable => return Err(network()),
                 Status::Running => p = d.changed.wait(p).unwrap(),
             }
         }
@@ -791,7 +809,7 @@ impl GrowingReader {
                 (Status::Cancelled, _) => return Err(stopped()),
                 (_, Some(t)) => return Ok(t),
                 (Status::Complete, None) => return Ok(p.received),
-                (Status::Failed, None) => return Err(network()),
+                (Status::Failed | Status::Unavailable, None) => return Err(network()),
                 (Status::Running, None) => p = d.changed.wait(p).unwrap(),
             }
         }
@@ -1312,6 +1330,67 @@ mod tests {
         assert_eq!(
             cache.resolve(&a),
             Resolved::Failed("Titre a : lecture impossible (réseau)".into())
+        );
+    }
+
+    #[test]
+    fn not_found_fails_at_once_as_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = SourceId::new();
+        let (fake, _opens) = Fake::new(&[], &[]);
+        let cache = fast(dir.path(), u64::MAX);
+        cache.set_client(src.clone(), fake.clone());
+        let a = track(&src, "a");
+        assert_eq!(cache.resolve(&a), Resolved::Pending);
+        cache.wait_idle();
+        assert_eq!(fake.open_count(), 1, "aucune reprise");
+        assert_eq!(
+            cache.resolve(&a),
+            Resolved::Failed("Titre a : écoute indisponible".into())
+        );
+        assert!(
+            files(dir.path()).iter().all(|f| !f.ends_with(".dl")),
+            "aucun .dl ne reste : {:?}",
+            files(dir.path())
+        );
+    }
+
+    #[test]
+    fn other_errors_still_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = SourceId::new();
+        let (fake, _opens) = Fake::new(&[("a", bytes(KIB, 1))], &[]);
+        let cache = fast(dir.path(), u64::MAX);
+        cache.set_client(src.clone(), fake.clone());
+        let a = track(&src, "a");
+        *fake.fail_opens.lock().unwrap() = 4;
+        cache.resolve(&a);
+        cache.wait_idle();
+        assert_eq!(fake.open_count(), 4, "un essai puis trois reprises");
+        assert_eq!(
+            cache.resolve(&a),
+            Resolved::Failed("Titre a : lecture impossible (réseau)".into())
+        );
+    }
+
+    #[test]
+    fn unavailable_prefetch_is_tried_again_when_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = SourceId::new();
+        let (fake, _opens) = Fake::new(&[], &[]);
+        let cache = fast(dir.path(), u64::MAX);
+        cache.set_client(src.clone(), fake.clone());
+        let b = track(&src, "b");
+        cache.prefetch(Some(&b));
+        cache.wait_idle();
+        assert_eq!(fake.open_count(), 1);
+
+        assert_eq!(cache.resolve(&b), Resolved::Pending);
+        cache.wait_idle();
+        assert_eq!(fake.open_count(), 2, "nouvelle tentative");
+        assert_eq!(
+            cache.resolve(&b),
+            Resolved::Failed("Titre b : écoute indisponible".into())
         );
     }
 
