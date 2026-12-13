@@ -70,7 +70,13 @@ pub struct Services {
     pub remote_tracks: RemoteTracks,
     /// The files of the titles played from a server.
     pub stream_cache: Arc<StreamCache>,
+    /// The cover of each of the servers' titles (source, cover id), for the
+    /// media notification (see `session`). Kept like `remote_tracks`.
+    pub remote_covers: RemoteCovers,
 }
+
+/// A server's title → its source and the server's cover id.
+pub type RemoteCovers = Arc<RwLock<HashMap<TrackId, (SourceId, String)>>>;
 
 static SERVICES: OnceLock<Services> = OnceLock::new();
 
@@ -747,8 +753,6 @@ enum CoverFor {
     Page(String),
     /// An album of the library that has no file on the device.
     Album(usize),
-    /// The media notification, for this server's title (see `session::set_cover`).
-    Session(TrackId),
 }
 
 /// A cover to fetch: where it goes, the client to ask and the server's cover id.
@@ -880,8 +884,6 @@ pub(crate) enum Msg {
     /// The answer of a sync of a server's catalog, and why it could not be
     /// saved on the device, if so.
     CatalogSynced(SourceId, Result<Catalog, SourceError>, Option<String>),
-    /// The cover of a server's title for the media notification.
-    SessionCover(TrackId, Option<Vec<u8>>),
 }
 
 // ── State ────────────────────────────────────────────────────────────────────
@@ -964,8 +966,6 @@ pub struct App {
     /// Covers of the server pages, by `source/cover id`.
     remote_covers: HashMap<String, Cover>,
     remote_art_tx: Option<Sender<CoverRequest>>,
-    /// The server's title whose notification cover was asked for last.
-    session_cover: Option<TrackId>,
     /// Bytes the streaming cache had received at the last look (see
     /// `on_stream_bytes`).
     stream_bytes: u64,
@@ -1127,7 +1127,6 @@ impl App {
             remote_gen: 0,
             remote_covers: HashMap::new(),
             remote_art_tx: None,
-            session_cover: None,
             stream_bytes: 0,
             pending_remote_delete: None,
             offline_dir: None,
@@ -3570,6 +3569,23 @@ impl App {
             }
         }
         *map = next;
+        drop(map);
+        // Their covers, for the notification (looked up off the UI thread).
+        let mut covers = services().remote_covers.write().unwrap_or_else(|e| e.into_inner());
+        let mut next: HashMap<TrackId, (SourceId, String)> = remote
+            .iter()
+            .filter_map(|t| {
+                let (source, i) = self.remote_index.get(&t.id)?;
+                let cover = self.catalogs.get(source)?.tracks.get(*i)?.cover.clone()?;
+                Some((t.id.clone(), (source.clone(), cover)))
+            })
+            .collect();
+        for (id, c) in covers.drain() {
+            if held.contains(&id) {
+                next.entry(id).or_insert(c);
+            }
+        }
+        *covers = next;
     }
 
     /// The servers' titles to add to these local tracks, with `remote_index`
@@ -3651,31 +3667,7 @@ impl App {
     fn request_current_cover(&mut self) {
         if let Some(t) = self.current() {
             self.request_cover(self.album_of[t]);
-            if self.is_remote(t) {
-                self.request_session_cover(t);
-            }
         }
-    }
-
-    /// The media notification's cover of a server's title: fetched from the
-    /// server (it has no file), once per title becoming current.
-    fn request_session_cover(&mut self, track: usize) {
-        if !(session::SHOWS_COVER || cfg!(test)) {
-            return;
-        }
-        let id = self.tracks[track].id.clone();
-        if self.session_cover.as_ref() == Some(&id) {
-            return;
-        }
-        let Some(cover) = self.remote_track(track).and_then(|t| t.cover.clone()) else {
-            return;
-        };
-        let source = self.tracks[track].remote.as_ref().map(|r| r.source.clone());
-        let Some(client) = source.and_then(|s| self.client(&s)) else {
-            return;
-        };
-        self.session_cover = Some(id.clone());
-        self.remote_art_sender().send((CoverFor::Session(id), client, cover)).ok();
     }
 }
 
@@ -3698,7 +3690,6 @@ fn spawn_remote_art_worker(tx: Sender<Msg>, waker: Option<Waker>) -> Sender<Cove
             let msg = match target {
                 CoverFor::Page(key) => Msg::RemoteCover(key, art),
                 CoverFor::Album(album) => Msg::Artwork(album, art),
-                CoverFor::Session(id) => Msg::SessionCover(id, art),
             };
             if tx.send(msg).is_err() {
                 break;
@@ -3905,10 +3896,6 @@ fn drain_messages(s: &mut App) -> bool {
                 }
             }
             Msg::CatalogSynced(id, result, unsaved) => s.on_catalog_synced(id, result, unsaved),
-            Msg::SessionCover(id, cover) => {
-                session::set_cover(id, cover);
-                redraw = false;
-            }
         }
         changed |= redraw;
     }

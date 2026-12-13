@@ -240,6 +240,11 @@ impl StreamCache {
         self.clients.lock().unwrap().insert(source, client);
     }
 
+    /// Le client d'une source, s'il est connu.
+    pub fn client(&self, source: &SourceId) -> Option<Arc<dyn MusicSourcePort>> {
+        self.clients.lock().unwrap().get(source).cloned()
+    }
+
     /// La source est supprimée : plus aucun téléchargement ne peut partir pour elle.
     pub fn remove_client(&self, source: &SourceId) {
         self.clients.lock().unwrap().remove(source);

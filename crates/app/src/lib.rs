@@ -101,6 +101,7 @@ pub fn install_services() {
         default_dir: default_music_dir(),
         remote_tracks,
         stream_cache,
+        remote_covers: Arc::default(),
     });
 }
 

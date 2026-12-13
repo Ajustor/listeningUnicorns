@@ -2628,25 +2628,39 @@ mod remote {
         assert!(!s.toasts.iter().any(|t| t.text.contains("ajouté")));
     }
 
+    /// Waits until the session keeps `cover` for `id`.
+    fn wait_cover(id: &domain::entities::track::TrackId, cover: Option<Vec<u8>>) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while crate::session::cached_cover(id) != Some(cover.clone()) {
+            assert!(Instant::now() < end, "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
-    fn remote_track_cover_reaches_the_notification() {
+    fn remote_track_cover_is_fetched_by_the_session() {
         let (mut s, fake, id, _root) = setup();
         synced(&mut s, &id);
         fake.covers.store(true, SeqCst);
-        let houle = index_of(&s, "Houle");
-        let houle_id = s.tracks[houle].id.clone();
-        // Nothing is known yet: no cover, and none is kept for the track.
-        assert_eq!(crate::session::cached_cover(&houle_id), None);
-        s.play_list(&[houle], 0);
-        wait_for(&mut s, |_| {
-            crate::session::cached_cover(&houle_id) == Some(Some(b"cover:cv-t4".to_vec()))
-        });
         crate::state::services()
-            .player
-            .lock()
-            .unwrap()
-            .stop()
-            .unwrap();
+            .stream_cache
+            .set_client(id.clone(), fake.clone());
+        let houle = s.tracks[index_of(&s, "Houle")].id.clone();
+        let sel = s.tracks[index_of(&s, "Sel")].id.clone();
+        // Nothing is kept for a server's title before its cover arrives;
+        // the session fetches it itself (the UI may be asleep).
+        assert_eq!(crate::session::lookup_cover(Some(&houle), true), None);
+        wait_cover(&houle, Some(b"cover:cv-t4".to_vec()));
+        assert_eq!(
+            crate::session::lookup_cover(Some(&houle), true),
+            Some(b"cover:cv-t4".to_vec())
+        );
+        // A local title in between, then the server's title again.
+        crate::session::lookup_cover(Some(&sel), false);
+        assert_eq!(crate::session::cached_cover(&sel), Some(None));
+        assert_eq!(crate::session::lookup_cover(Some(&houle), true), None);
+        wait_cover(&houle, Some(b"cover:cv-t4".to_vec()));
+        crate::state::services().stream_cache.remove_client(&id);
     }
 
     #[test]

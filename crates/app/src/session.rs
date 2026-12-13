@@ -310,14 +310,19 @@ static COVER: Mutex<Option<(TrackId, Option<Vec<u8>>)>> = Mutex::new(None);
 /// `show_playback` does nothing.
 pub const SHOWS_COVER: bool = cfg!(target_os = "android");
 
-/// The embedded picture of the track, looked up only when the track changes.
-/// A server's title has no file: its cover comes from the server through
-/// `set_cover`, and nothing is kept for it until then. Called with no lock
-/// held.
+/// The picture shown for the track (see `lookup_cover`).
 fn cover_of(track: Option<&TrackId>, remote: bool) -> Option<Vec<u8>> {
     if !SHOWS_COVER {
         return None;
     }
+    lookup_cover(track, remote)
+}
+
+/// The embedded picture of the track, looked up only when the track changes.
+/// A server's title has no file: its cover is fetched from the server on a
+/// thread of its own, which runs while the UI sleeps, and is shown through
+/// `set_cover`; nothing is kept for it until then. Called with no lock held.
+pub(crate) fn lookup_cover(track: Option<&TrackId>, remote: bool) -> Option<Vec<u8>> {
     let id = track?;
     if let Some((cached, cover)) = COVER.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
         && cached == id
@@ -325,6 +330,7 @@ fn cover_of(track: Option<&TrackId>, remote: bool) -> Option<Vec<u8>> {
         return cover.clone();
     }
     if remote {
+        fetch_remote_cover(id.clone());
         return None;
     }
     let cover = services()
@@ -337,8 +343,54 @@ fn cover_of(track: Option<&TrackId>, remote: bool) -> Option<Vec<u8>> {
     cover
 }
 
-/// The cover of a server's title, fetched by the UI: kept for the track and
-/// shown again if it is still the current one.
+/// The server's title whose cover is being fetched.
+static FETCHING: Mutex<Option<TrackId>> = Mutex::new(None);
+
+/// Asks the server for the cover of its title `id`, once at a time, then
+/// hands it to `set_cover`. The client's errors are dropped: they may carry
+/// the URL, which holds the credentials.
+fn fetch_remote_cover(id: TrackId) {
+    {
+        let mut fetching = FETCHING.lock().unwrap_or_else(|e| e.into_inner());
+        if fetching.as_ref() == Some(&id) {
+            return;
+        }
+        *fetching = Some(id.clone());
+    }
+    let done = |id: &TrackId| {
+        let mut fetching = FETCHING.lock().unwrap_or_else(|e| e.into_inner());
+        if fetching.as_ref() == Some(id) {
+            *fetching = None;
+        }
+    };
+    let found = services()
+        .remote_covers
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned();
+    let client = found
+        .as_ref()
+        .and_then(|(source, _)| services().stream_cache.client(source));
+    let (Some((_, cover)), Some(client)) = (found, client) else {
+        done(&id);
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("session-cover".into())
+        .spawn(move || {
+            let art = client.cover(&cover, 320).ok();
+            set_cover(id.clone(), art);
+            done(&id);
+        });
+    if spawned.is_err() {
+        // Nothing runs: a later lookup tries again.
+        *FETCHING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// The cover of a server's title: kept for the track and shown again if it
+/// is still the current one.
 pub fn set_cover(id: TrackId, cover: Option<Vec<u8>>) {
     *COVER.lock().unwrap_or_else(|e| e.into_inner()) = Some((id.clone(), cover));
     with_session(|s, p| {
