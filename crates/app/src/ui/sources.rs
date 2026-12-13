@@ -82,14 +82,14 @@ fn source_row(s: &App, src: &Source, p: &Palette) -> El {
     let id = src.id.clone();
     let (edit_id, browse_id, delete_id, refresh_id) =
         (id.clone(), id.clone(), id.clone(), id.clone());
-    let subsonic = src.kind == SourceKind::Subsonic;
+    let streams = s.streams_from(&id);
     let mut detail = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
         .child(text(src.name.clone()).font(font::BODY).color(p.text))
         .child(text(row_detail(src)).font(font::SMALL).color(p.dim));
-    if let Some(line) = subsonic.then(|| s.catalog_line(&id, unix_now())).flatten() {
+    if let Some(line) = streams.then(|| s.catalog_line(&id, unix_now())).flatten() {
         detail = detail.child(
             text(line)
                 .key(format!("sources/{id}/catalog"))
@@ -107,7 +107,7 @@ fn source_row(s: &App, src: &Source, p: &Palette) -> El {
         .py(2.0)
         .on_press(move |s: &mut App| s.open_source_form(Some(&edit_id)))
         .child(detail);
-    let refresh = subsonic.then(|| {
+    let refresh = streams.then(|| {
         let key = format!("sources/{id}/refresh");
         if s.syncing.contains(&id) {
             // Under way: shown, and silent.
@@ -240,6 +240,12 @@ fn bandcamp_fields(f: &SourceForm, p: &Palette) -> El {
         )
         .child(text("Format").font(font::TINY).color(p.dim))
         .child(formats)
+        .child(
+            text("Streaming : MP3 128 (Bandcamp)")
+                .key("sources/form/stream-quality")
+                .font(font::SMALL)
+                .color(p.dim),
+        )
 }
 
 fn form_view(f: &SourceForm, p: &Palette) -> El {

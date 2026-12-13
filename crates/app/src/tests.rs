@@ -1337,6 +1337,18 @@ mod sources {
             .collect();
         assert!(texts.iter().any(|t| t == "Bandcamp · MP3 V0"), "{texts:?}");
     }
+
+    #[test]
+    fn bandcamp_form_shows_stream_quality_line() {
+        let mut rt = settings((1120.0, 760.0));
+        tap(&mut rt, "sources/add-bandcamp");
+        let shown = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .any(|e| e.text.as_deref() == Some("Streaming : MP3 128 (Bandcamp)"));
+        assert!(shown);
+    }
 }
 
 // ── Browsing a server and downloading ────────────────────────────────────────
@@ -3109,6 +3121,241 @@ mod remote {
         let took = start.elapsed();
         assert_eq!(s.tracks.len(), 6 + 20_000 - 500);
         assert!(took < Duration::from_millis(200), "took {took:?}");
+    }
+
+    // ── Bandcamp purchases in the library ───────────────────────────────────
+
+    /// A Bandcamp-like source: whole albums only, titles `"<key>#<n>"`, and a
+    /// catalog the test sets.
+    struct BandcampFake {
+        catalog: std::sync::Mutex<Result<Vec<RemoteTrack>, SourceError>>,
+    }
+
+    impl MusicSourcePort for BandcampFake {
+        fn ping(&self) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn artists(&self) -> Result<Vec<RemoteArtist>, SourceError> {
+            Ok(Vec::new())
+        }
+
+        fn artist_albums(&self, _: &RemoteRef) -> Result<Vec<RemoteAlbum>, SourceError> {
+            Ok(Vec::new())
+        }
+
+        fn album_tracks(&self, _: &RemoteRef) -> Result<Vec<RemoteTrack>, SourceError> {
+            Ok(Vec::new())
+        }
+
+        fn search(&self, _: &str) -> Result<SearchResults, SourceError> {
+            Ok(SearchResults {
+                artists: Vec::new(),
+                albums: Vec::new(),
+                tracks: Vec::new(),
+            })
+        }
+
+        fn cover(&self, _: &str, _: u32) -> Result<Vec<u8>, SourceError> {
+            Err(SourceError::NotFound)
+        }
+
+        fn download(
+            &self,
+            _: &RemoteRef,
+            _: &mut dyn Write,
+            _: &mut dyn FnMut(u64, Option<u64>) -> bool,
+        ) -> Result<(), SourceError> {
+            Err(SourceError::NotFound)
+        }
+
+        fn catalog(
+            &self,
+            _progress: &mut dyn FnMut(usize),
+        ) -> Result<Vec<RemoteTrack>, SourceError> {
+            self.catalog.lock().unwrap().clone()
+        }
+
+        fn whole_albums(&self) -> bool {
+            true
+        }
+    }
+
+    /// A title of the purchase `key`, as the Bandcamp client gives it.
+    fn bc_track(id: &SourceId, key: &str, n: u32, title: &str, album: &str) -> RemoteTrack {
+        RemoteTrack {
+            r#ref: fake_ref(id, &format!("{key}#{n}")),
+            title: title.into(),
+            artist: "Lune Rousse".into(),
+            album: album.into(),
+            album_id: Some(key.into()),
+            track_number: Some(n),
+            duration: Some(Duration::from_secs(200)),
+            size: None,
+            suffix: "mp3".into(),
+            cover: None,
+        }
+    }
+
+    /// Brume (3 titles) and Givre (2 titles).
+    fn bc_catalog(id: &SourceId) -> Vec<RemoteTrack> {
+        vec![
+            bc_track(id, "p1", 1, "Aube", "Brume"),
+            bc_track(id, "p1", 2, "Rosée", "Brume"),
+            bc_track(id, "p1", 3, "Bonus", "Brume"),
+            bc_track(id, "p2", 1, "Gel", "Givre"),
+            bc_track(id, "p2", 2, "Frimas", "Givre"),
+        ]
+    }
+
+    /// An app with one stored Bandcamp source served by a fake.
+    fn bandcamp_setup() -> (App, Arc<BandcampFake>, SourceId) {
+        let mut s = app();
+        let id = SourceId::new();
+        s.sources
+            .add(
+                Source {
+                    id: id.clone(),
+                    kind: SourceKind::Bandcamp,
+                    name: "Bandcamp".into(),
+                    base_url: "https://bandcamp.com".into(),
+                    user: String::new(),
+                    format: Some("flac".into()),
+                },
+                "abc",
+            )
+            .unwrap();
+        let fake = Arc::new(BandcampFake {
+            catalog: std::sync::Mutex::new(Ok(bc_catalog(&id))),
+        });
+        s.set_client_override(fake.clone());
+        (s, fake, id)
+    }
+
+    #[test]
+    fn bandcamp_catalog_appears_in_albums() {
+        let (mut s, _fake, id) = bandcamp_setup();
+        synced(&mut s, &id);
+        assert_eq!(s.catalogs[&id].tracks.len(), 5);
+        let (brume, givre) = (album_index(&s, "Brume"), album_index(&s, "Givre"));
+        assert_eq!(album_titles(&s, "Brume"), ["Aube", "Rosée", "Bonus"]);
+        // Synced 2 h ago.
+        s.catalogs.get_mut(&id).unwrap().synced_at -= 2 * 3600;
+        s.go(View::Albums);
+        let mut rt = browser(s, (1120.0, 1800.0));
+        settle(&mut rt);
+        for a in [brume, givre] {
+            let card = format!("album-{}", rt.state.albums[a].key);
+            assert!(rt.find(&card).is_some(), "{card}");
+            assert!(rt.find(&format!("album/{a}/cloud")).is_some());
+        }
+        rt.state.view = View::Settings;
+        settle(&mut rt);
+        assert!(rt.find(&format!("sources/{id}/catalog")).is_some());
+        let texts: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "5 titres · il y a 2 h"),
+            "{texts:?}"
+        );
+        assert!(rt.find(&format!("sources/{id}/refresh")).is_some());
+    }
+
+    #[test]
+    fn downloaded_bandcamp_album_is_listed_once() {
+        let (mut s, _fake, id) = bandcamp_setup();
+        let mut local: Vec<Track> = s.tracks.clone();
+        for (n, title) in [(1, "Aube"), (2, "Rosée"), (3, "Bonus")] {
+            let path = PathBuf::from(format!("/m/Hors ligne/Brume/{title}.mp3"));
+            let mut t = Track::new(title, "Lune Rousse", "Brume", path.clone());
+            t.track_number = Some(n);
+            local.push(t);
+            s.book()
+                .index
+                .insert(path, fake_ref(&id, &format!("p1#{n}")));
+        }
+        s.set_library(local);
+        synced(&mut s, &id);
+        let brumes = s.albums.iter().filter(|a| a.title == "Brume").count();
+        assert_eq!(brumes, 1, "one tile");
+        let brume = album_index(&s, "Brume");
+        assert!(s.albums[brume].has_local);
+        assert_eq!(album_titles(&s, "Brume"), ["Aube", "Rosée", "Bonus"]);
+        assert!(s.albums[brume].tracks.iter().all(|&t| !s.is_remote(t)));
+        // Givre, never downloaded, comes from the catalog.
+        let givre = album_index(&s, "Givre");
+        assert!(!s.albums[givre].has_local);
+        s.go(View::Albums);
+        let mut rt = browser(s, (1120.0, 1800.0));
+        settle(&mut rt);
+        assert!(rt.find(&format!("album/{brume}/cloud")).is_none());
+        assert!(rt.find(&format!("album/{givre}/cloud")).is_some());
+    }
+
+    #[test]
+    fn bandcamp_sync_failure_keeps_catalog_and_online() {
+        let (mut s, fake, id) = bandcamp_setup();
+        synced(&mut s, &id);
+        let before = s.catalogs[&id].clone();
+        assert!(s.online);
+        *fake.catalog.lock().unwrap() = Err(SourceError::Plain(
+            infrastructure::remote::bandcamp::AUTH.into(),
+        ));
+        s.refresh_catalog(&id);
+        wait_for(&mut s, |s| !s.syncing.contains(&id));
+        assert_eq!(s.catalogs[&id], before);
+        assert!(s.online, "an expired session is not a lost network");
+        assert!(
+            s.toasts.iter().any(|t| t.text
+                == "Actualisation impossible : Session Bandcamp expirée : reconnecte-toi"),
+            "{:?}",
+            s.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn unavailable_title_does_not_go_offline() {
+        let (mut s, _fake, _id) = bandcamp_setup();
+        assert!(s.online);
+        s.on_playback_error("Bonus : écoute indisponible".into());
+        assert!(s.online);
+        assert!(
+            s.toasts
+                .iter()
+                .any(|t| t.text == "Bonus : écoute indisponible")
+        );
+    }
+
+    #[test]
+    fn bandcamp_relogin_reconnects_the_stream_cache() {
+        let (mut s, _fake, old) = bandcamp_setup();
+        s.sources.remove(&old).unwrap();
+        let cache = &crate::state::services().stream_cache;
+        s.open_source_form_kind(SourceKind::Bandcamp);
+        s.set_bandcamp_cookie("identity=abc".into());
+        s.save_source();
+        assert!(s.source_form.is_none(), "{:?}", s.source_form);
+        let id = s.sources.sources()[0].id.clone();
+        assert!(cache.client(&id).is_some(), "connected once saved");
+        assert!(s.syncing.contains(&id), "synced once saved");
+        wait_for(&mut s, |s| !s.syncing.contains(&id));
+        assert_eq!(s.catalogs[&id].tracks.len(), 5);
+
+        // Signed in again with a new cookie.
+        cache.remove_client(&id);
+        s.open_source_form(Some(&id));
+        s.set_bandcamp_cookie("identity=def".into());
+        s.save_source();
+        assert!(s.source_form.is_none(), "{:?}", s.source_form);
+        assert_eq!(s.sources.secret(&id).as_deref(), Some("def"));
+        assert!(cache.client(&id).is_some(), "connected again");
+        assert!(s.syncing.contains(&id), "synced again");
+        wait_for(&mut s, |s| !s.syncing.contains(&id));
+        cache.remove_client(&id);
     }
 }
 
