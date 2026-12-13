@@ -2139,11 +2139,14 @@ impl App {
         self.syncing.remove(id);
         self.manual_sync.remove(id);
         self.sync_started.remove(id);
-        let gone: HashSet<TrackId> = self
-            .remote_index
-            .iter()
-            .filter(|(_, (s, _))| s == id)
-            .map(|(t, _)| t.clone())
+        // Every title of the source the player may hold, shown or not.
+        let gone: HashSet<TrackId> = services()
+            .remote_tracks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|t| t.remote.as_ref().is_some_and(|r| &r.source == id))
+            .map(|t| t.id.clone())
             .collect();
         if !gone.is_empty() {
             let res = services().player.lock().unwrap().remove_tracks(&|t| gone.contains(t));
@@ -3342,8 +3345,7 @@ impl App {
             .map(|t| chosen.get(&(t.album.as_str(), t.artist.as_str())).map(|a| (*a).clone()))
             .collect();
         album_artist.extend(remote_artist);
-        *services().remote_tracks.write().unwrap_or_else(|e| e.into_inner()) =
-            remote.iter().map(|t| (t.id.clone(), t.clone())).collect();
+        self.publish_remote_tracks(&remote);
         tracks.extend(remote);
         self.tracks = tracks;
         self.haystack = self
@@ -3440,6 +3442,29 @@ impl App {
         if current.is_some() {
             self.request_current_cover();
         }
+    }
+
+    /// Hands the player the servers' titles of the library. Those it holds
+    /// (current or queued) stay findable even when they left the library
+    /// (downloaded since, or gone from the server's catalog).
+    fn publish_remote_tracks(&self, remote: &[Track]) {
+        // Player, then the remote titles: the order the player takes them in.
+        let p = services().player.lock().unwrap_or_else(|e| e.into_inner());
+        let held: HashSet<&TrackId> = p
+            .queue()
+            .tracks()
+            .iter()
+            .chain(p.get_state().current_track_id.as_ref())
+            .collect();
+        let mut map = services().remote_tracks.write().unwrap_or_else(|e| e.into_inner());
+        let mut next: HashMap<TrackId, Track> =
+            remote.iter().map(|t| (t.id.clone(), t.clone())).collect();
+        for (id, t) in map.drain() {
+            if held.contains(&id) {
+                next.entry(id).or_insert(t);
+            }
+        }
+        *map = next;
     }
 
     /// The servers' titles to add to these local tracks, with `remote_index`

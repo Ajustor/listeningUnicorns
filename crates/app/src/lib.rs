@@ -45,8 +45,12 @@ fn default_music_dir() -> PathBuf {
 /// Ceiling of the files of the titles played from a server.
 const STREAM_CACHE_BYTES: u64 = 500 * 1024 * 1024;
 
-/// Where the titles played from a server are kept: the app's cache folder.
+/// Where the titles played from a server are kept: the app's cache folder
+/// (a temporary one under test, never the user's).
 fn stream_cache_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("lu-stream-{}", std::process::id()));
+    }
     dirs::cache_dir()
         .or_else(dirs::config_dir)
         .unwrap_or_else(std::env::temp_dir)

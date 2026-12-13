@@ -2394,6 +2394,94 @@ mod remote {
     }
 
     #[test]
+    fn queued_remote_titles_stay_playable_once_downloaded() {
+        let (mut s, fake, id, _root) = setup();
+        synced(&mut s, &id);
+        s.connect_source(&id);
+        fake.hold_stream.store(true, SeqCst);
+        let list: Vec<usize> = ["Houle", "Ressac", "Jusant"]
+            .iter()
+            .map(|t| index_of(&s, t))
+            .collect();
+        let ids: Vec<_> = list.iter().map(|&i| s.tracks[i].id.clone()).collect();
+        s.play_list(&list, 0);
+        // The whole album lands on the device: its server copies leave the library.
+        let mut local: Vec<Track> = s
+            .tracks
+            .iter()
+            .filter(|t| t.remote.is_none())
+            .cloned()
+            .collect();
+        for (item, title, album) in [
+            ("t4", "Houle", "Marées"),
+            ("u1", "Ressac", "Reflux"),
+            ("u2", "Jusant", "Reflux"),
+        ] {
+            let path = PathBuf::from(format!("/m/Hors ligne/{album}/{title}.mp3"));
+            local.push(Track::new(title, "Nova Lune", album, path.clone()));
+            s.book().index.insert(path, fake_ref(&id, item));
+        }
+        s.set_library(local);
+        assert!(s.tracks.iter().all(|t| t.remote.is_none()));
+        {
+            let remote = crate::state::services().remote_tracks.read().unwrap();
+            assert!(
+                ids.iter().all(|i| remote.contains_key(i)),
+                "the queue still finds them"
+            );
+        }
+        let mut p = crate::state::services().player.lock().unwrap();
+        assert_eq!(p.current_track().map(|t| t.id), Some(ids[0].clone()));
+        p.skip_to_next().unwrap();
+        assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+        assert_eq!(
+            p.current_track().map(|t| t.title),
+            Some("Ressac".to_string())
+        );
+        p.stop().unwrap();
+        p.set_queue(Vec::new());
+        drop(p);
+        fake.hold_stream.store(false, SeqCst);
+    }
+
+    #[test]
+    fn removing_a_source_drops_its_hidden_queued_titles() {
+        let (mut s, fake, id, _root) = setup();
+        synced(&mut s, &id);
+        s.connect_source(&id);
+        fake.hold_stream.store(true, SeqCst);
+        let list: Vec<usize> = ["Houle", "Ressac"]
+            .iter()
+            .map(|t| index_of(&s, t))
+            .collect();
+        s.play_list(&list, 0);
+        // Ressac is downloaded: its server copy is hidden but still queued.
+        let path = PathBuf::from("/m/Hors ligne/Reflux/Ressac.mp3");
+        let mut local: Vec<Track> = s
+            .tracks
+            .iter()
+            .filter(|t| t.remote.is_none())
+            .cloned()
+            .collect();
+        local.push(Track::new("Ressac", "Nova Lune", "Reflux", path.clone()));
+        s.book().index.insert(path.clone(), fake_ref(&id, "u1"));
+        s.set_library(local);
+        s.book().index.remove(&path);
+        s.ask_delete_source(&id);
+        fake.hold_stream.store(false, SeqCst);
+        assert!(
+            crate::state::services()
+                .remote_tracks
+                .read()
+                .unwrap()
+                .is_empty()
+        );
+        let p = crate::state::services().player.lock().unwrap();
+        assert!(p.queue().is_empty(), "{:?}", p.queue().tracks());
+        assert_eq!(p.get_state().current_track_id, None);
+    }
+
+    #[test]
     fn downloaded_remote_track_shows_once() {
         let (mut s, _fake, id, _root) = setup();
         // Downloaded without its number: only the download index ties it to the server.
