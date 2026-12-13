@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Duration;
 
 use application::cast::SwitchableAudio;
+use application::catalog;
+use application::layered_repository::RemoteTracks;
 use application::offline_path;
 use application::ports::library_port::LibraryIndexPort;
 use application::ports::music_source_port::MusicSourcePort;
@@ -23,12 +25,15 @@ use domain::entities::source::{
     RemoteAlbum, RemoteArtist, RemoteRef, RemoteTrack, SearchResults, Source, SourceId, SourceKind,
 };
 use domain::entities::track::{Track, TrackId};
+use domain::errors::SourceError;
 use domain::repositories::track_repository::TrackRepository;
 use infrastructure::persistence::cast_store::TrustedDevice;
+use infrastructure::persistence::catalog_store::{Catalog, CatalogStore};
 use infrastructure::persistence::download_index::DownloadIndex;
 use infrastructure::persistence::library_index::JsonLibraryIndex;
 use infrastructure::persistence::source_store::SourceStore;
 use infrastructure::remote::bandcamp::{self, BandcampClient};
+use infrastructure::remote::stream_cache::StreamCache;
 use infrastructure::remote::subsonic::SubsonicClient;
 use rune::{Image, ImageCache, TextEdit, Tx, Waker};
 
@@ -38,6 +43,12 @@ use crate::folder_tree::{self, FolderNode};
 
 /// The library index, in the configuration folder.
 const LIBRARY_INDEX_FILE: &str = "library-index.json";
+/// The library filter, in the configuration folder (`"all"` or `"local"`).
+const LIBRARY_FILTER_FILE: &str = "library-filter";
+/// A server's catalog is synced again after this long.
+const SYNC_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// Without network, a sync is tried again after this long.
+const OFFLINE_RETRY: Duration = Duration::from_secs(120);
 use crate::folders::Browser;
 use crate::platform::{self, Access};
 use crate::session;
@@ -54,6 +65,11 @@ pub struct Services {
     pub library: Arc<LibraryUseCase>,
     pub downloads: Arc<DownloadUseCase>,
     pub default_dir: PathBuf,
+    /// The servers' titles shown in the library, by id: the player finds
+    /// them here (see `LayeredRepository`).
+    pub remote_tracks: RemoteTracks,
+    /// The files of the titles played from a server.
+    pub stream_cache: Arc<StreamCache>,
 }
 
 static SERVICES: OnceLock<Services> = OnceLock::new();
@@ -364,6 +380,8 @@ pub struct Album {
     pub year: Option<u32>,
     /// Indices into `App::tracks`, in disc order.
     pub tracks: Vec<usize>,
+    /// At least one of its tracks is a file on the device.
+    pub has_local: bool,
 }
 
 /// The sheet to choose the artist of a whole album.
@@ -414,6 +432,35 @@ impl Sort {
 
     fn from_id(id: &str) -> Option<Sort> {
         Sort::ALL.into_iter().find(|s| s.id() == id.trim())
+    }
+}
+
+/// What the library pages show: everything, or the files on the device only.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LibraryFilter {
+    All,
+    Local,
+}
+
+impl LibraryFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            LibraryFilter::All => "Tout",
+            LibraryFilter::Local => "Sur l'appareil",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            LibraryFilter::All => "all",
+            LibraryFilter::Local => "local",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<LibraryFilter> {
+        [LibraryFilter::All, LibraryFilter::Local]
+            .into_iter()
+            .find(|f| f.id() == id.trim())
     }
 }
 
@@ -674,8 +721,16 @@ pub(crate) enum RemoteData {
     Search(SearchResults),
 }
 
-/// A cover to fetch: its key, the client to ask and the server's cover id.
-type CoverRequest = (String, Arc<dyn MusicSourcePort>, String);
+/// Where a fetched server cover goes.
+enum CoverFor {
+    /// A server page, by `source/cover id` (see `remote_cover`).
+    Page(String),
+    /// An album of the library that has no file on the device.
+    Album(usize),
+}
+
+/// A cover to fetch: where it goes, the client to ask and the server's cover id.
+type CoverRequest = (CoverFor, Arc<dyn MusicSourcePort>, String);
 
 /// A download planned but not started yet (held while a scan runs).
 enum Held {
@@ -796,6 +851,12 @@ pub(crate) enum Msg {
     Receiving(String),
     /// Nothing is received any more.
     ReceivingEnded,
+    /// A server's catalog as saved on the device (read at launch).
+    CatalogLoaded(SourceId, Catalog),
+    /// Every saved catalog was read: the launch syncs may start.
+    CatalogsReady,
+    /// The answer of a sync of a server's catalog.
+    CatalogSynced(SourceId, Result<Catalog, SourceError>),
 }
 
 // ── State ────────────────────────────────────────────────────────────────────
@@ -922,6 +983,24 @@ pub struct App {
     pub demo_devices: Vec<CastDevice>,
     /// The configuration folder, if there is one.
     config_dir: Option<PathBuf>,
+
+    /// The servers' catalogs, as last synced.
+    pub catalogs: HashMap<SourceId, Catalog>,
+    /// Where the catalogs are saved (none without a configuration folder).
+    catalog_store: Option<CatalogStore>,
+    /// Sources whose catalog is being synced.
+    pub syncing: HashSet<SourceId>,
+    /// Syncs asked for with « Actualiser »: their failure is told.
+    manual_sync: HashSet<SourceId>,
+    /// When each source's last sync started.
+    sync_started: HashMap<SourceId, std::time::Instant>,
+    /// The saved catalogs are still being read (launch syncs wait for them).
+    catalogs_loading: bool,
+    /// The last sync reached its server (false: titles of servers cannot play).
+    pub online: bool,
+    pub library_filter: LibraryFilter,
+    /// A server's title of the library → its catalog entry (source, index).
+    remote_index: HashMap<TrackId, (SourceId, usize)>,
 }
 
 impl Default for App {
@@ -954,6 +1033,12 @@ impl App {
         };
         let album_artists_path = config.as_ref().map(|dir| dir.join(ALBUM_ARTISTS_FILE));
         let library_index = config.as_ref().map(|dir| dir.join(LIBRARY_INDEX_FILE));
+        let catalog_store = config.as_ref().map(|dir| CatalogStore::new(dir.clone()));
+        let library_filter = config
+            .as_ref()
+            .and_then(|dir| std::fs::read_to_string(dir.join(LIBRARY_FILTER_FILE)).ok())
+            .and_then(|v| LibraryFilter::from_id(&v))
+            .unwrap_or(LibraryFilter::All);
         let config_dir = config.clone();
         let album_artists = album_artists_path
             .as_deref()
@@ -1038,6 +1123,15 @@ impl App {
             cast_waiting: None,
             demo_devices: Vec::new(),
             config_dir,
+            catalogs: HashMap::new(),
+            catalog_store,
+            syncing: HashSet::new(),
+            manual_sync: HashSet::new(),
+            sync_started: HashMap::new(),
+            catalogs_loading: false,
+            online: true,
+            library_filter,
+            remote_index: HashMap::new(),
         }
     }
 
@@ -1055,13 +1149,15 @@ impl App {
         {
             return list.clone();
         }
-        let list: Rc<Vec<usize>> = Rc::new(if q.is_empty() {
+        let local = self.library_filter == LibraryFilter::Local;
+        let list: Rc<Vec<usize>> = Rc::new(if q.is_empty() && !local {
             self.order.clone()
         } else {
             self.order
                 .iter()
                 .copied()
-                .filter(|&i| self.haystack[i].contains(&q))
+                .filter(|&i| !(local && self.is_remote(i)))
+                .filter(|&i| q.is_empty() || self.haystack[i].contains(&q))
                 .collect()
         });
         *self.filter_cache.borrow_mut() = Some((q, list.clone()));
@@ -1073,6 +1169,7 @@ impl App {
         self.album_order
             .iter()
             .copied()
+            .filter(|&i| self.album_shown(i))
             .filter(|&i| {
                 q.is_empty()
                     || normalize(&format!(
@@ -1109,8 +1206,40 @@ impl App {
         self.artist_order
             .iter()
             .copied()
+            .filter(|&i| self.artists[i].albums.iter().any(|&a| self.album_shown(a)))
             .filter(|&i| q.is_empty() || normalize(&self.artists[i].name).contains(&q))
             .collect()
+    }
+
+    /// Does the library filter let this album show?
+    pub fn album_shown(&self, album: usize) -> bool {
+        self.library_filter == LibraryFilter::All || self.albums[album].has_local
+    }
+
+    /// Is this track a server's title (no file on the device)?
+    pub fn is_remote(&self, track: usize) -> bool {
+        self.tracks.get(track).is_some_and(|t| t.remote.is_some())
+    }
+
+    /// The catalog entry of a server's title of the library.
+    pub fn remote_track(&self, track: usize) -> Option<&RemoteTrack> {
+        let (source, i) = self.remote_index.get(&self.tracks.get(track)?.id)?;
+        self.catalogs.get(source)?.tracks.get(*i)
+    }
+
+    /// Shows everything, or only what is on the device (remembered).
+    pub fn set_library_filter(&mut self, filter: LibraryFilter) {
+        if filter == self.library_filter {
+            return;
+        }
+        self.library_filter = filter;
+        *self.filter_cache.borrow_mut() = None;
+        if !self.demo
+            && let Some(dir) = &self.config_dir
+        {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join(LIBRARY_FILTER_FILE), filter.id());
+        }
     }
 
     pub fn current(&self) -> Option<usize> {
@@ -1196,8 +1325,35 @@ impl App {
         if list.is_empty() {
             return;
         }
+        if !self.online && list.get(index).is_some_and(|&i| self.is_remote(i)) {
+            self.toast("Hors connexion");
+            return;
+        }
         let ids: Vec<TrackId> = list.iter().map(|&i| self.tracks[i].id.clone()).collect();
         let res = services().player.lock().unwrap().play_queue(ids, index);
+        self.after(res);
+    }
+
+    /// Adds tracks to the queue without cutting playback (starts it when
+    /// nothing plays).
+    pub fn enqueue(&mut self, list: &[usize]) {
+        if list.is_empty() {
+            return;
+        }
+        if !self.online && list.iter().all(|&i| self.is_remote(i)) {
+            self.toast("Hors connexion");
+            return;
+        }
+        let ids: Vec<TrackId> = list.iter().map(|&i| self.tracks[i].id.clone()).collect();
+        let n = ids.len();
+        let res = services().player.lock().unwrap().enqueue(ids);
+        if res.is_ok() {
+            self.toast(if n == 1 {
+                "Ajouté à la file".to_string()
+            } else {
+                format!("{n} titres ajoutés à la file")
+            });
+        }
         self.after(res);
     }
 
@@ -1322,6 +1478,21 @@ impl App {
 
     /// Moves playback onto `device` (the answer comes as a message).
     pub fn cast_to(&mut self, device: CastDevice) {
+        // Titles of servers cannot be cast yet.
+        let streamed = {
+            // Player, then the remote titles: the order the player takes them in.
+            let p = services().player.lock().unwrap();
+            let remote = services().remote_tracks.read().unwrap_or_else(|e| e.into_inner());
+            p.queue()
+                .tracks()
+                .iter()
+                .chain(p.get_state().current_track_id.as_ref())
+                .any(|id| remote.contains_key(id))
+        };
+        if streamed {
+            self.toast("Cast des titres en streaming : bientôt");
+            return;
+        }
         if let Some(hub) = &self.cast {
             // A Chromecast takes a while to start its receiver: its row
             // says so until the cast starts or fails.
@@ -1693,6 +1864,10 @@ impl App {
             self.save_bandcamp();
             return;
         }
+        // The streaming quality is kept as stored (`None`: Origine).
+        let old_format = self.source_form.as_ref().and_then(|f| f.editing.as_ref()).and_then(|id| {
+            self.sources.sources().iter().find(|s| &s.id == id).map(|s| s.format.clone())
+        });
         let Some(form) = &mut self.source_form else {
             return;
         };
@@ -1720,15 +1895,26 @@ impl App {
             name,
             base_url: form.clean_url(),
             user,
-            format: None,
+            format: old_format.clone().flatten(),
         };
+        let id = source.id.clone();
+        let quality_changed = old_format.is_some_and(|old| old != source.format);
         let stored = if form.editing.is_some() {
             let secret = (!password.is_empty()).then_some(password.as_str());
             self.sources.update(source, secret)
         } else {
             self.sources.add(source, &password)
         };
+        let ok = stored.is_ok();
         self.stored(stored);
+        if ok {
+            if quality_changed {
+                // The cached files are in the old quality.
+                services().stream_cache.forget_source(&id);
+            }
+            self.connect_source(&id);
+            self.sync_catalog(&id);
+        }
     }
 
     /// The form was saved, or tells why it could not be.
@@ -1943,10 +2129,191 @@ impl App {
             self.queue.cancel(job);
         }
         self.held.retain(|h| &h.origin().source != id);
+        // Its catalog, its streamed files and its titles go too.
+        services().stream_cache.forget_source(id);
+        services().stream_cache.remove_client(id);
+        if let Some(store) = &self.catalog_store {
+            store.remove(id);
+        }
+        self.catalogs.remove(id);
+        self.syncing.remove(id);
+        self.manual_sync.remove(id);
+        self.sync_started.remove(id);
+        let gone: HashSet<TrackId> = self
+            .remote_index
+            .iter()
+            .filter(|(_, (s, _))| s == id)
+            .map(|(t, _)| t.clone())
+            .collect();
+        if !gone.is_empty() {
+            let res = services().player.lock().unwrap().remove_tracks(&|t| gone.contains(t));
+            if let Err(e) = res {
+                self.toast(format!("Lecture impossible : {e}"));
+            }
+            self.refresh();
+        }
+        self.rebuild_library();
         if matches!(&self.view, View::Remote(s) | View::RemoteArtist(s, _) | View::RemoteAlbum(s, _) if s == id)
         {
             self.go(View::Albums);
         }
+    }
+
+    // ── Servers' catalogs ─────────────────────────────────────────────────────
+
+    /// Lets the streaming cache reach a Subsonic source.
+    pub(crate) fn connect_source(&self, id: &SourceId) {
+        if !self.is_subsonic(id) {
+            return;
+        }
+        if let Some(client) = self.client(id) {
+            services().stream_cache.set_client(id.clone(), client);
+        }
+    }
+
+    fn is_subsonic(&self, id: &SourceId) -> bool {
+        self.sources
+            .sources()
+            .iter()
+            .any(|s| &s.id == id && s.kind == SourceKind::Subsonic)
+    }
+
+    /// « Actualiser »: syncs the catalog, and says so if it fails.
+    pub fn refresh_catalog(&mut self, id: &SourceId) {
+        if self.is_subsonic(id) {
+            self.manual_sync.insert(id.clone());
+        }
+        self.sync_catalog(id);
+    }
+
+    /// Asks a Subsonic server for its whole catalog, off the UI thread (one
+    /// sync at a time per source). The answer comes as `CatalogSynced`.
+    pub fn sync_catalog(&mut self, id: &SourceId) {
+        if self.syncing.contains(id) || !self.is_subsonic(id) {
+            return;
+        }
+        let Some(client) = self.client(id) else {
+            return;
+        };
+        self.syncing.insert(id.clone());
+        self.sync_started.insert(id.clone(), std::time::Instant::now());
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        let id = id.clone();
+        std::thread::spawn(move || {
+            let result = client.catalog(&mut |_| {}).map(|tracks| Catalog {
+                synced_at: unix_now(),
+                tracks,
+            });
+            let _ = tx.send(Msg::CatalogSynced(id, result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    fn on_catalog_synced(&mut self, id: SourceId, result: Result<Catalog, SourceError>) {
+        self.syncing.remove(&id);
+        let manual = self.manual_sync.remove(&id);
+        // Deleted meanwhile: nothing is kept.
+        if !self.is_subsonic(&id) {
+            return;
+        }
+        match result {
+            Ok(catalog) => {
+                if let Some(store) = &self.catalog_store
+                    && let Err(e) = store.save(&id, &catalog)
+                    && manual
+                {
+                    self.toast(format!("Catalogue non enregistré : {e}"));
+                }
+                self.catalogs.insert(id, catalog);
+                self.online = true;
+                self.rebuild_library();
+            }
+            Err(e) => {
+                if matches!(e, SourceError::Unreachable(_)) {
+                    self.online = false;
+                }
+                if manual {
+                    self.toast(format!("Actualisation impossible : {e}"));
+                }
+            }
+        }
+    }
+
+    /// A catalog read from the device: kept unless a sync brought a newer one.
+    fn on_catalog_loaded(&mut self, id: SourceId, catalog: Catalog) {
+        if !self.is_subsonic(&id)
+            || self.catalogs.get(&id).is_some_and(|c| c.synced_at >= catalog.synced_at)
+        {
+            return;
+        }
+        self.catalogs.insert(id, catalog);
+        self.rebuild_library();
+    }
+
+    /// Reads the saved catalogs off the UI thread (launch).
+    fn load_catalogs(&mut self) {
+        let Some(dir) = self.config_dir.clone() else {
+            return;
+        };
+        let ids: Vec<SourceId> = self
+            .sources
+            .sources()
+            .iter()
+            .filter(|s| s.kind == SourceKind::Subsonic)
+            .map(|s| s.id.clone())
+            .collect();
+        self.catalogs_loading = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let store = CatalogStore::new(dir);
+            for id in ids {
+                if let Some(catalog) = store.load(&id) {
+                    let _ = tx.send(Msg::CatalogLoaded(id, catalog));
+                }
+            }
+            let _ = tx.send(Msg::CatalogsReady);
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Starts the syncs that are due: a catalog older than 6 h (or none),
+    /// and every 2 min without network.
+    fn sync_due_catalogs(&mut self) {
+        if self.catalogs_loading {
+            return;
+        }
+        let now = unix_now();
+        let due: Vec<SourceId> = self
+            .sources
+            .sources()
+            .iter()
+            .filter(|s| s.kind == SourceKind::Subsonic)
+            .map(|s| s.id.clone())
+            .filter(|id| {
+                sync_due(
+                    self.online,
+                    self.catalogs.get(id).map(|c| c.synced_at),
+                    now,
+                    self.sync_started.get(id).map(|t| t.elapsed()),
+                )
+            })
+            .collect();
+        for id in due {
+            self.sync_catalog(&id);
+        }
+    }
+
+    /// Rebuilds the library from its own local tracks, with the catalogs as
+    /// they now are (no rescan).
+    fn rebuild_library(&mut self) {
+        let local: Vec<Track> = self.tracks.iter().filter(|t| t.remote.is_none()).cloned().collect();
+        self.set_library(local);
     }
 
     // ── Browsing and downloading from a server ────────────────────────────────
@@ -2415,14 +2782,7 @@ impl App {
             return;
         };
         self.remote_covers.insert(key.clone(), Cover::Loading);
-        if self.remote_art_tx.is_none() {
-            self.remote_art_tx = Some(spawn_remote_art_worker(self.tx.clone(), self.waker.clone()));
-        }
-        let _ = self
-            .remote_art_tx
-            .as_ref()
-            .unwrap()
-            .send((key, client, cover));
+        let _ = self.remote_art_sender().send((CoverFor::Page(key), client, cover));
     }
 
     /// Replaces the server clients (previews and tests).
@@ -2709,8 +3069,13 @@ impl App {
         let root = &self.lib_root;
         let mut order: Vec<usize> = (0..tracks.len()).collect();
         match self.sort {
+            // A server's title has no file: after the files, by album.
             Sort::Folders => order.sort_by_cached_key(|&i| {
-                path_key(tracks[i].path.strip_prefix(root).unwrap_or(&tracks[i].path))
+                let t = &tracks[i];
+                if t.remote.is_some() {
+                    return (true, remote_key(t));
+                }
+                (false, path_key(t.path.strip_prefix(root).unwrap_or(&t.path)))
             }),
             Sort::Title => order.sort_by_cached_key(|&i| natural(&tracks[i].title)),
             Sort::Artist => order.sort_by_cached_key(|&i| {
@@ -2774,6 +3139,15 @@ impl App {
 
     /// Folder of a track, relative to the library folder ("" at its top).
     pub fn folder_of(&self, track: usize) -> String {
+        // A server's title has no folder: it goes under its server's name.
+        if let Some(r) = &self.tracks[track].remote {
+            return self
+                .sources
+                .sources()
+                .iter()
+                .find(|s| s.id == r.source)
+                .map_or_else(|| "Serveur".to_string(), |s| s.name.clone());
+        }
         let path = &self.tracks[track].path;
         let dir = path.parent().unwrap_or(path);
         let rel = dir.strip_prefix(&self.lib_root).unwrap_or(dir);
@@ -2815,6 +3189,10 @@ impl App {
     fn album_folders(&self, album: usize) -> Vec<PathBuf> {
         let mut folders: Vec<PathBuf> = Vec::new();
         for &t in &self.albums[album].tracks {
+            // A server's title has no folder.
+            if self.tracks[t].remote.is_some() {
+                continue;
+            }
             let folder = self.tracks[t].path.parent().unwrap_or(Path::new(""));
             if !folders.iter().any(|f| f == folder) {
                 folders.push(folder.to_path_buf());
@@ -2944,12 +3322,29 @@ impl App {
 
     // ── Internals ─────────────────────────────────────────────────────────────
 
+    /// Shows `tracks` (the files on the device) with the servers' titles
+    /// they do not already have.
     pub(crate) fn set_library(&mut self, tracks: Vec<Track>) {
         let current = self.player.current.clone();
         // The associations apply to this fresh copy, never to tracks already
         // changed by an earlier call.
         let mut tracks = tracks;
-        let album_artist = self.album_artists.apply(&mut tracks);
+        let mut album_artist = self.album_artists.apply(&mut tracks);
+        let remote = self.merge_catalogs(&tracks);
+        // A title joining a local album takes that album's chosen artist.
+        let chosen: HashMap<(&str, &str), &String> = tracks
+            .iter()
+            .zip(&album_artist)
+            .filter_map(|(t, a)| Some(((t.album.as_str(), t.artist.as_str()), a.as_ref()?)))
+            .collect();
+        let remote_artist: Vec<Option<String>> = remote
+            .iter()
+            .map(|t| chosen.get(&(t.album.as_str(), t.artist.as_str())).map(|a| (*a).clone()))
+            .collect();
+        album_artist.extend(remote_artist);
+        *services().remote_tracks.write().unwrap_or_else(|e| e.into_inner()) =
+            remote.iter().map(|t| (t.id.clone(), t.clone())).collect();
+        tracks.extend(remote);
         self.tracks = tracks;
         self.haystack = self
             .tracks
@@ -2977,18 +3372,23 @@ impl App {
                     artist,
                     year: t.year,
                     tracks: Vec::new(),
+                    has_local: false,
                 });
                 albums.len() - 1
             });
             albums[a].tracks.push(i);
+            albums[a].has_local |= t.remote.is_none();
         }
         for a in &mut albums {
             let tracks = &self.tracks;
             a.tracks.sort_by_cached_key(|&i| {
-                (
-                    tracks[i].track_number.unwrap_or(u32::MAX),
-                    path_key(&tracks[i].path),
-                )
+                let t = &tracks[i];
+                // A server's title has no file name: its title stands in.
+                let name = match &t.remote {
+                    Some(_) => vec![natural(&t.title)],
+                    None => path_key(&t.path),
+                };
+                (t.track_number.unwrap_or(u32::MAX), name)
             });
         }
         albums.sort_by_cached_key(|a| normalize(&a.title));
@@ -3005,6 +3405,7 @@ impl App {
             self.tracks
                 .iter()
                 .enumerate()
+                .filter(|(_, t)| t.remote.is_none())
                 .map(|(i, t)| (i, t.path.as_path())),
         );
 
@@ -3041,21 +3442,79 @@ impl App {
         }
     }
 
+    /// The servers' titles to add to these local tracks, with `remote_index`
+    /// filled for them. The Subsonic sources are taken in their stored order.
+    fn merge_catalogs(&mut self, local: &[Track]) -> Vec<Track> {
+        self.remote_index.clear();
+        let downloaded: HashSet<RemoteRef> = self.book().index.refs().cloned().collect();
+        let mut out = Vec::new();
+        for source in self.sources.sources() {
+            if source.kind != SourceKind::Subsonic {
+                continue;
+            }
+            let Some(cat) = self.catalogs.get(&source.id) else {
+                continue;
+            };
+            let added = catalog::merge(local, &cat.tracks, &|r| downloaded.contains(r));
+            let at: HashMap<&str, usize> = cat
+                .tracks
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.r#ref.item.as_str(), i))
+                .collect();
+            for t in &added {
+                if let Some(i) = t.remote.as_ref().and_then(|r| at.get(r.item.as_str())) {
+                    self.remote_index.insert(t.id.clone(), (source.id.clone(), *i));
+                }
+            }
+            out.extend(added);
+        }
+        out
+    }
+
     fn request_cover(&mut self, album: usize) {
         if self.requested.get(album).copied().unwrap_or(true) {
             return;
         }
         self.requested[album] = true;
         self.covers.insert(album, Cover::Loading);
+        // The picture of a file of the album, else the server's cover.
+        let local = self.albums[album]
+            .tracks
+            .iter()
+            .copied()
+            .find(|&t| self.tracks[t].remote.is_none());
+        let Some(first) = local else {
+            self.request_album_cover_from_server(album);
+            return;
+        };
         if self.art_tx.is_none() {
             self.art_tx = Some(spawn_artwork_worker(self.tx.clone(), self.waker.clone()));
         }
-        let first = self.albums[album].tracks[0];
         let _ = self
             .art_tx
             .as_ref()
             .unwrap()
             .send((album, self.tracks[first].id.clone()));
+    }
+
+    /// The cover of an album that only servers have (see `remote_cover`).
+    fn request_album_cover_from_server(&mut self, album: usize) {
+        let found = self.albums[album].tracks.iter().find_map(|&t| {
+            let cover = self.remote_track(t)?.cover.clone()?;
+            Some((self.tracks[t].remote.as_ref()?.source.clone(), cover))
+        });
+        let client = found.as_ref().and_then(|(source, _)| self.client(source));
+        let (Some((_, cover)), Some(client)) = (found, client) else {
+            self.covers.insert(album, Cover::Missing);
+            return;
+        };
+        self.remote_art_sender().send((CoverFor::Album(album), client, cover)).ok();
+    }
+
+    fn remote_art_sender(&mut self) -> &Sender<CoverRequest> {
+        self.remote_art_tx
+            .get_or_insert_with(|| spawn_remote_art_worker(self.tx.clone(), self.waker.clone()))
     }
 
     /// The playing track's artwork is always wanted (player bar, full screen).
@@ -3080,9 +3539,13 @@ fn cover_key(source: &SourceId, cover: &str) -> String {
 fn spawn_remote_art_worker(tx: Sender<Msg>, waker: Option<Waker>) -> Sender<CoverRequest> {
     let (req_tx, req_rx) = channel::<CoverRequest>();
     std::thread::spawn(move || {
-        while let Ok((key, client, cover)) = req_rx.recv() {
+        while let Ok((target, client, cover)) = req_rx.recv() {
             let art = client.cover(&cover, 320).ok();
-            if tx.send(Msg::RemoteCover(key, art)).is_err() {
+            let msg = match target {
+                CoverFor::Page(key) => Msg::RemoteCover(key, art),
+                CoverFor::Album(album) => Msg::Artwork(album, art),
+            };
+            if tx.send(msg).is_err() {
                 break;
             }
             if let Some(w) = &waker {
@@ -3277,6 +3740,16 @@ fn drain_messages(s: &mut App) -> bool {
                 s.receiving_from = None;
                 s.refresh();
             }
+            Msg::CatalogLoaded(id, catalog) => s.on_catalog_loaded(id, catalog),
+            Msg::CatalogsReady => {
+                // Launch: every server is synced once its saved catalog shows.
+                s.catalogs_loading = false;
+                let ids: Vec<SourceId> = s.sources.sources().iter().map(|x| x.id.clone()).collect();
+                for id in ids {
+                    s.sync_catalog(&id);
+                }
+            }
+            Msg::CatalogSynced(id, result) => s.on_catalog_synced(id, result),
         }
         changed |= redraw;
     }
@@ -3306,6 +3779,11 @@ pub fn setup(s: &mut App, waker: Waker) {
         let _ = services().player.lock().unwrap().set_volume(1.0);
     }
     if !s.demo {
+        let ids: Vec<SourceId> = s.sources.sources().iter().map(|x| x.id.clone()).collect();
+        for id in &ids {
+            s.connect_source(id);
+        }
+        s.load_catalogs();
         s.access = platform::storage_access();
         // The downloads are scanned even without the permission; the music
         // folder is scanned again when Android grants it (see `poll`).
@@ -3400,7 +3878,16 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     // the UI sleeps in the background; ticked here too for a smooth
     // position while the UI draws).
     let was = s.player.clone();
-    services().player.lock().unwrap().tick();
+    let error = {
+        let mut p = services().player.lock().unwrap();
+        p.tick();
+        p.take_error()
+    };
+    // What failed here, or on the playback thread meanwhile.
+    for e in session::take_errors().into_iter().chain(error) {
+        s.toast(e);
+        changed = true;
+    }
     let snap = PlayerSnap::read().shown(session::ducked());
     if snap != was {
         let track_changed = snap.current != was.current;
@@ -3433,6 +3920,11 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         changed = true;
         tx.wake_after(Duration::from_secs(1));
     }
+    // The servers' catalogs are synced again from time to time.
+    s.sync_due_catalogs();
+    if s.sources.sources().iter().any(|x| x.kind == SourceKind::Subsonic) {
+        tx.wake_after(Duration::from_secs(60));
+    }
     changed
 }
 
@@ -3451,6 +3943,35 @@ pub fn fmt_time(sec: f64) -> String {
     } else {
         format!("{}:{:02}", s / 60, s % 60)
     }
+}
+
+/// Seconds since the UNIX epoch.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Is a catalog sync due? Online: when the catalog is 6 h old (or missing)
+/// and no sync started in the last 6 h. Offline: every 2 min, to see when
+/// the network is back.
+pub(crate) fn sync_due(online: bool, synced_at: Option<u64>, now: u64, since_last: Option<Duration>) -> bool {
+    if !online {
+        return since_last.is_none_or(|d| d >= OFFLINE_RETRY);
+    }
+    let stale = synced_at.is_none_or(|t| now.saturating_sub(t) >= SYNC_EVERY.as_secs());
+    stale && since_last.is_none_or(|d| d >= SYNC_EVERY)
+}
+
+/// Order of a server's title among others (it has no path): artist, album,
+/// number, title.
+fn remote_key(t: &Track) -> Vec<String> {
+    vec![
+        natural(&t.artist),
+        natural(&t.album),
+        format!("{:012}", t.track_number.unwrap_or(u32::MAX)),
+        natural(&t.title),
+    ]
 }
 
 /// Case-insensitive key of a path, for collision checks.

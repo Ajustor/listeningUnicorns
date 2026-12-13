@@ -49,6 +49,10 @@ pub fn build<'a>(
     let mut file_names: HashMap<usize, String> = HashMap::new();
 
     for (t, path) in tracks {
+        // A server's title has no file, hence no folder.
+        if path.as_os_str().is_empty() {
+            continue;
+        }
         file_names.insert(
             t,
             natural(&path.file_name().unwrap_or_default().to_string_lossy()),
@@ -193,5 +197,17 @@ mod tests {
         );
         assert_eq!(nodes[nodes[0].children[0]].name, "Alb");
         assert_eq!(nodes.len(), 2);
+    }
+
+    #[test]
+    fn tracks_without_a_file_are_left_out() {
+        // A server's title has an empty path: it has no folder.
+        let nodes = build(
+            Path::new("/m"),
+            None,
+            [(0, Path::new("/m/A/a.mp3")), (1, Path::new(""))],
+        );
+        assert_eq!(nodes[0].all, [0]);
+        assert!(nodes[0].tracks.is_empty());
     }
 }

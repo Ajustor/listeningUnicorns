@@ -323,6 +323,36 @@ impl PlayerUseCase {
         Ok(())
     }
 
+    /// Take the tracks `gone` accepts out of the queue (their source went
+    /// away). If the current one goes, the next kept track plays when one was
+    /// playing; otherwise playback stops.
+    pub fn remove_tracks(&mut self, gone: &dyn Fn(&TrackId) -> bool) -> Result<(), DomainError> {
+        let current = self.state.current_track_id.clone();
+        let current_gone = self.external.is_none() && current.as_ref().is_some_and(gone);
+        let next = match (current_gone, self.queue.current_index()) {
+            (true, Some(i)) => self.queue.tracks()[i + 1..].iter().find(|t| !gone(t)).cloned(),
+            _ => None,
+        };
+        self.queue.retain(|t| !gone(t));
+        if self.before_external.as_ref().is_some_and(|(id, ..)| gone(id)) {
+            self.before_external = None;
+        }
+        if !current_gone {
+            self.announce_next(current.as_ref(), false);
+            return Ok(());
+        }
+        let playing = self.state.status == PlaybackStatus::Playing;
+        match next {
+            Some(id) if playing => {
+                if let Some(i) = self.queue.tracks().iter().position(|t| *t == id) {
+                    self.queue.set_current(i);
+                }
+                self.play_track(&id)
+            }
+            _ => self.stop(),
+        }
+    }
+
     pub fn get_state(&self) -> &PlayerState {
         &self.state
     }

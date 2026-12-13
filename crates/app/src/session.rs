@@ -349,6 +349,15 @@ pub fn clear_duck() {
     }
 }
 
+/// What the player could not play while the playback thread ticked it, for
+/// the UI to show (oldest first).
+static ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The playback errors not shown yet.
+pub fn take_errors() -> Vec<String> {
+    std::mem::take(&mut *ERRORS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Starts the playback thread (once). It wakes the UI when something it
 /// shows changes; while the UI sleeps the wake-up just waits for it.
 pub fn start(waker: Waker) {
@@ -367,7 +376,12 @@ pub fn start(waker: Waker) {
                             s.on_focus(p, change);
                         }
                         Playback::tick(p);
-                        p.key() != before
+                        let error = p.take_error();
+                        let failed = error.is_some();
+                        if let Some(e) = error {
+                            ERRORS.lock().unwrap_or_else(|e| e.into_inner()).push(e);
+                        }
+                        failed || p.key() != before
                     });
                     if changed {
                         waker();

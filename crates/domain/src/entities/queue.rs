@@ -52,6 +52,16 @@ impl Queue {
         self.append_at = None;
     }
 
+    /// Keep only the tracks `keep` accepts, in their order. The current track
+    /// stays current if kept; otherwise nothing is current.
+    pub fn retain(&mut self, keep: impl Fn(&TrackId) -> bool) {
+        let current = self.current().cloned().filter(|c| keep(c));
+        self.original.retain(&keep);
+        self.tracks.retain(&keep);
+        self.current_index = current.and_then(|c| self.tracks.iter().position(|t| *t == c));
+        self.append_at = None;
+    }
+
     pub fn clear(&mut self) {
         self.original.clear();
         self.tracks.clear();
@@ -242,6 +252,37 @@ mod tests {
         assert_eq!(q.current(), Some(&list[1]));
         q.unshuffle();
         assert_eq!(q.tracks(), &list[..]);
+    }
+
+    #[test]
+    fn retain_keeps_the_current_track_and_the_order() {
+        let list = ids(5);
+        let mut q = Queue::new();
+        q.replace(list.clone());
+        q.set_current(3);
+        q.retain(|t| *t != list[1] && *t != list[4]);
+        assert_eq!(
+            q.tracks(),
+            &[list[0].clone(), list[2].clone(), list[3].clone()]
+        );
+        assert_eq!(q.current(), Some(&list[3]));
+        q.shuffle();
+        q.retain(|t| *t != list[0]);
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.current(), Some(&list[3]));
+        q.unshuffle();
+        assert_eq!(q.tracks(), &[list[2].clone(), list[3].clone()]);
+    }
+
+    #[test]
+    fn retain_without_the_current_track_leaves_none_current() {
+        let list = ids(3);
+        let mut q = Queue::new();
+        q.replace(list.clone());
+        q.set_current(1);
+        q.retain(|t| *t != list[1]);
+        assert_eq!(q.current(), None);
+        assert_eq!(q.tracks(), &[list[0].clone(), list[2].clone()]);
     }
 
     #[test]

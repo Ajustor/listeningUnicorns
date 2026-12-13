@@ -544,8 +544,13 @@ impl Inner {
         let (path, position, playing) = {
             let p = lock(self.ctx.player);
             let status = p.get_state().status;
+            // A server's title has no file to cast (the app refuses such a queue).
             let path = (status != PlaybackStatus::Stopped)
-                .then(|| p.current_track().map(|t| t.path))
+                .then(|| {
+                    p.current_track()
+                        .filter(|t| t.remote.is_none())
+                        .map(|t| t.path)
+                })
                 .flatten();
             (path, audio.position(), status == PlaybackStatus::Playing)
         };
@@ -816,7 +821,8 @@ impl Inner {
         if status == PlaybackStatus::Stopped {
             return;
         }
-        let Some(track) = p.current_track() else {
+        // A server's title is never cast (see `App::cast_to`): nothing to resume.
+        let Some(track) = p.current_track().filter(|t| t.remote.is_none()) else {
             return;
         };
         if let Err(e) = local.play(&track.path, position) {

@@ -1368,6 +1368,8 @@ mod remote {
         whole: AtomicBool,
         /// The `skip` set of each `download_album` call.
         skips: std::sync::Mutex<Vec<std::collections::HashSet<RemoteRef>>>,
+        /// Streams send nothing while set.
+        hold_stream: Arc<AtomicBool>,
     }
 
     impl FakeSource {
@@ -1382,6 +1384,7 @@ mod remote {
                 pings: AtomicUsize::new(0),
                 whole: AtomicBool::new(false),
                 skips: std::sync::Mutex::new(Vec::new()),
+                hold_stream: Arc::new(AtomicBool::new(false)),
             })
         }
 
@@ -1519,6 +1522,40 @@ mod remote {
                 .map_err(|e| SourceError::Io(e.to_string()))?;
             progress(5, Some(5));
             Ok(())
+        }
+
+        /// Marées (all three titles, which the test library has too, plus
+        /// a fourth) and Reflux, which only the server has.
+        fn catalog(
+            &self,
+            _progress: &mut dyn FnMut(usize),
+        ) -> Result<Vec<RemoteTrack>, SourceError> {
+            self.gate()?;
+            let mut all = self.tracks_of("al1");
+            all.push(self.track("t4", "Houle", "Marées", 4));
+            all.extend(self.tracks_of("al2"));
+            Ok(all)
+        }
+
+        fn open_stream(
+            &self,
+            _track: &RemoteRef,
+            _from: u64,
+        ) -> Result<application::ports::music_source_port::StreamBody, SourceError> {
+            struct Held(Arc<AtomicBool>);
+            impl std::io::Read for Held {
+                fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                    while self.0.load(SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(std::io::Error::other("coupé"))
+                }
+            }
+            Ok(application::ports::music_source_port::StreamBody {
+                reader: Box::new(Held(self.hold_stream.clone())),
+                total: None,
+                ext: "mp3".into(),
+            })
         }
 
         fn whole_albums(&self) -> bool {
@@ -2195,6 +2232,320 @@ mod remote {
         settle(&mut rt);
         tap(&mut rt, &format!("sources/browse/{id}"));
         assert_eq!(rt.state.view, View::Remote(id));
+    }
+
+    // ── Servers' catalogs in the library ─────────────────────────────────────
+
+    /// Syncs the catalog of `id` and waits for the answer.
+    fn synced(s: &mut App, id: &SourceId) {
+        s.sync_catalog(id);
+        assert!(s.syncing.contains(id));
+        wait_for(s, |s| !s.syncing.contains(id));
+    }
+
+    fn index_of(s: &App, title: &str) -> usize {
+        s.tracks
+            .iter()
+            .position(|t| t.title == title)
+            .unwrap_or_else(|| panic!("{title} in the library"))
+    }
+
+    fn album_titles(s: &App, title: &str) -> Vec<String> {
+        let a = s.albums.iter().find(|a| a.title == title).unwrap();
+        a.tracks
+            .iter()
+            .map(|&i| s.tracks[i].title.clone())
+            .collect()
+    }
+
+    #[test]
+    fn catalog_tracks_show_in_albums() {
+        let (mut s, _fake, id, _root) = setup();
+        synced(&mut s, &id);
+        assert_eq!(s.catalogs[&id].tracks.len(), 6);
+        // The three titles of Marées the library has stay local only.
+        assert_eq!(s.tracks.len(), 6 + 3);
+        assert_eq!(
+            album_titles(&s, "Marées"),
+            ["Sel", "Phare", "Écume", "Houle"]
+        );
+        let marees = s.albums.iter().find(|a| a.title == "Marées").unwrap();
+        assert!(marees.has_local);
+        assert!(s.is_remote(index_of(&s, "Houle")));
+        assert!(!s.is_remote(index_of(&s, "Sel")));
+        let reflux = s.albums.iter().find(|a| a.title == "Reflux").unwrap();
+        assert!(!reflux.has_local);
+        assert_eq!(album_titles(&s, "Reflux"), ["Ressac", "Jusant"]);
+        // The player finds them.
+        let houle = s.tracks[index_of(&s, "Houle")].id.clone();
+        assert!(
+            crate::state::services()
+                .remote_tracks
+                .read()
+                .unwrap()
+                .contains_key(&houle)
+        );
+    }
+
+    #[test]
+    fn local_filter_hides_remote_only_albums() {
+        let (mut s, _fake, id, _root) = setup();
+        synced(&mut s, &id);
+        let titles = |s: &App| -> Vec<String> {
+            s.filtered_albums()
+                .iter()
+                .map(|&a| s.albums[a].title.clone())
+                .collect()
+        };
+        assert!(titles(&s).contains(&"Reflux".to_string()));
+        s.set_library_filter(crate::state::LibraryFilter::Local);
+        assert!(!titles(&s).contains(&"Reflux".to_string()));
+        assert!(titles(&s).contains(&"Marées".to_string()));
+        assert!(s.filtered().iter().all(|&i| !s.is_remote(i)));
+        assert_eq!(s.filtered().len(), 6);
+        s.search = rune::TextEdit::new("houle");
+        assert!(s.filtered().is_empty(), "search hides remote titles too");
+        s.search = rune::TextEdit::new("");
+        // An artist with local albums stays.
+        assert_eq!(s.filtered_artists().len(), 2);
+        s.set_library_filter(crate::state::LibraryFilter::All);
+        assert!(titles(&s).contains(&"Reflux".to_string()));
+        assert_eq!(s.filtered().len(), 9);
+    }
+
+    #[test]
+    fn scan_keeps_remote_tracks() {
+        let (mut s, _fake, id, _root) = setup();
+        synced(&mut s, &id);
+        let local: Vec<Track> = s
+            .tracks
+            .iter()
+            .filter(|t| t.remote.is_none())
+            .cloned()
+            .collect();
+        s.tx.send(crate::state::Msg::Scanned {
+            dir: PathBuf::from("/m"),
+            tracks: Some(local),
+            error: None,
+        })
+        .unwrap();
+        s.drain();
+        assert_eq!(s.tracks.len(), 9);
+        assert!(s.is_remote(index_of(&s, "Ressac")));
+    }
+
+    #[test]
+    fn failed_sync_keeps_the_old_catalog() {
+        let (mut s, fake, id, _root) = setup();
+        synced(&mut s, &id);
+        let before = s.catalogs[&id].clone();
+        assert!(s.online);
+        fake.fail.store(true, SeqCst);
+        let toasts = s.toasts.len();
+        synced(&mut s, &id);
+        assert_eq!(s.catalogs[&id], before);
+        assert_eq!(s.tracks.len(), 9);
+        assert!(!s.online, "the server could not be reached");
+        assert_eq!(s.toasts.len(), toasts, "an automatic sync fails quietly");
+
+        s.refresh_catalog(&id);
+        wait_for(&mut s, |s| !s.syncing.contains(&id));
+        assert_eq!(s.catalogs[&id], before);
+        assert_eq!(s.toasts.len(), toasts + 1, "« Actualiser » says it failed");
+
+        fake.fail.store(false, SeqCst);
+        synced(&mut s, &id);
+        assert!(s.online);
+    }
+
+    #[test]
+    fn removing_a_source_drops_its_remote_tracks() {
+        let (mut s, fake, id, _root) = setup();
+        synced(&mut s, &id);
+        s.connect_source(&id);
+        // A title of the source is loading when the source goes.
+        fake.hold_stream.store(true, SeqCst);
+        let houle = index_of(&s, "Houle");
+        let houle_id = s.tracks[houle].id.clone();
+        let list = vec![houle, index_of(&s, "Ressac")];
+        s.play_list(&list, 0);
+        {
+            let p = crate::state::services().player.lock().unwrap();
+            assert_eq!(p.get_state().current_track_id.as_ref(), Some(&houle_id));
+            assert!(p.get_state().loading);
+        }
+        s.ask_delete_source(&id);
+        fake.hold_stream.store(false, SeqCst);
+        assert!(s.catalogs.is_empty());
+        assert_eq!(s.tracks.len(), 6);
+        assert!(s.tracks.iter().all(|t| t.remote.is_none()));
+        assert!(s.albums.iter().all(|a| a.title != "Reflux"));
+        assert!(
+            crate::state::services()
+                .remote_tracks
+                .read()
+                .unwrap()
+                .is_empty()
+        );
+        let p = crate::state::services().player.lock().unwrap();
+        assert_eq!(p.get_state().current_track_id, None);
+        assert!(!p.get_state().loading);
+        assert!(p.queue().is_empty(), "its titles leave the queue");
+    }
+
+    #[test]
+    fn downloaded_remote_track_shows_once() {
+        let (mut s, _fake, id, _root) = setup();
+        // Downloaded without its number: only the download index ties it to the server.
+        let path = PathBuf::from("/m/Hors ligne/Reflux/Ressac.mp3");
+        let mut local: Vec<Track> = s.tracks.clone();
+        local.push(Track::new("Ressac", "Nova Lune", "Reflux", path.clone()));
+        s.set_library(local);
+        s.book().index.insert(path, fake_ref(&id, "u1"));
+        synced(&mut s, &id);
+        let ressac: Vec<usize> = (0..s.tracks.len())
+            .filter(|&i| s.tracks[i].title == "Ressac")
+            .collect();
+        assert_eq!(ressac.len(), 1);
+        assert!(!s.is_remote(ressac[0]));
+        assert_eq!(album_titles(&s, "Reflux"), ["Jusant", "Ressac"]);
+    }
+
+    fn fake_ref(id: &SourceId, item: &str) -> RemoteRef {
+        RemoteRef {
+            source: id.clone(),
+            item: item.into(),
+        }
+    }
+
+    #[test]
+    fn offline_tap_on_remote_track_toasts() {
+        let (mut s, _fake, id, _root) = setup();
+        synced(&mut s, &id);
+        s.online = false;
+        let before = crate::state::services()
+            .player
+            .lock()
+            .unwrap()
+            .get_state()
+            .current_track_id
+            .clone();
+        let houle = index_of(&s, "Houle");
+        s.play_list(&[houle], 0);
+        assert!(s.toasts.iter().any(|t| t.text == "Hors connexion"));
+        let after = crate::state::services()
+            .player
+            .lock()
+            .unwrap()
+            .get_state()
+            .current_track_id
+            .clone();
+        assert_eq!(after, before, "nothing starts");
+    }
+
+    #[test]
+    fn cast_refuses_a_queue_with_remote_tracks() {
+        let (mut s, _fake, id, _root) = setup();
+        synced(&mut s, &id);
+        let ids = vec![
+            s.tracks[index_of(&s, "Sel")].id.clone(),
+            s.tracks[index_of(&s, "Houle")].id.clone(),
+        ];
+        crate::state::services()
+            .player
+            .lock()
+            .unwrap()
+            .set_queue(ids);
+        s.cast_to(domain::entities::cast::CastDevice {
+            id: "salon".into(),
+            name: "Salon".into(),
+            host: "192.168.1.20".into(),
+            port: 4242,
+            proto: domain::entities::cast::CAST_PROTO,
+            kind: domain::entities::cast::DeviceKind::Chromecast,
+        });
+        crate::state::services()
+            .player
+            .lock()
+            .unwrap()
+            .set_queue(Vec::new());
+        assert!(
+            s.toasts
+                .iter()
+                .any(|t| t.text == "Cast des titres en streaming : bientôt"),
+            "{:?}",
+            s.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+        );
+        assert!(s.cast_waiting.is_none());
+    }
+
+    #[test]
+    fn sync_is_due_every_6_hours_and_every_2_minutes_offline() {
+        use crate::state::sync_due;
+        let h: u64 = 3600;
+        let min = |m: u64| Some(Duration::from_secs(m * 60));
+        // Online: a catalog 6 h old, unless a sync was tried meanwhile.
+        assert!(sync_due(true, None, 10 * h, None));
+        assert!(!sync_due(true, Some(5 * h), 10 * h, None));
+        assert!(sync_due(true, Some(4 * h), 10 * h, None));
+        assert!(!sync_due(true, Some(4 * h), 10 * h, min(30)));
+        // Offline: every 2 min, however fresh the catalog.
+        assert!(!sync_due(false, Some(10 * h), 10 * h, min(1)));
+        assert!(sync_due(false, Some(10 * h), 10 * h, min(2)));
+    }
+
+    #[test]
+    fn filter_is_remembered() {
+        use crate::state::LibraryFilter;
+        let cfg = config_dir();
+        let mut s = app_in(cfg.clone());
+        assert_eq!(s.library_filter, LibraryFilter::All);
+        s.demo = false;
+        s.set_library_filter(LibraryFilter::Local);
+        s.demo = true;
+        let again = App::new_with_config_dir(cfg);
+        assert_eq!(again.library_filter, LibraryFilter::Local);
+    }
+
+    /// Release only (`cargo test --release -- --ignored`): about 330 ms in a
+    /// debug build.
+    #[test]
+    #[ignore]
+    fn merge_of_20k_remote_tracks_is_fast() {
+        let (mut s, _fake, id, _root) = setup();
+        let tracks: Vec<RemoteTrack> = (0..20_000)
+            .map(|i| RemoteTrack {
+                r#ref: fake_ref(&id, &format!("x{i}")),
+                title: format!("Titre {i}"),
+                artist: format!("Artiste {}", i / 200),
+                album: format!("Album {}", i / 12),
+                album_id: Some(format!("al{}", i / 12)),
+                track_number: Some(i % 12 + 1),
+                duration: Some(Duration::from_secs(200)),
+                size: None,
+                suffix: "mp3".into(),
+                cover: Some(format!("al{}", i / 12)),
+            })
+            .collect();
+        for i in 0..500 {
+            s.book().index.insert(
+                PathBuf::from(format!("/dl/{i}.mp3")),
+                fake_ref(&id, &format!("x{}", i * 7)),
+            );
+        }
+        s.catalogs.insert(
+            id.clone(),
+            infrastructure::persistence::catalog_store::Catalog {
+                synced_at: 1,
+                tracks,
+            },
+        );
+        let local: Vec<Track> = s.tracks.clone();
+        let start = Instant::now();
+        s.set_library(local);
+        let took = start.elapsed();
+        assert_eq!(s.tracks.len(), 6 + 20_000 - 500);
+        assert!(took < Duration::from_millis(200), "took {took:?}");
     }
 }
 

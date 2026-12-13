@@ -96,6 +96,11 @@ impl DownloadIndex {
         self.entries.keys().map(PathBuf::as_path)
     }
 
+    /// Les origines de tous les téléchargements connus.
+    pub fn refs(&self) -> impl Iterator<Item = &RemoteRef> {
+        self.entries.values()
+    }
+
     /// Tous les chemins locaux téléchargés depuis la source `s`.
     pub fn paths_of_source(&self, s: &SourceId) -> Vec<PathBuf> {
         self.entries

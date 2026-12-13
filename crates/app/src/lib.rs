@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 
 use application::cast::SwitchableAudio;
+use application::layered_repository::{LayeredRepository, RemoteTracks};
 use application::ports::audio_port::AudioPort;
 use application::usecases::{
     download_usecase::DownloadUseCase, library_usecase::LibraryUseCase,
@@ -28,7 +29,7 @@ use application::usecases::{
 use domain::repositories::track_repository::TrackRepository;
 use infrastructure::{
     audio::rodio_player::RodioPlayer, local::file_scanner::LocalFileScanner,
-    persistence::in_memory_repository::InMemoryTrackRepository,
+    persistence::in_memory_repository::InMemoryTrackRepository, remote::stream_cache::StreamCache,
 };
 use rune::{App, AppSpec};
 
@@ -41,10 +42,24 @@ fn default_music_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Ceiling of the files of the titles played from a server.
+const STREAM_CACHE_BYTES: u64 = 500 * 1024 * 1024;
+
+/// Where the titles played from a server are kept: the app's cache folder.
+fn stream_cache_dir() -> PathBuf {
+    dirs::cache_dir()
+        .or_else(dirs::config_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("listening-unicorns")
+        .join("stream")
+}
+
 /// Builds the services (audio, library) the UI talks to.
 pub fn install_services() {
     let repository: Arc<RwLock<dyn TrackRepository>> =
         Arc::new(RwLock::new(InMemoryTrackRepository::new()));
+    let remote_tracks: RemoteTracks = Arc::default();
+    let stream_cache = StreamCache::new(stream_cache_dir(), STREAM_CACHE_BYTES);
     let scanner = Arc::new(LocalFileScanner::new());
     // An audio backend that cannot start (no device, or a platform where the
     // backend panics) must not take the UI down: fall back to silence.
@@ -57,7 +72,7 @@ pub fn install_services() {
             Ok((player, stream)) => {
                 // The output stream must outlive the app; it is never dropped.
                 std::mem::forget(stream);
-                Arc::new(player)
+                Arc::new(player.with_stream_cache(stream_cache.clone()))
             }
             Err(e) => {
                 eprintln!("Audio indisponible : {e}");
@@ -66,13 +81,22 @@ pub fn install_services() {
         };
     // Casting swaps the output under the player (see `cast`).
     let audio = Arc::new(SwitchableAudio::new(audio));
+    // The player also finds the servers' titles; the library sees files only.
+    let layered: Arc<RwLock<dyn TrackRepository>> = Arc::new(RwLock::new(LayeredRepository::new(
+        repository.clone(),
+        remote_tracks.clone(),
+    )));
+    let mut player = PlayerUseCase::new(audio.clone(), layered);
+    player.set_resolver(stream_cache.clone());
     state::install(state::Services {
-        player: Mutex::new(PlayerUseCase::new(audio.clone(), repository.clone())),
+        player: Mutex::new(player),
         audio,
         repository: repository.clone(),
         library: Arc::new(LibraryUseCase::new(scanner, repository)),
         downloads: Arc::new(DownloadUseCase::new(Arc::new(state::download_event))),
         default_dir: default_music_dir(),
+        remote_tracks,
+        stream_cache,
     });
 }
 

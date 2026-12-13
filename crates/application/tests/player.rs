@@ -679,3 +679,42 @@ fn enqueue_in_shuffle_keeps_batch_order() {
     }
     assert_eq!(order, &ids[4..8]);
 }
+
+#[test]
+fn removing_the_playing_track_moves_to_the_next_kept() {
+    let (mut p, audio, ids) = setup(4);
+    p.play_queue(ids.clone(), 1).unwrap();
+    let gone = [ids[1].clone(), ids[2].clone()];
+    p.remove_tracks(&|id| gone.contains(id)).unwrap();
+    assert_eq!(p.queue().tracks(), &[ids[0].clone(), ids[3].clone()]);
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[3]));
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert_eq!(played(&audio).last().unwrap(), &PathBuf::from("/m/3.mp3"));
+}
+
+#[test]
+fn removing_the_playing_track_with_nothing_after_stops() {
+    let (mut p, _, ids) = setup(3);
+    p.play_queue(ids.clone(), 2).unwrap();
+    p.remove_tracks(&|id| *id == ids[2]).unwrap();
+    assert_eq!(p.get_state().status, PlaybackStatus::Stopped);
+    assert_eq!(p.get_state().current_track_id, None);
+    assert_eq!(p.queue().tracks(), &ids[..2]);
+}
+
+#[test]
+fn removing_other_tracks_keeps_playing() {
+    let (mut p, audio, ids) = setup(4);
+    p.play_queue(ids.clone(), 1).unwrap();
+    let plays = played(&audio).len();
+    p.remove_tracks(&|id| *id == ids[2]).unwrap();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert_eq!(p.queue().current(), Some(&ids[1]));
+    assert_eq!(
+        p.queue().tracks(),
+        &[ids[0].clone(), ids[1].clone(), ids[3].clone()]
+    );
+    assert_eq!(played(&audio).len(), plays, "playback is not cut");
+    p.skip_to_next().unwrap();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[3]));
+}

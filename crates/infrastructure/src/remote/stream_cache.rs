@@ -191,8 +191,13 @@ impl StreamCache {
         self.clients.lock().unwrap().insert(source, client);
     }
 
+    /// La source est supprimée : plus aucun téléchargement ne peut partir pour elle.
+    pub fn remove_client(&self, source: &SourceId) {
+        self.clients.lock().unwrap().remove(source);
+    }
+
     /// Arrête les téléchargements de la source et efface ses fichiers. Son client reste
-    /// connu : `set_client` le remplace.
+    /// connu : `set_client` le remplace, `remove_client` l'oublie.
     pub fn forget_source(&self, source: &SourceId) {
         let mut st = self.state.lock().unwrap();
         let mine: Vec<String> = st
@@ -1297,6 +1302,19 @@ mod tests {
             "le titre en cours reste"
         );
         assert!(media_path(dir.path(), &b).exists(), "le suivant reste");
+    }
+
+    #[test]
+    fn removed_client_downloads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = SourceId::new();
+        let (fake, _opens) = Fake::new(&[("a", bytes(10 * KIB, 4))], &[]);
+        let cache = fast(dir.path(), u64::MAX);
+        cache.set_client(src.clone(), fake.clone());
+        cache.remove_client(&src);
+        let a = track(&src, "a");
+        assert!(matches!(cache.resolve(&a), Resolved::Failed(_)));
+        assert_eq!(fake.open_count(), 0);
     }
 
     #[test]
