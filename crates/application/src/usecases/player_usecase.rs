@@ -9,6 +9,30 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+/// Kept between a seek and the end of what is received: the share of bytes
+/// only estimates the share of time.
+const SEEK_MARGIN: Duration = Duration::from_secs(5);
+
+/// Where a seek to `target` may go in a file of `duration` of which
+/// `received` (see `AudioPort::received_share`) is there: back anywhere, but
+/// forward only up to what is received, less a margin, so the output never
+/// waits for the network.
+pub fn seek_target(
+    target: Duration,
+    duration: Duration,
+    received: Option<f64>,
+    position: Duration,
+) -> Duration {
+    let Some(share) = received else {
+        return target;
+    };
+    let limit = duration
+        .mul_f64(share.clamp(0.0, 1.0))
+        .saturating_sub(SEEK_MARGIN)
+        .max(position);
+    target.min(limit)
+}
+
 pub struct PlayerUseCase {
     audio: Arc<dyn AudioPort>,
     repository: Arc<RwLock<dyn TrackRepository>>,
@@ -234,7 +258,15 @@ impl PlayerUseCase {
         Ok(())
     }
 
+    /// Seeks the playing track; in a file still downloading, forward only up
+    /// to what is received (see `seek_target`).
     pub fn seek(&mut self, position: Duration) -> Result<(), DomainError> {
+        let duration = self
+            .current_track()
+            .and_then(|t| t.duration)
+            .unwrap_or(Duration::ZERO);
+        let received = self.audio.received_share();
+        let position = seek_target(position, duration, received, self.state.position);
         self.audio.seek(position)?;
         self.state.position = position;
         Ok(())
@@ -376,6 +408,9 @@ impl PlayerUseCase {
                     self.announce_next(Some(&track.id), true);
                 }
                 let _ = self.settle(resolved);
+            } else {
+                // Gone from the library while loading: nothing left to load.
+                let _ = self.stop();
             }
             return;
         }

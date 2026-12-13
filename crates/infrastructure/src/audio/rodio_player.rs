@@ -57,7 +57,8 @@ impl StallWatch {
 }
 
 struct SinkState {
-    sink: Sink,
+    /// Shared with a seek still waiting for its bytes (see `seek`).
+    sink: Arc<Sink>,
     /// The file playing, to start it again on a new output.
     path: PathBuf,
 }
@@ -157,7 +158,7 @@ impl RodioPlayer {
         }
 
         let old = self.inner.lock().unwrap().replace(SinkState {
-            sink,
+            sink: Arc::new(sink),
             path: path.to_path_buf(),
         });
         if let Some(old) = old {
@@ -221,14 +222,41 @@ impl AudioPort for RodioPlayer {
         Ok(())
     }
 
+    /// `try_seek` waits for the audio thread to seek. In a file still
+    /// downloading, that thread may be waiting for bytes: the seek then runs on
+    /// its own thread, so the caller (the UI, holding the player) never waits
+    /// for the network. A later seek replaces it and lets its thread go.
     fn seek(&self, position: Duration) -> Result<(), DomainError> {
-        if let Some(s) = self.inner.lock().unwrap().as_ref() {
-            s.sink
-                .try_seek(position)
+        let Some((sink, path)) = self
+            .inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| (s.sink.clone(), s.path.clone()))
+        else {
+            return Ok(());
+        };
+        let growing = self
+            .stream_cache
+            .as_ref()
+            .is_some_and(|c| c.is_growing(&path));
+        if growing {
+            let _ = std::thread::Builder::new()
+                .name("seek".into())
+                .spawn(move || {
+                    let _ = sink.try_seek(position);
+                });
+        } else {
+            sink.try_seek(position)
                 .map_err(|e| DomainError::Audio(e.to_string()))?;
         }
         self.watch.lock().unwrap().reset();
         Ok(())
+    }
+
+    fn received_share(&self) -> Option<f64> {
+        let path = self.inner.lock().unwrap().as_ref()?.path.clone();
+        self.stream_cache.as_ref()?.received_share(&path)
     }
 
     fn set_volume(&self, volume: f32) -> Result<(), DomainError> {

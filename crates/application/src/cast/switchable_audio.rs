@@ -81,6 +81,9 @@ impl AudioPort for SwitchableAudio {
     fn heal(&self) {
         self.cur().heal()
     }
+    fn received_share(&self) -> Option<f64> {
+        self.cur().received_share()
+    }
     fn set_next(&self, next: Option<&Path>) {
         *self.next.lock().unwrap_or_else(|e| e.into_inner()) = next.map(Path::to_path_buf);
         self.cur().set_next(next)

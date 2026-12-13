@@ -21,6 +21,13 @@ pub trait AudioPort: Send + Sync {
     /// on where it was.
     fn heal(&self) {}
 
+    /// Share (0 to 1) of the playing file already received while it still
+    /// downloads, 0 when its size is unknown; `None` when it is all there.
+    /// Seeking past it would wait for the network.
+    fn received_share(&self) -> Option<f64> {
+        None
+    }
+
     /// The track that follows the one being played (`None`: nothing does),
     /// announced before each `play` so an output can chain it gaplessly.
     fn set_next(&self, _next: Option<&Path>) {}

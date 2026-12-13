@@ -21,6 +21,9 @@ struct FakeAudio {
     paused: Mutex<bool>,
     calls: Mutex<Vec<String>>,
     volumes: Mutex<Vec<f32>>,
+    seeks: Mutex<Vec<Duration>>,
+    /// What `received_share` answers.
+    share: Mutex<Option<f64>>,
 }
 
 impl AudioPort for FakeAudio {
@@ -45,8 +48,12 @@ impl AudioPort for FakeAudio {
     fn stop(&self) -> Result<(), DomainError> {
         Ok(())
     }
-    fn seek(&self, _: Duration) -> Result<(), DomainError> {
+    fn seek(&self, to: Duration) -> Result<(), DomainError> {
+        self.seeks.lock().unwrap().push(to);
         Ok(())
+    }
+    fn received_share(&self) -> Option<f64> {
+        *self.share.lock().unwrap()
     }
     fn set_volume(&self, v: f32) -> Result<(), DomainError> {
         self.volumes.lock().unwrap().push(v);
@@ -460,6 +467,48 @@ fn setup_mixed(
     (p, audio, resolver, ids)
 }
 
+/// Like `setup_mixed`, with the library kept for the test to change, and
+/// every track 200 s long.
+#[allow(clippy::type_complexity)]
+fn setup_mixed_repo(
+    remote: &[bool],
+) -> (
+    PlayerUseCase,
+    Arc<FakeAudio>,
+    Arc<FakeResolver>,
+    Vec<TrackId>,
+    Arc<RwLock<Repo>>,
+) {
+    let (p, audio, resolver, ids) = setup_mixed(remote);
+    drop(p);
+    let mut repo = Repo::default();
+    for (i, (&r, id)) in remote.iter().zip(&ids).enumerate() {
+        let mut t = if r {
+            let mut t = Track::new(format!("r{i}"), "a", "b", PathBuf::new());
+            t.remote = Some(RemoteRef {
+                source: SourceId::new(),
+                item: format!("item{i}"),
+            });
+            t
+        } else {
+            Track::new(
+                format!("t{i}"),
+                "a",
+                "b",
+                PathBuf::from(format!("/m/{i}.mp3")),
+            )
+        };
+        t.id = id.clone();
+        t.duration = Some(Duration::from_secs(200));
+        repo.save(t).unwrap();
+    }
+    let repo = Arc::new(RwLock::new(repo));
+    let dyn_repo: Arc<RwLock<dyn TrackRepository>> = repo.clone();
+    let mut p = PlayerUseCase::new(audio.clone(), dyn_repo);
+    p.set_resolver(resolver.clone());
+    (p, audio, resolver, ids, repo)
+}
+
 fn played(a: &FakeAudio) -> Vec<PathBuf> {
     a.played.lock().unwrap().clone()
 }
@@ -717,4 +766,49 @@ fn removing_other_tracks_keeps_playing() {
     assert_eq!(played(&audio).len(), plays, "playback is not cut");
     p.skip_to_next().unwrap();
     assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[3]));
+}
+
+// --- Seeking in a file still downloading ---
+
+use application::usecases::player_usecase::seek_target;
+
+#[test]
+fn seek_target_stays_within_what_is_received() {
+    let s = Duration::from_secs;
+    // Whole file there: anywhere.
+    assert_eq!(seek_target(s(150), s(200), None, s(10)), s(150));
+    // Half received: up to 100 s, less the margin.
+    assert_eq!(seek_target(s(150), s(200), Some(0.5), s(10)), s(95));
+    assert_eq!(seek_target(s(50), s(200), Some(0.5), s(10)), s(50));
+    // Back is always fine.
+    assert_eq!(seek_target(s(2), s(200), Some(0.01), s(30)), s(2));
+    // Size or duration unknown: never forward of the position.
+    assert_eq!(seek_target(s(100), s(200), Some(0.0), s(30)), s(30));
+    assert_eq!(seek_target(s(100), Duration::ZERO, Some(0.9), s(30)), s(30));
+}
+
+#[test]
+fn seek_in_a_downloading_file_is_clamped() {
+    let (mut p, audio, resolver, ids, _) = setup_mixed_repo(&[true]);
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.play_queue(ids, 0).unwrap();
+    *audio.share.lock().unwrap() = Some(0.5);
+    p.seek(Duration::from_secs(180)).unwrap();
+    assert_eq!(*audio.seeks.lock().unwrap(), [Duration::from_secs(95)]);
+    assert_eq!(p.get_state().position, Duration::from_secs(95));
+
+    *audio.share.lock().unwrap() = None;
+    p.seek(Duration::from_secs(180)).unwrap();
+    assert_eq!(audio.seeks.lock().unwrap()[1], Duration::from_secs(180));
+}
+
+#[test]
+fn loading_track_gone_from_the_library_stops() {
+    let (mut p, _, _, ids, repo) = setup_mixed_repo(&[true]);
+    p.play_queue(ids.clone(), 0).unwrap();
+    assert!(p.get_state().loading);
+    repo.write().unwrap().delete(&ids[0]).unwrap();
+    p.tick();
+    assert!(!p.get_state().loading);
+    assert_eq!(p.get_state().status, PlaybackStatus::Stopped);
 }

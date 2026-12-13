@@ -28,6 +28,11 @@ const PART: &str = "part";
 const RUNNING: &str = "dl";
 const DONE: &str = "src";
 
+/// Ouvre le décodeur sur le début reçu, comme le fera le lecteur, et l'abandonne.
+fn decoder_probe(reader: GrowingReader) {
+    let _ = rodio::Decoder::new(std::io::BufReader::new(reader));
+}
+
 /// Nom de fichier d'un titre distant : `"<source>/<item>"` haché, en 16 caractères hexadécimaux.
 pub fn cache_key(r: &RemoteRef) -> String {
     let mut h = DefaultHasher::new();
@@ -107,6 +112,17 @@ struct Progress {
     received: u64,
     total: Option<u64>,
     status: Status,
+    /// Demandé comme titre en cours, et pas seulement préchargé.
+    current: bool,
+    probe: Probe,
+}
+
+/// Où en est l'essai du décodeur sur le début du fichier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Waiting,
+    Running,
+    Done,
 }
 
 /// Un téléchargement, partagé entre son fil et les lecteurs du fichier.
@@ -162,6 +178,10 @@ pub struct StreamCache {
     cap: u64,
     /// Attentes avant chaque reprise après une coupure.
     retry_delays: [Duration; 3],
+    /// Essai du décodeur, sur son propre fil, avant d'annoncer prêt un fichier en cours :
+    /// le lecteur ouvre son décodeur sous le verrou du lecteur, il ne doit pas y attendre
+    /// le réseau (une grosse pochette au début du fichier, par exemple).
+    probe: Option<fn(GrowingReader)>,
     clients: Mutex<HashMap<SourceId, Arc<dyn MusicSourcePort>>>,
     state: Mutex<State>,
     /// Notifiée (avec `state`) quand un téléchargement se termine.
@@ -170,10 +190,34 @@ pub struct StreamCache {
 
 impl StreamCache {
     pub fn new(dir: PathBuf, cap_bytes: u64) -> Arc<Self> {
-        Self::with_delays(dir, cap_bytes, [1, 3, 10].map(Duration::from_secs))
+        Self::build(
+            dir,
+            cap_bytes,
+            [1, 3, 10].map(Duration::from_secs),
+            Some(decoder_probe),
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_delays(dir: PathBuf, cap: u64, retry_delays: [Duration; 3]) -> Arc<Self> {
+        Self::build(dir, cap, retry_delays, None)
+    }
+
+    #[cfg(test)]
+    fn with_probe(
+        dir: PathBuf,
+        retry_delays: [Duration; 3],
+        probe: fn(GrowingReader),
+    ) -> Arc<Self> {
+        Self::build(dir, u64::MAX, retry_delays, Some(probe))
+    }
+
+    fn build(
+        dir: PathBuf,
+        cap: u64,
+        retry_delays: [Duration; 3],
+        probe: Option<fn(GrowingReader)>,
+    ) -> Arc<Self> {
         let _ = std::fs::create_dir_all(&dir);
         drop_unfinished(&dir);
         Arc::new_cyclic(|me| Self {
@@ -181,6 +225,7 @@ impl StreamCache {
             dir,
             cap,
             retry_delays,
+            probe,
             clients: Mutex::new(HashMap::new()),
             state: Mutex::new(State::default()),
             settled: Condvar::new(),
@@ -262,6 +307,54 @@ impl StreamCache {
         })
     }
 
+    /// Part (0 à 1) du fichier `path` déjà reçue pendant son téléchargement, 0 si sa
+    /// taille est inconnue ; `None` s'il ne se télécharge pas.
+    pub fn received_share(&self, path: &Path) -> Option<f64> {
+        let key = path.file_stem()?.to_str()?;
+        let st = self.state.lock().unwrap();
+        let d = st.downloads.get(key)?;
+        let p = d.lock();
+        if p.status != Status::Running || p.path != path {
+            return None;
+        }
+        Some(match p.total {
+            Some(t) if t > 0 => (p.received as f64 / t as f64).min(1.0),
+            _ => 0.0,
+        })
+    }
+
+    /// Lance l'essai du décodeur sur le début du fichier ; vrai une fois fini.
+    fn probed(&self, d: &Arc<Download>, p: &mut Progress) -> bool {
+        let Some(probe) = self.probe else {
+            return true;
+        };
+        if p.probe != Probe::Waiting {
+            return p.probe == Probe::Done;
+        }
+        let Ok(file) = File::open(&p.path) else {
+            p.probe = Probe::Done;
+            return true;
+        };
+        let reader = GrowingReader {
+            file,
+            pos: 0,
+            download: d.clone(),
+        };
+        let download = d.clone();
+        let spawned = std::thread::Builder::new()
+            .name("stream-probe".into())
+            .spawn(move || {
+                probe(reader);
+                download.lock().probe = Probe::Done;
+            });
+        p.probe = if spawned.is_ok() {
+            Probe::Running
+        } else {
+            Probe::Done
+        };
+        p.probe == Probe::Done
+    }
+
     fn media_of(&self, key: &str) -> Option<PathBuf> {
         let prefix = format!("{key}.");
         let files: Vec<(String, PathBuf)> = std::fs::read_dir(&self.dir)
@@ -308,7 +401,7 @@ impl StreamCache {
     }
 
     /// Lance le téléchargement d'un titre ; faux sans client pour sa source.
-    fn start(&self, st: &mut State, r: &RemoteRef) -> bool {
+    fn start(&self, st: &mut State, r: &RemoteRef, current: bool) -> bool {
         let Some(client) = self.clients.lock().unwrap().get(&r.source).cloned() else {
             return false;
         };
@@ -324,6 +417,8 @@ impl StreamCache {
                 received: 0,
                 total: None,
                 status: Status::Running,
+                current,
+                probe: Probe::Waiting,
             }),
             changed: Condvar::new(),
         });
@@ -354,7 +449,7 @@ impl StreamCache {
         if st.downloads.contains_key(&key) || self.media_of(&key).is_some() {
             return;
         }
-        self.start(st, &next);
+        self.start(st, &next, false);
     }
 
     /// Fil d'un téléchargement : connexions successives jusqu'au fichier entier.
@@ -589,16 +684,25 @@ impl MediaResolver for StreamCache {
         st.current = Some(r.clone());
         self.cancel_strays(&mut st);
         if let Some(d) = st.downloads.get(&key).cloned() {
-            let p = d.lock();
+            let mut p = d.lock();
             match p.status {
-                Status::Running if p.received >= READY_BYTES => {
-                    return Resolved::Ready(p.path.clone());
+                Status::Running => {
+                    p.current = true;
+                    if p.received >= READY_BYTES && self.probed(&d, &mut p) {
+                        return Resolved::Ready(p.path.clone());
+                    }
+                    return Resolved::Pending;
                 }
-                Status::Running => return Resolved::Pending,
-                Status::Failed => {
+                // Échec pendant qu'il était le titre en cours : il est sauté.
+                Status::Failed if p.current => {
                     drop(p);
                     st.downloads.remove(&key);
                     return failure(track);
+                }
+                // Échec d'un préchargement : un nouveau téléchargement part.
+                Status::Failed => {
+                    drop(p);
+                    st.downloads.remove(&key);
                 }
                 // Complet, en train d'être rangé : le disque fait foi.
                 Status::Complete | Status::Cancelled => {}
@@ -608,7 +712,7 @@ impl MediaResolver for StreamCache {
             touch(&path);
             return Resolved::Ready(path);
         }
-        if self.start(&mut st, r) {
+        if self.start(&mut st, r, true) {
             Resolved::Pending
         } else {
             failure(track)
@@ -1192,6 +1296,93 @@ mod tests {
             cache.resolve(&a),
             Resolved::Failed("Titre a : lecture impossible (réseau)".into())
         );
+    }
+
+    #[test]
+    fn failed_prefetch_is_tried_again_once_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = SourceId::new();
+        let data = bytes(40 * KIB, 12);
+        let (fake, _opens) = Fake::new(&[("b", data.clone())], &[]);
+        let cache = fast(dir.path(), u64::MAX);
+        cache.set_client(src.clone(), fake.clone());
+        let b = track(&src, "b");
+        // Le préchargement échoue : un essai puis trois reprises.
+        *fake.fail_opens.lock().unwrap() = 4;
+        cache.prefetch(Some(&b));
+        cache.wait_idle();
+        assert_eq!(fake.open_count(), 4);
+
+        // Devenu le titre en cours, il est retéléchargé au lieu d'être sauté.
+        assert_eq!(cache.resolve(&b), Resolved::Pending);
+        cache.wait_idle();
+        let path = media_path(dir.path(), &b);
+        assert_eq!(cache.resolve(&b), Resolved::Ready(path.clone()));
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+    }
+
+    #[test]
+    fn received_share_while_growing() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = SourceId::new();
+        let data = bytes(1024 * KIB, 13);
+        let (fake, opens) = Fake::new(&[("a", data.clone())], &["a"]);
+        let cache = fast(dir.path(), u64::MAX);
+        cache.set_client(src.clone(), fake);
+        let a = track(&src, "a");
+        let path = media_path(dir.path(), &a);
+        assert_eq!(cache.received_share(&path), None);
+        cache.resolve(&a);
+        let ctl = opens.recv_timeout(WAIT).unwrap().2.unwrap();
+        ctl.send(Cmd::Bytes(256 * KIB)).unwrap();
+        cache.wait_received(&rref(&a), (256 * KIB) as u64);
+        assert_eq!(cache.received_share(&path), Some(0.25));
+        ctl.send(Cmd::Bytes(data.len())).unwrap();
+        cache.wait_idle();
+        assert_eq!(cache.received_share(&path), None, "fichier complet");
+    }
+
+    /// Sonde qui, comme un décodeur gêné par une grosse pochette, lit 600 Kio.
+    fn probe_600_kib(mut r: GrowingReader) {
+        let mut buf = vec![0u8; 600 * KIB];
+        let _ = r.read_exact(&mut buf);
+    }
+
+    #[test]
+    fn ready_once_the_probe_has_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = SourceId::new();
+        let data = bytes(900 * KIB, 14);
+        let (fake, opens) = Fake::new(&[("a", data.clone())], &["a"]);
+        let cache = StreamCache::with_probe(
+            dir.path().to_path_buf(),
+            [Duration::from_millis(1); 3],
+            probe_600_kib,
+        );
+        cache.set_client(src.clone(), fake);
+        let a = track(&src, "a");
+        cache.resolve(&a);
+        let ctl = opens.recv_timeout(WAIT).unwrap().2.unwrap();
+        ctl.send(Cmd::Bytes(512 * KIB)).unwrap();
+        cache.wait_received(&rref(&a), (512 * KIB) as u64);
+        // 512 Kio reçus, mais la sonde en veut plus : pas encore prêt.
+        assert_eq!(cache.resolve(&a), Resolved::Pending);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(cache.resolve(&a), Resolved::Pending);
+
+        ctl.send(Cmd::Bytes(100 * KIB)).unwrap();
+        let path = media_path(dir.path(), &a);
+        let t = std::time::Instant::now();
+        while cache.resolve(&a) != Resolved::Ready(path.clone()) {
+            assert!(t.elapsed() < WAIT, "jamais prêt");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            cache.is_growing(&path),
+            "prêt avant la fin du téléchargement"
+        );
+        ctl.send(Cmd::Bytes(data.len())).unwrap();
+        cache.wait_idle();
     }
 
     #[test]
