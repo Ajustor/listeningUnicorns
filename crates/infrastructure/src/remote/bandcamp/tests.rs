@@ -4,6 +4,7 @@ use super::*;
 use domain::entities::source::SourceKind;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const COOKIE: &str = "s3cr3t%09cookie";
 
@@ -787,9 +788,11 @@ fn cancel_during_transfer_reports_per_chunk() {
         .unwrap_err();
     assert_eq!(err, SourceError::Cancelled);
     assert_eq!(calls.len(), 3);
-    assert!(calls
-        .iter()
-        .all(|(d, t)| *d <= 64 * 1024 * 3 && *t == Some(len)));
+    assert!(
+        calls
+            .iter()
+            .all(|(d, t)| *d <= 64 * 1024 * 3 && *t == Some(len))
+    );
     assert_eq!(listing(root.path()), before);
 }
 
@@ -1108,4 +1111,371 @@ fn expired_session_on_collection_is_auth() {
         c.artists().unwrap_err(),
         SourceError::Server("réponse invalide".into())
     );
+}
+
+// ----- Catalogue et écoute -----
+
+/// Jeton secret des adresses d'écoute : ne sort dans aucune erreur ni `Debug`.
+const SECRET_STREAM: &str = "SECRET_STREAM";
+
+fn stream_client(fake: &Fake) -> BandcampClient {
+    client(fake).with_page_gap(Duration::ZERO)
+}
+
+/// Collection d'une page : `p1` avec `tracklists` (2 titres), puis `items` sans
+/// `tracklists`, puis le titre seul `p9`.
+fn catalog_fake(extra_items: &[String]) -> Fake {
+    let fake = Fake::start();
+    fake.route("GET", "/", |_| Reply::html(home("42")));
+    let base = fake.base.clone();
+    let mut items = vec![item("beta", "First", "a", 1, "z1", "")];
+    items.extend(extra_items.iter().cloned());
+    items.push(item("Beta", "Solo Song", "t", 9, "z9", ""));
+    let items = items.join(",");
+    fake.route("POST", COLL, move |req| {
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        let token = body["older_than_token"].as_str().unwrap();
+        if !token.ends_with(":0:a::") {
+            return Reply::json(r#"{"items":[],"redownload_urls":{}}"#);
+        }
+        Reply::json(
+            format!(
+                r#"{{"items":[{items}],"tracklists":{{"p1":[{{"title":"One","track_num":1}},{{"title":"Two","track_num":2}}]}},"redownload_urls":{{}}}}"#
+            )
+            .replace("ALBUM_URL", &base),
+        )
+    });
+    fake
+}
+
+/// Page d'album : `trackinfo` de (numéro, titre, adresse `mp3-128` ou rien).
+fn tralbum(tracks: &[(u32, &str, Option<String>)]) -> String {
+    let info: Vec<serde_json::Value> = tracks
+        .iter()
+        .map(|(n, title, url)| {
+            let file = match url {
+                Some(u) => serde_json::json!({ "mp3-128": u }),
+                None => serde_json::Value::Null,
+            };
+            serde_json::json!({ "title": title, "track_num": n, "file": file })
+        })
+        .collect();
+    let json = serde_json::json!({ "trackinfo": info })
+        .to_string()
+        .replace('&', "&amp;")
+        .replace('"', "&quot;");
+    format!(r#"<html><div id="pagedata" data-tralbum="{json}"></div></html>"#)
+}
+
+/// Adresse d'écoute d'une autre origine (`localhost` au lieu de `127.0.0.1`).
+fn stream_url(fake: &Fake, name: &str) -> String {
+    let port = fake.base.rsplit(':').next().unwrap();
+    format!("http://localhost:{port}/stream/{name}?token={SECRET_STREAM}&x=1")
+}
+
+fn audio(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+/// Fichier servi avec la gestion de `Range: bytes=N-` (206 et `Content-Range`).
+fn serve_ranged(data: Vec<u8>) -> impl Fn(&super::fake::Req) -> Reply + Send + Sync {
+    move |req| match req.range.as_deref().and_then(|r| r.strip_prefix("bytes=")) {
+        Some(r) => {
+            let from: usize = r.trim_end_matches('-').parse().unwrap();
+            let len = data.len();
+            Reply::bytes("audio/mpeg", data[from..].to_vec())
+                .with_status(206)
+                .header("Content-Range", &format!("bytes {from}-{}/{len}", len - 1))
+        }
+        None => Reply::bytes("audio/mpeg", data.clone()),
+    }
+}
+
+/// Faux Bandcamp avec l'album `p2` (3 titres, le 3e sans écoute) et le titre seul `p9`.
+fn streaming_fake(data: &[u8]) -> Fake {
+    let fake = catalog_fake(&[item("Alpha", "Second", "a", 2, "z2", "")]);
+    let page = tralbum(&[
+        (1, "S1", Some(stream_url(&fake, "1"))),
+        (2, "S2", Some(stream_url(&fake, "2"))),
+        (3, "Bonus", None),
+    ]);
+    fake.route("GET", "/a2", move |_| Reply::html(page.clone()));
+    let single = tralbum(&[(1, "Solo Song", Some(stream_url(&fake, "9")))]);
+    fake.route("GET", "/t9", move |_| Reply::html(single.clone()));
+    for n in ["1", "2", "9"] {
+        fake.route("GET", &format!("/stream/{n}"), serve_ranged(data.to_vec()));
+    }
+    fake
+}
+
+fn read_all(body: StreamBody) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut reader = body.reader;
+    reader.read_to_end(&mut out).unwrap();
+    out
+}
+
+fn assert_no_leak(text: &str) {
+    assert!(
+        !text.contains(SECRET_STREAM) && !text.contains("http") && !text.contains("s3cr3t"),
+        "{text}"
+    );
+}
+
+#[test]
+fn catalog_uses_tracklists_then_album_pages() {
+    let fake = catalog_fake(&[item("Alpha", "Second", "a", 2, "z2", "")]);
+    let page = tralbum(&[(1, "A", None), (2, "B", None), (3, "C", None)]);
+    fake.route("GET", "/a2", move |_| Reply::html(page.clone()));
+    let c = stream_client(&fake);
+    let mut seen = Vec::new();
+    let tracks = c.catalog(&mut |n| seen.push(n)).unwrap();
+    let refs: Vec<(&str, Option<&str>)> = tracks
+        .iter()
+        .map(|t| (t.r#ref.item.as_str(), t.album_id.as_deref()))
+        .collect();
+    assert_eq!(
+        refs,
+        vec![
+            ("p1#1", Some("p1")),
+            ("p1#2", Some("p1")),
+            ("p2#1", Some("p2")),
+            ("p2#2", Some("p2")),
+            ("p2#3", Some("p2")),
+            ("p9", Some("p9")),
+        ]
+    );
+    assert_eq!(tracks[4].title, "C");
+    assert_eq!(count(&fake, "GET", "/a1"), 0);
+    assert_eq!(count(&fake, "GET", "/a2"), 1);
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+    assert_eq!(seen.last(), Some(&6));
+}
+
+#[test]
+fn catalog_skips_an_unreadable_album_page() {
+    let fake = catalog_fake(&[
+        item("Alpha", "Gone", "a", 2, "z2", ""),
+        item("Alpha", "Odd", "a", 3, "z3", ""),
+    ]);
+    // `/a2` n'a pas de route : 404
+    fake.route("GET", "/a3", |_| Reply::html("<html>no tralbum</html>"));
+    let c = stream_client(&fake);
+    let tracks = c.catalog(&mut |_| {}).unwrap();
+    let refs: Vec<&str> = tracks.iter().map(|t| t.r#ref.item.as_str()).collect();
+    assert_eq!(refs, vec!["p1#1", "p1#2", "p9"]);
+    assert_eq!(count(&fake, "GET", "/a2"), 1);
+    assert_eq!(count(&fake, "GET", "/a3"), 1);
+}
+
+#[test]
+fn catalog_fails_on_challenge_or_lost_session() {
+    let fake = catalog_fake(&[]);
+    let c = stream_client(&fake);
+    assert_eq!(c.catalog(&mut |_| {}).unwrap().len(), 3);
+    let posts = count(&fake, "POST", COLL);
+    fake.route("POST", COLL, |_| {
+        Reply::html("<title>Client Challenge</title>")
+    });
+    assert_eq!(c.catalog(&mut |_| {}), Err(plain(CHALLENGE)));
+    // le cache de collection est intact : pas de nouvelle lecture
+    assert_eq!(c.artists().unwrap().len(), 2);
+    assert_eq!(count(&fake, "POST", COLL), posts + 1);
+    fake.route("POST", COLL, |_| {
+        Reply::json(r#"{"error":true,"error_message":"No auth: please log in"}"#)
+    });
+    assert_eq!(c.catalog(&mut |_| {}), Err(plain(AUTH)));
+
+    // une page d'album bloquée ou en erreur serveur fait échouer toute la lecture
+    for (reply, want) in [
+        (
+            (|| Reply::html("<title>Client Challenge</title>")) as fn() -> Reply,
+            plain(CHALLENGE),
+        ),
+        (
+            || Reply::status(500, "oops"),
+            SourceError::Server("HTTP 500".into()),
+        ),
+    ] {
+        let fake = catalog_fake(&[item("Alpha", "Second", "a", 2, "z2", "")]);
+        fake.route("GET", "/a2", move |_| reply());
+        let c = stream_client(&fake);
+        assert_eq!(c.catalog(&mut |_| {}), Err(want));
+    }
+}
+
+#[test]
+fn open_stream_reads_mp3_128_without_cookie() {
+    let data = audio(3000);
+    let fake = streaming_fake(&data);
+    let c = stream_client(&fake);
+    let body = c.open_stream(&rref(&c, "p2#2"), 0).unwrap();
+    assert_eq!(body.ext, "mp3");
+    assert_eq!(body.total, Some(3000));
+    assert_eq!(read_all(body), data);
+    let reqs = fake.requests();
+    let stream: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.path.starts_with("/stream/"))
+        .collect();
+    assert_eq!(stream.len(), 1);
+    assert_eq!(stream[0].path, "/stream/2");
+    assert_eq!(stream[0].cookie, None);
+    assert_eq!(stream[0].range, None);
+    // titre acheté seul : l'unique entrée de sa page
+    let body = c.open_stream(&rref(&c, "p9"), 0).unwrap();
+    assert_eq!(read_all(body), data);
+    assert_eq!(count(&fake, "GET", "/stream/9"), 1);
+    // achat inconnu
+    assert_eq!(
+        c.open_stream(&rref(&c, "p77#1"), 0).err(),
+        Some(SourceError::NotFound)
+    );
+}
+
+#[test]
+fn open_stream_resumes_with_range() {
+    let data = audio(5000);
+    let fake = streaming_fake(&data);
+    let c = stream_client(&fake);
+    let body = c.open_stream(&rref(&c, "p2#1"), 1000).unwrap();
+    assert_eq!(body.total, Some(5000));
+    assert_eq!(read_all(body), data[1000..]);
+    let reqs = fake.requests();
+    let stream = reqs.iter().find(|r| r.path == "/stream/1").unwrap();
+    assert_eq!(stream.range.as_deref(), Some("bytes=1000-"));
+    // le serveur ignore la reprise : erreur, mais pas « pas d'écoute »
+    let whole = data.clone();
+    fake.route("GET", "/stream/1", move |_| {
+        Reply::bytes("audio/mpeg", whole.clone())
+    });
+    let err = c.open_stream(&rref(&c, "p2#1"), 1000).err().unwrap();
+    assert_ne!(err, SourceError::NotFound);
+    assert_no_leak(&err.to_string());
+}
+
+#[test]
+fn open_stream_caches_the_page_for_ten_minutes() {
+    let fake = streaming_fake(&audio(100));
+    let c = stream_client(&fake);
+    c.open_stream(&rref(&c, "p2#1"), 0).unwrap();
+    c.open_stream(&rref(&c, "p2#2"), 0).unwrap();
+    assert_eq!(count(&fake, "GET", "/a2"), 1);
+    // au-delà de 10 minutes, la page est relue
+    for (at, _) in c.streams.lock().unwrap().values_mut() {
+        *at -= STREAM_TTL;
+    }
+    c.open_stream(&rref(&c, "p2#1"), 0).unwrap();
+    assert_eq!(count(&fake, "GET", "/a2"), 2);
+}
+
+#[test]
+fn open_stream_rereads_the_page_once_after_403() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for refusal in [403, 404, 410] {
+        let data = audio(5000);
+        let fake = streaming_fake(&data);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (old, new) = (stream_url(&fake, "old"), stream_url(&fake, "new"));
+        let r = reads.clone();
+        fake.route("GET", "/a2", move |_| {
+            let url = if r.fetch_add(1, Ordering::SeqCst) == 0 {
+                old.clone()
+            } else {
+                new.clone()
+            };
+            Reply::html(tralbum(&[(1, "S1", Some(url))]))
+        });
+        fake.route("GET", "/stream/old", move |_| {
+            Reply::status(refusal, "expired")
+        });
+        fake.route("GET", "/stream/new", serve_ranged(data.clone()));
+        let c = stream_client(&fake);
+        // reprise au milieu d'un titre : l'adresse a expiré
+        let body = c.open_stream(&rref(&c, "p2#1"), 1000).unwrap();
+        assert_eq!(body.total, Some(5000));
+        assert_eq!(read_all(body), data[1000..]);
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "{refusal}");
+        let new_req = fake
+            .requests()
+            .into_iter()
+            .find(|r| r.path == "/stream/new")
+            .unwrap();
+        assert_eq!(new_req.range.as_deref(), Some("bytes=1000-"));
+    }
+
+    // les deux adresses refusées : pas d'écoute, page lue exactement 2 fois
+    let fake = streaming_fake(&audio(10));
+    for n in ["1", "2"] {
+        fake.route("GET", &format!("/stream/{n}"), |_| Reply::status(403, "no"));
+    }
+    let c = stream_client(&fake);
+    assert_eq!(
+        c.open_stream(&rref(&c, "p2#1"), 0).err(),
+        Some(SourceError::NotFound)
+    );
+    assert_eq!(count(&fake, "GET", "/a2"), 2);
+    assert_eq!(count(&fake, "GET", "/stream/1"), 2);
+    // la session n'est pas touchée : la collection reste en cache
+    let posts = count(&fake, "POST", COLL);
+    c.artists().unwrap();
+    assert_eq!(count(&fake, "POST", COLL), posts);
+}
+
+#[test]
+fn open_stream_title_without_file_is_not_found() {
+    let fake = streaming_fake(&audio(10));
+    let c = stream_client(&fake);
+    assert_eq!(
+        c.open_stream(&rref(&c, "p2#3"), 0).err(),
+        Some(SourceError::NotFound)
+    );
+    // titre absent de la page
+    assert_eq!(
+        c.open_stream(&rref(&c, "p2#8"), 0).err(),
+        Some(SourceError::NotFound)
+    );
+    assert_eq!(
+        fake.requests()
+            .iter()
+            .filter(|r| r.path.starts_with("/stream/"))
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn stream_urls_never_leak() {
+    let fake = streaming_fake(&audio(100));
+    let c = stream_client(&fake);
+    c.open_stream(&rref(&c, "p2#1"), 0).unwrap();
+    assert_no_leak(&format!("{c:?}"));
+    let parsed =
+        parse::album_page_streams(&tralbum(&[(1, "S", Some(stream_url(&fake, "1")))])).unwrap();
+    assert_no_leak(&format!("{parsed:?}"));
+    let mut errors = Vec::new();
+    // refus répétés, reprise refusée, erreur serveur, hôte d'écoute injoignable
+    fake.route("GET", "/stream/1", |_| Reply::status(403, "no"));
+    errors.push(c.open_stream(&rref(&c, "p2#1"), 0).err().unwrap());
+    fake.route("GET", "/stream/2", |_| {
+        Reply::bytes("audio/mpeg", vec![1; 10])
+    });
+    errors.push(c.open_stream(&rref(&c, "p2#2"), 5).err().unwrap());
+    fake.route("GET", "/stream/2", |_| Reply::status(500, "boom"));
+    errors.push(c.open_stream(&rref(&c, "p2#2"), 0).err().unwrap());
+    let dead = format!("http://localhost:1/stream/x?token={SECRET_STREAM}");
+    fake.route("GET", "/t9", move |_| {
+        Reply::html(tralbum(&[(1, "Solo", Some(dead.clone()))]))
+    });
+    errors.push(c.open_stream(&rref(&c, "p9"), 0).err().unwrap());
+    assert!(
+        matches!(errors[3], SourceError::Unreachable(_)),
+        "{:?}",
+        errors[3]
+    );
+    for e in &errors {
+        assert_no_leak(&e.to_string());
+        assert_no_leak(&format!("{e:?}"));
+    }
+    assert_no_leak(&format!("{c:?}"));
 }

@@ -12,6 +12,8 @@ pub struct Req {
     pub path: String,
     pub body: String,
     pub cookie: Option<String>,
+    /// En-tête `Range`, s'il y en a un.
+    pub range: Option<String>,
 }
 
 pub struct Reply {
@@ -71,6 +73,12 @@ impl Reply {
         self
     }
 
+    /// Même réponse avec un autre statut (ex. 206).
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+    }
+
     pub fn status(status: u16, body: impl Into<String>) -> Self {
         Self {
             status,
@@ -112,6 +120,11 @@ impl Fake {
                         .headers()
                         .iter()
                         .find(|h| h.field.equiv("Cookie"))
+                        .map(|h| h.value.to_string()),
+                    range: request
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.equiv("Range"))
                         .map(|h| h.value.to_string()),
                 };
                 l.lock().unwrap().push(req.clone());
