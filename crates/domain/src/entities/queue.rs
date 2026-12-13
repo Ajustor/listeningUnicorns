@@ -11,6 +11,9 @@ pub struct Queue {
     tracks: Vec<TrackId>,
     current_index: Option<usize>,
     shuffled: bool,
+    /// Where the next shuffled append goes: after the previous batch, as long
+    /// as the current track stays the same.
+    append_at: Option<usize>,
 }
 
 impl Queue {
@@ -24,15 +27,20 @@ impl Queue {
     }
 
     /// Add tracks, in the given order, without moving the current one: at the
-    /// end, or right after the current track when shuffled (they still go last
-    /// in the original order). Returns where the first one landed.
+    /// end, or when shuffled right after the current track and the batches
+    /// already added since it became current (they still go last in the
+    /// original order). Returns where the first one landed.
     pub fn append(&mut self, ids: Vec<TrackId>) -> usize {
         self.original.extend(ids.iter().cloned());
+        let n = ids.len();
         let at = match (self.shuffled, self.current_index) {
-            (true, Some(i)) => i + 1,
+            (true, Some(i)) => self.append_at.unwrap_or(i + 1),
             _ => self.tracks.len(),
         };
         self.tracks.splice(at..at, ids);
+        if self.shuffled && self.current_index.is_some() {
+            self.append_at = Some(at + n);
+        }
         at
     }
 
@@ -41,6 +49,7 @@ impl Queue {
         self.tracks = tracks;
         self.current_index = None;
         self.shuffled = false;
+        self.append_at = None;
     }
 
     pub fn clear(&mut self) {
@@ -48,11 +57,13 @@ impl Queue {
         self.tracks.clear();
         self.current_index = None;
         self.shuffled = false;
+        self.append_at = None;
     }
 
     pub fn set_current(&mut self, index: usize) {
         if index < self.tracks.len() {
             self.current_index = Some(index);
+            self.append_at = None;
         }
     }
 
@@ -68,6 +79,7 @@ impl Queue {
         let next = self.current_index.map(|i| i + 1).unwrap_or(0);
         if next < self.tracks.len() {
             self.current_index = Some(next);
+            self.append_at = None;
             self.tracks.get(next).cloned()
         } else {
             None
@@ -78,6 +90,7 @@ impl Queue {
         match self.current_index {
             Some(i) if i > 0 => {
                 self.current_index = Some(i - 1);
+                self.append_at = None;
                 self.tracks.get(i - 1).cloned()
             }
             _ => None,
@@ -93,6 +106,7 @@ impl Queue {
             .map(|i| (i + 1) % self.tracks.len())
             .unwrap_or(0);
         self.current_index = Some(next);
+        self.append_at = None;
         self.tracks.get(next).cloned()
     }
 
@@ -128,6 +142,7 @@ impl Queue {
         };
         self.current_index = current.map(|_| 0);
         self.shuffled = true;
+        self.append_at = None;
     }
 
     /// Restore the original order, keeping the current track selected.
@@ -136,6 +151,7 @@ impl Queue {
         self.tracks = self.original.clone();
         self.current_index = current.and_then(|c| self.tracks.iter().position(|t| *t == c));
         self.shuffled = false;
+        self.append_at = None;
     }
 
     pub fn is_shuffled(&self) -> bool {
@@ -226,6 +242,22 @@ mod tests {
         assert_eq!(q.current(), Some(&list[1]));
         q.unshuffle();
         assert_eq!(q.tracks(), &list[..]);
+    }
+
+    #[test]
+    fn shuffled_appends_keep_their_order_until_the_current_track_changes() {
+        let list = ids(8);
+        let mut q = Queue::new();
+        q.replace(list[..3].to_vec());
+        q.set_current(0);
+        q.shuffle();
+        assert_eq!(q.append(list[3..5].to_vec()), 1);
+        assert_eq!(q.append(list[5..6].to_vec()), 3);
+        assert_eq!(&q.tracks()[1..4], &list[3..6]);
+        // Moving on: the next batch goes right after the new current track.
+        q.advance();
+        assert_eq!(q.append(list[6..8].to_vec()), 2);
+        assert_eq!(&q.tracks()[2..4], &list[6..8]);
     }
 
     #[test]

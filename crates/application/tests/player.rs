@@ -637,3 +637,45 @@ fn local_tracks_never_touch_the_resolver() {
     assert!(resolver.calls().is_empty(), "{:?}", resolver.calls());
     assert_eq!(calls(&audio)[..2], ["next /m/1.mp3", "play /m/0.mp3"]);
 }
+
+#[test]
+fn remote_track_is_resolved_before_its_next_is_prefetched() {
+    let (mut p, _, resolver, ids) = setup_mixed(&[true, true, true]);
+    p.play_queue(ids, 0).unwrap();
+    p.skip_to_next().unwrap();
+    let c = resolver.calls();
+    let at = |s: &str| c.iter().position(|x| x == s).unwrap();
+    // The cache must know the new current track before hearing of its next,
+    // or it cancels the download of the track being moved to.
+    assert!(at("resolve r0") < at("prefetch r1"), "{c:?}");
+    assert!(at("resolve r1") < at("prefetch r2"), "{c:?}");
+}
+
+#[test]
+fn enqueue_starts_after_the_queue_ended() {
+    let (mut p, audio, ids) = setup(3);
+    p.play_queue(ids[..1].to_vec(), 0).unwrap();
+    *audio.finished.lock().unwrap() = true;
+    p.tick();
+    assert_eq!(p.get_state().status, PlaybackStatus::Stopped);
+    assert!(p.get_state().current_track_id.is_some());
+    p.enqueue(ids[1..].to_vec()).unwrap();
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert_eq!(played(&audio).last().unwrap(), &PathBuf::from("/m/1.mp3"));
+}
+
+#[test]
+fn enqueue_in_shuffle_keeps_batch_order() {
+    let (mut p, _, ids) = setup(10);
+    p.play_queue(ids[..4].to_vec(), 0).unwrap();
+    p.toggle_shuffle();
+    p.enqueue(ids[4..6].to_vec()).unwrap();
+    p.enqueue(ids[6..8].to_vec()).unwrap();
+    let mut order = vec![];
+    for _ in 0..4 {
+        p.skip_to_next().unwrap();
+        order.push(p.get_state().current_track_id.clone().unwrap());
+    }
+    assert_eq!(order, &ids[4..8]);
+}

@@ -65,7 +65,8 @@ impl PlayerUseCase {
             .find_by_id(id)?
             .ok_or_else(|| DomainError::NotFound(id.to_string()))?;
 
-        self.announce_next(Some(id), true);
+        // The resolver hears of the new current track before of its next:
+        // else it would cancel the download of the track being moved to.
         if track.remote.is_some() {
             return self.play_remote(track);
         }
@@ -75,6 +76,7 @@ impl PlayerUseCase {
                 r.resolve(&track);
             }
         }
+        self.announce_next(Some(id), true);
         self.audio.play(&track.path, Duration::ZERO)?;
         self.failures = 0;
         self.external = None;
@@ -102,6 +104,7 @@ impl PlayerUseCase {
     /// loads (playing, at 0) until a `tick` finds it ready.
     fn play_remote(&mut self, track: Track) -> Result<(), DomainError> {
         let resolved = self.resolve(&track);
+        self.announce_next(Some(&track.id), true);
         if let Resolved::Pending = resolved {
             // Whatever played before must not go on while this one loads.
             self.audio.stop()?;
@@ -302,13 +305,13 @@ impl PlayerUseCase {
     }
 
     /// Add tracks to the queue, in order, without cutting playback (after the
-    /// current track when shuffled). When nothing plays, the first one starts.
+    /// current track and earlier batches when shuffled). When nothing plays
+    /// (stopped, even with the last track still shown), the first one starts.
     pub fn enqueue(&mut self, ids: Vec<TrackId>) -> Result<(), DomainError> {
         if ids.is_empty() {
             return Ok(());
         }
-        let idle = self.state.status == PlaybackStatus::Stopped
-            && self.state.current_track_id.is_none();
+        let idle = self.state.status == PlaybackStatus::Stopped && self.external.is_none();
         if idle {
             // Last of the original order: `play_queue_at` counts from there.
             let at = self.queue.len();
