@@ -149,3 +149,16 @@ fn layered_repository_finds_remote_after_local() {
     assert_eq!(repo.find_by_id(&rt.id).unwrap().unwrap().title, "Phare");
     assert_eq!(repo.count().unwrap(), 1);
 }
+
+#[test]
+fn same_number_or_same_title_alone_is_not_a_duplicate() {
+    let s = SourceId::new();
+    let l = vec![local("Sel", "Nova Lune", "Marées", 1)];
+    let r = vec![
+        remote(&s, "t1", "Autre", "Nova Lune", "Marées", 1),
+        remote(&s, "t2", "Sel", "Nova Lune", "Marées", 2),
+    ];
+    let out = merge(&l, &r, &|_| false);
+    let titles: Vec<_> = out.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, ["Autre", "Sel"]);
+}

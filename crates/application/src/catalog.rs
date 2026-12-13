@@ -44,8 +44,8 @@ pub fn to_track(t: &RemoteTrack) -> Track {
     }
 }
 
-/// Un album local : un titre modèle, ses numéros et ses titres normalisés.
-type LocalAlbum<'a> = (&'a Track, HashSet<u32>, HashSet<String>);
+/// Un album local : un titre modèle et ses couples (numéro, titre normalisé).
+type LocalAlbum<'a> = (&'a Track, HashSet<(Option<u32>, String)>);
 
 fn album_key(artist: &str, album: &str) -> (String, String) {
     (normalize(album), normalize(artist))
@@ -53,7 +53,7 @@ fn album_key(artist: &str, album: &str) -> (String, String) {
 
 /// Titres distants à ajouter à la bibliothèque (les titres locaux ne changent pas).
 /// Sont écartés les titres déjà téléchargés et ceux que le local possède déjà
-/// (même album, même numéro ou même titre). Un titre qui rejoint un album local
+/// (même album, même numéro et même titre normalisé). Un titre qui rejoint un album local
 /// reprend exactement son titre d'album et son artiste.
 pub fn merge(
     local: &[Track],
@@ -64,11 +64,8 @@ pub fn merge(
     for t in local {
         let entry = albums
             .entry(album_key(&t.artist, &t.album))
-            .or_insert_with(|| (t, HashSet::new(), HashSet::new()));
-        if let Some(n) = t.track_number {
-            entry.1.insert(n);
-        }
-        entry.2.insert(normalize(&t.title));
+            .or_insert_with(|| (t, HashSet::new()));
+        entry.1.insert((t.track_number, normalize(&t.title)));
     }
     let mut out = Vec::new();
     for r in remote {
@@ -76,9 +73,8 @@ pub fn merge(
             continue;
         }
         let mut track = to_track(r);
-        if let Some((model, numbers, titles)) = albums.get(&album_key(&r.artist, &r.album)) {
-            let same_number = r.track_number.is_some_and(|n| numbers.contains(&n));
-            if same_number || titles.contains(&normalize(&r.title)) {
+        if let Some((model, owned)) = albums.get(&album_key(&r.artist, &r.album)) {
+            if owned.contains(&(r.track_number, normalize(&r.title))) {
                 continue;
             }
             track.album = model.album.clone();
