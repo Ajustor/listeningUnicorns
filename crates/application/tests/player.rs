@@ -812,3 +812,29 @@ fn loading_track_gone_from_the_library_stops() {
     assert!(!p.get_state().loading);
     assert_eq!(p.get_state().status, PlaybackStatus::Stopped);
 }
+
+#[test]
+fn end_external_seeks_a_downloading_remote_track_within_what_is_received() {
+    let (mut p, audio, resolver, ids, _) = setup_mixed_repo(&[true]);
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.play_queue(ids.clone(), 0).unwrap();
+    p.seek(Duration::from_secs(150)).unwrap();
+    p.play_external(external("cast"), Duration::ZERO, true)
+        .unwrap();
+    // The cast ends while the file is half received.
+    *audio.share.lock().unwrap() = Some(0.5);
+    p.end_external();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[0]));
+    assert_eq!(p.get_state().status, PlaybackStatus::Paused);
+    assert_eq!(
+        audio.played.lock().unwrap().last().unwrap(),
+        &PathBuf::from("/cache/r0.mp3")
+    );
+    // Opened at the start, then sought through the clamp (never inline).
+    assert_eq!(audio.starts.lock().unwrap().last(), Some(&Duration::ZERO));
+    assert_eq!(
+        audio.seeks.lock().unwrap().last(),
+        Some(&Duration::from_secs(95))
+    );
+    assert_eq!(p.get_state().position, Duration::from_secs(95));
+}

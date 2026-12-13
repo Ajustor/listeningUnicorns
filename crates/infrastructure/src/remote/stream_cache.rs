@@ -468,8 +468,10 @@ impl StreamCache {
             if p.status != Status::Running {
                 return;
             }
-            let marked =
-                std::fs::write(self.sidecar(&d.key, RUNNING), d.r#ref.source.0.to_string());
+            // Le système (ou l'utilisateur) a pu vider le dossier cache depuis le lancement.
+            let marked = std::fs::create_dir_all(&self.dir).and_then(|_| {
+                std::fs::write(self.sidecar(&d.key, RUNNING), d.r#ref.source.0.to_string())
+            });
             match marked.and_then(|_| File::create(&p.path)) {
                 Ok(f) => f,
                 Err(_) => {
@@ -1328,6 +1330,25 @@ mod tests {
         cache.wait_idle();
         let path = media_path(dir.path(), &b);
         assert_eq!(cache.resolve(&b), Resolved::Ready(path.clone()));
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+    }
+
+    #[test]
+    fn downloads_again_after_the_folder_was_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("stream");
+        let src = SourceId::new();
+        let data = bytes(10 * KIB, 4);
+        let (fake, _opens) = Fake::new(&[("a", data.clone())], &[]);
+        let cache = fast(&cache_dir, u64::MAX);
+        cache.set_client(src.clone(), fake);
+        // Android vide son dossier cache pendant que l'app tourne.
+        std::fs::remove_dir_all(&cache_dir).unwrap();
+        let a = track(&src, "a");
+        assert_eq!(cache.resolve(&a), Resolved::Pending);
+        cache.wait_idle();
+        let path = media_path(&cache_dir, &a);
+        assert_eq!(cache.resolve(&a), Resolved::Ready(path.clone()));
         assert_eq!(std::fs::read(&path).unwrap(), data);
     }
 

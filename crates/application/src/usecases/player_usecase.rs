@@ -544,7 +544,15 @@ impl PlayerUseCase {
             track.path.clone()
         };
         self.announce_next(Some(&track.id), true);
-        let loaded = self.audio.play(&path, position);
+        // A server's file may still be downloading: opened at the start, then
+        // sought within what is received (see `seek`), never waiting for bytes.
+        let remote = track.remote.is_some();
+        let start = if remote { Duration::ZERO } else { position };
+        let mut loaded = self.audio.play(&path, start);
+        if remote && loaded.is_ok() {
+            self.state.position = Duration::ZERO;
+            loaded = self.seek(position);
+        }
         if loaded.and_then(|()| self.audio.pause()).is_ok() {
             self.state.status = PlaybackStatus::Paused;
         }

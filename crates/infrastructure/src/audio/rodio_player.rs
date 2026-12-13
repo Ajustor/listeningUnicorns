@@ -153,12 +153,13 @@ impl RodioPlayer {
         }
         sink.append(source);
 
+        let sink = Arc::new(sink);
         if start > Duration::ZERO {
-            let _ = sink.try_seek(start); // best-effort
+            let _ = self.seek_sink(&sink, path, start); // best-effort
         }
 
         let old = self.inner.lock().unwrap().replace(SinkState {
-            sink: Arc::new(sink),
+            sink,
             path: path.to_path_buf(),
         });
         if let Some(old) = old {
@@ -166,6 +167,33 @@ impl RodioPlayer {
         }
         self.watch.lock().unwrap().reset();
         Ok(())
+    }
+
+    /// `try_seek` waits for the audio thread to seek. In a file still
+    /// downloading, that thread may be waiting for bytes: the seek then runs on
+    /// its own thread, so the caller (the UI, holding the player) never waits
+    /// for the network. A later seek replaces it and lets its thread go.
+    fn seek_sink(
+        &self,
+        sink: &Arc<Sink>,
+        path: &Path,
+        position: Duration,
+    ) -> Result<(), DomainError> {
+        let growing = self
+            .stream_cache
+            .as_ref()
+            .is_some_and(|c| c.is_growing(path));
+        if growing {
+            let sink = sink.clone();
+            let _ = std::thread::Builder::new()
+                .name("seek".into())
+                .spawn(move || {
+                    let _ = sink.try_seek(position);
+                });
+            return Ok(());
+        }
+        sink.try_seek(position)
+            .map_err(|e| DomainError::Audio(e.to_string()))
     }
 
     /// Reopens the output and starts the current file again where it was.
@@ -222,10 +250,7 @@ impl AudioPort for RodioPlayer {
         Ok(())
     }
 
-    /// `try_seek` waits for the audio thread to seek. In a file still
-    /// downloading, that thread may be waiting for bytes: the seek then runs on
-    /// its own thread, so the caller (the UI, holding the player) never waits
-    /// for the network. A later seek replaces it and lets its thread go.
+    /// See `seek_sink`: never waits for the network.
     fn seek(&self, position: Duration) -> Result<(), DomainError> {
         let Some((sink, path)) = self
             .inner
@@ -236,20 +261,7 @@ impl AudioPort for RodioPlayer {
         else {
             return Ok(());
         };
-        let growing = self
-            .stream_cache
-            .as_ref()
-            .is_some_and(|c| c.is_growing(&path));
-        if growing {
-            let _ = std::thread::Builder::new()
-                .name("seek".into())
-                .spawn(move || {
-                    let _ = sink.try_seek(position);
-                });
-        } else {
-            sink.try_seek(position)
-                .map_err(|e| DomainError::Audio(e.to_string()))?;
-        }
+        self.seek_sink(&sink, &path, position)?;
         self.watch.lock().unwrap().reset();
         Ok(())
     }
