@@ -46,6 +46,13 @@ class MusicActivity : RuneActivity() {
             Os.setenv("XDG_CONFIG_HOME", filesDir.absolutePath, true)
             Os.setenv("XDG_DATA_HOME", filesDir.absolutePath, false)
             Os.setenv("HOME", filesDir.absolutePath, false)
+            // The streaming cache goes where Android's "clear cache" frees it.
+            Os.setenv("XDG_CACHE_HOME", cacheDir.absolutePath, true)
+        } catch (_: Exception) {
+        }
+        // Where that cache went before (under HOME): nothing reads it any more.
+        try {
+            java.io.File(filesDir, ".cache/listening-unicorns/stream").deleteRecursively()
         } catch (_: Exception) {
         }
         super.onCreate(savedInstanceState) // loads liblistening_unicorns.so
