@@ -74,6 +74,10 @@ pub struct RemoteTrack {
     pub title: String,
     pub artist: String,
     pub album: String,
+    /// Identifiant de l'album chez la source, quand elle le donne : range les titres
+    /// d'un même album dans un même dossier.
+    #[serde(default)]
+    pub album_id: Option<String>,
     pub track_number: Option<u32>,
     pub duration: Option<Duration>,
     pub size: Option<u64>,

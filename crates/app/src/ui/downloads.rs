@@ -1,8 +1,8 @@
 //! Downloads: the badge counting what is in flight and the panel listing it.
 
-use rune::{Color, Drag, El, Phase, ScrollSpec, Transition, Tx, col, el, icon, row, text};
+use rune::{col, el, icon, row, text, Color, Drag, El, Phase, ScrollSpec, Transition, Tx};
 
-use super::theme::{Palette, SMOOTH, SNAPPY, WIDE, font};
+use super::theme::{font, Palette, SMOOTH, SNAPPY, WIDE};
 use super::widgets::{icon_button, pill, progress_bar};
 use crate::icons;
 use crate::state::{App, DownloadRow, DownloadState};
@@ -44,11 +44,15 @@ pub fn badge(s: &App, p: &Palette, phone: bool) -> El {
 
 fn line(r: &DownloadRow, p: &Palette) -> El {
     let id = r.id;
-    let (value, note) = match (r.state, r.percent()) {
+    let (value, mut note) = match (r.state, r.percent()) {
         (DownloadState::Waiting, _) => (None, "En attente".to_string()),
         (DownloadState::Running, Some(pc)) => (Some(pc as f32 / 100.0), format!("{pc} %")),
+        (DownloadState::Running, None) if r.done > 0 => (None, megabytes(r.done)),
         (DownloadState::Running, None) => (None, "En cours".to_string()),
     };
+    if let (DownloadState::Running, Some(rate)) = (r.state, r.rate) {
+        note = format!("{note} · {}/s", megabytes(rate));
+    }
     row()
         .key(format!("downloads/row/{id}"))
         .w_full()
@@ -178,4 +182,15 @@ pub fn panel(s: &App, p: &Palette, w: f32, h: f32, safe: [f32; 4]) -> El {
         .transition(Transition::opacity())
         .on_press(|s: &mut App| s.show_downloads = false)
         .child(card)
+}
+
+/// `1 234 567` → `1,2 Mo`; under a megabyte `850 ko`, from 100 Mo no decimal.
+pub(crate) fn megabytes(bytes: u64) -> String {
+    if bytes < 1_000_000 {
+        format!("{} ko", bytes / 1000)
+    } else if bytes >= 100_000_000 {
+        format!("{} Mo", bytes / 1_000_000)
+    } else {
+        format!("{:.1} Mo", bytes as f64 / 1e6).replace('.', ",")
+    }
 }

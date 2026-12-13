@@ -95,6 +95,7 @@ fn track(source: &SourceId, item: &str, n: Option<u32>) -> RemoteTrack {
         title: "Back in Black".into(),
         artist: "AC/DC".into(),
         album: "Back in Black".into(),
+        album_id: None,
         track_number: n,
         duration: None,
         size: None,
@@ -156,12 +157,10 @@ fn sanitize_truncates_to_100_chars_on_char_boundary() {
 fn track_path_layout() {
     let id = SourceId::new();
     let t = track(&id, "1", Some(3));
-    let p = track_path(Path::new("/root"), &t, &|_| false);
+    let p = track_path(Path::new("/root/Back in Black"), &t, &|_| false);
     assert_eq!(
         p,
-        PathBuf::from(format!(
-            "/root/Serveurs/{id}/AC_DC/Back in Black/03 - Back in Black.mp3"
-        ))
+        PathBuf::from("/root/Back in Black/03 - Back in Black.mp3")
     );
 }
 

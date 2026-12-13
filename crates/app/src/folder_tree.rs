@@ -6,9 +6,6 @@ use std::path::Path;
 
 use crate::state::natural;
 
-/// Name of the folder holding the downloaded tracks.
-pub const OFFLINE_NAME: &str = "Hors ligne";
-
 pub struct FolderNode {
     pub name: String,
     pub parent: Option<usize>,
@@ -35,8 +32,9 @@ impl FolderNode {
 /// Builds the tree of the folders under `root` holding the given tracks
 /// (index, file path). Node 0 is `root` itself; a track outside `root`
 /// counts as directly inside it. Tracks under `offline` (the managed
-/// download folder) go under one "Hors ligne" folder, without the leading
-/// `Serveurs/<id>` components; that rule wins over `root`.
+/// download folder) show their album folder right under the root; those of
+/// the old layout lose their leading `Serveurs/<id>/<Artist>` components.
+/// That rule wins over `root`.
 pub fn build<'a>(
     root: &Path,
     offline: Option<&Path>,
@@ -58,26 +56,23 @@ pub fn build<'a>(
         let dir = path.parent().unwrap_or(path);
         let mut node = 0;
         let under_offline = offline.and_then(|o| dir.strip_prefix(o).ok());
-        let rel = match under_offline {
+        let rel: Option<Vec<_>> = match under_offline {
             Some(rel) => {
                 let mut comps: Vec<_> = rel.components().collect();
                 if comps.first().is_some_and(|c| c.as_os_str() == "Serveurs") {
-                    comps.drain(..comps.len().min(2));
+                    comps.drain(..comps.len().min(3));
                 }
-                Some((true, comps))
+                Some(comps)
             }
             None => dir
                 .strip_prefix(root)
                 .ok()
-                .map(|r| (false, r.components().collect())),
+                .map(|r| r.components().collect()),
         };
-        if let Some((is_offline, comps)) = rel {
-            let head = is_offline.then_some(OFFLINE_NAME);
-            let names = head.map(str::to_owned).into_iter().chain(
-                comps
-                    .iter()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned()),
-            );
+        if let Some(comps) = rel {
+            let names = comps
+                .iter()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned());
             for name in names {
                 node = *index.entry((node, name.clone())).or_insert_with(|| {
                     nodes.push(FolderNode::new(name, Some(node)));
@@ -159,15 +154,13 @@ mod tests {
     }
 
     #[test]
-    fn offline_tracks_go_under_hors_ligne() {
+    fn offline_albums_sit_at_the_root() {
         let paths: Vec<PathBuf> = [
             "/m/Zola/a.mp3",
-            "/m/Alpha/b.mp3",
-            "/off/Serveurs/ab12cd34/Artiste/Album/01 - X.mp3",
-            "/off/Serveurs/ab12cd34/Artiste/Album/02 - Y.mp3",
-            "/off/Serveurs/ef56/Autre/Disque/01 - Z.mp3",
-            "/off/vrac/Dossier/w.mp3",
-            "/m/Hors ligne 2/c.mp3",
+            "/off/Marées/01 - X.mp3",
+            "/off/Marées (2)/01 - Y.mp3",
+            "/off/Serveurs/ab12cd34/Artiste/Album/01 - Z.mp3",
+            "/off/Serveurs/ab12cd34/Artiste/Marées/02 - W.mp3",
         ]
         .iter()
         .map(PathBuf::from)
@@ -185,18 +178,11 @@ mod tests {
         let root = &nodes[0];
         assert_eq!(
             names(&root.children),
-            ["Alpha", "Hors ligne", "Hors ligne 2", "Zola"]
+            ["Album", "Marées", "Marées (2)", "Zola"]
         );
-        let off = &nodes[root.children[1]];
-        assert_eq!(off.parent, Some(0));
-        assert!(off.tracks.is_empty());
-        assert_eq!(names(&off.children), ["Artiste", "Autre", "vrac"]);
-        let artiste = &nodes[off.children[0]];
-        assert_eq!(names(&artiste.children), ["Album"]);
-        assert_eq!(nodes[artiste.children[0]].tracks, [2, 3]);
-        let vrac = &nodes[off.children[2]];
-        assert_eq!(names(&vrac.children), ["Dossier"]);
-        assert_eq!(off.all.len(), 4);
+        assert_eq!(nodes[root.children[0]].tracks, [3]);
+        // The old layout's folder of the same album joins the new one.
+        assert_eq!(nodes[root.children[1]].tracks, [1, 4]);
         assert!(root.tracks.is_empty());
 
         // Offline inside the music folder: the offline rule still wins.
@@ -205,7 +191,7 @@ mod tests {
             Some(Path::new("/m/off")),
             [(0, Path::new("/m/off/Serveurs/a/Art/Alb/1.mp3"))],
         );
-        assert_eq!(nodes[nodes[0].children[0]].name, "Hors ligne");
-        assert_eq!(nodes.len(), 4);
+        assert_eq!(nodes[nodes[0].children[0]].name, "Alb");
+        assert_eq!(nodes.len(), 2);
     }
 }

@@ -403,6 +403,29 @@ mod downloads {
     }
 
     #[test]
+    fn download_rate_is_measured_over_a_second_and_smoothed() {
+        use std::time::Instant;
+        let mut r = crate::state::DownloadRow::new(1, "Sel".into());
+        let t0 = Instant::now();
+        r.note_progress(0, t0);
+        r.note_progress(500_000, t0 + Duration::from_millis(500));
+        assert_eq!(r.rate, None, "less than a second: not measured yet");
+        r.note_progress(2_000_000, t0 + Duration::from_secs(1));
+        assert_eq!(r.rate, Some(2_000_000));
+        r.note_progress(6_000_000, t0 + Duration::from_secs(2));
+        assert_eq!(r.rate, Some(3_000_000), "averaged with the last one");
+        assert_eq!(r.done, 6_000_000);
+    }
+
+    #[test]
+    fn download_sizes_read_in_megabytes() {
+        use crate::ui::downloads::megabytes;
+        assert_eq!(megabytes(850_000), "850 ko");
+        assert_eq!(megabytes(3_140_000), "3,1 Mo");
+        assert_eq!(megabytes(430_600_000), "430 Mo");
+    }
+
+    #[test]
     fn progress_only_redraws_when_the_percent_changes() {
         let mut s = app();
         queued(&mut s, 1, "Sel");
@@ -1386,6 +1409,7 @@ mod remote {
                 title: title.into(),
                 artist: "Nova Lune".into(),
                 album: album.into(),
+                album_id: None,
                 track_number: Some(n),
                 duration: Some(Duration::from_secs(180)),
                 size: Some(5),
@@ -1696,7 +1720,7 @@ mod remote {
         let mut dests = s.queued_destinations();
         dests.sort();
         assert_eq!(dests.len(), 2);
-        let dir = root.join("Serveurs").join(fake.id.to_string());
+        let dir = root.join("Marées");
         let names: Vec<_> = dests
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
@@ -1955,7 +1979,10 @@ mod remote {
         );
         assert!(s.book().index.paths_of_source(&id).is_empty());
         assert!(s.queued_destinations().is_empty());
-        let left = files_under(&root.join("Serveurs").join(id.to_string()));
+        let left: Vec<_> = files_under(&root)
+            .into_iter()
+            .filter(|p| !p.ends_with(application::offline_path::ALBUM_MARKER))
+            .collect();
         assert!(left.is_empty(), "{left:?}");
     }
 
@@ -1973,11 +2000,7 @@ mod remote {
     fn destinations_differing_only_by_case_are_distinct() {
         let (mut s, fake, id, root) = setup();
         fake.hold_download.store(true, SeqCst);
-        let dir = root
-            .join("Serveurs")
-            .join(id.to_string())
-            .join("Nova Lune")
-            .join("Marées");
+        let dir = root.join("Marées");
         // Another title already downloaded as "02 - PHARE.mp3".
         s.book()
             .index
@@ -2016,6 +2039,29 @@ mod remote {
     }
 
     #[test]
+    fn albums_of_the_same_name_get_their_own_folders() {
+        let (mut s, fake, id, root) = setup();
+        fake.hold_download.store(true, SeqCst);
+        let a = fake.track("c1", "Sel", "Marées", 1);
+        let mut b = fake.track("c2", "Sel", "Marées", 1);
+        b.artist = "Autre".into();
+        s.download_tracks(id.clone(), vec![a, b]);
+        let mut dirs: Vec<_> = s
+            .queued_destinations()
+            .iter()
+            .map(|p| p.parent().unwrap().to_path_buf())
+            .collect();
+        dirs.sort();
+        assert_eq!(dirs, [root.join("Marées"), root.join("Marées (2)")]);
+        // A later title of the first album goes back to its folder.
+        s.download_tracks(id, vec![fake.track("c3", "Phare", "Marées", 2)]);
+        let phare = root.join("Marées").join("02 - Phare.mp3");
+        assert!(s.queued_destinations().contains(&phare));
+        fake.hold_download.store(false, SeqCst);
+        wait_for(&mut s, |s| s.downloads.is_empty());
+    }
+
+    #[test]
     fn whole_album_source_queues_one_album_job() {
         let (mut s, fake, id, root) = setup();
         fake.whole.store(true, SeqCst);
@@ -2024,11 +2070,7 @@ mod remote {
         wait_for(&mut s, |s| !s.downloads.is_empty());
         let titles: Vec<_> = s.downloads.iter().map(|r| r.title.as_str()).collect();
         assert_eq!(titles, ["Marées"]);
-        let album = fake.album("al1", "Marées", "Nova Lune", 3);
-        assert_eq!(
-            s.queued_destinations(),
-            [application::offline_path::album_dir(&root, &album)]
-        );
+        assert_eq!(s.queued_destinations(), [root.join("Marées")]);
         // Asking again while it runs queues nothing more.
         s.download_tracks(id, vec![fake.track("t2", "Phare", "Marées", 2)]);
         std::thread::sleep(Duration::from_millis(200));

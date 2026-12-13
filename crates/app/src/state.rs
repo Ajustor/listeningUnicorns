@@ -195,6 +195,26 @@ fn book_event(book: &Mutex<Book>, event: DownloadEvent) -> Msg {
     }
 }
 
+/// The folder of an album under `root` (see `offline_path::album_dir`), claimed
+/// with its marker file so that another album of the same name goes elsewhere.
+fn claim_album_dir(root: &Path, title: &str, key: &str) -> PathBuf {
+    use offline_path::{Holder, ALBUM_MARKER};
+    let dir = offline_path::album_dir(root, title, &|d| {
+        match std::fs::read_to_string(d.join(ALBUM_MARKER)) {
+            Ok(k) if k == key => Holder::This,
+            Ok(_) => Holder::Other,
+            Err(_) if d.symlink_metadata().is_ok() => Holder::Other,
+            Err(_) => Holder::Nobody,
+        }
+    });
+    let marker = dir.join(ALBUM_MARKER);
+    if marker.symlink_metadata().is_err() {
+        // Without it the download still works; the name is just not reserved.
+        let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&marker, key));
+    }
+    dir
+}
+
 /// A job is over: reports the batch's progress (the next job's title, or
 /// this one's when none is left).
 fn settle_book(book: &Mutex<Book>, id: JobId) {
@@ -288,9 +308,45 @@ pub struct DownloadRow {
     pub done: u64,
     pub total: Option<u64>,
     pub state: DownloadState,
+    /// Bytes per second, smoothed; `None` until a first second was measured.
+    pub rate: Option<u64>,
+    /// Start of the current measure: (when, bytes done then).
+    pub mark: Option<(std::time::Instant, u64)>,
 }
 
 impl DownloadRow {
+    pub fn new(id: JobId, title: String) -> Self {
+        Self {
+            id,
+            title,
+            done: 0,
+            total: None,
+            state: DownloadState::Waiting,
+            rate: None,
+            mark: None,
+        }
+    }
+
+    /// Notes `done` bytes received at `now`: the rate is measured over a
+    /// second or more and smoothed, so that it does not jump at each chunk.
+    pub fn note_progress(&mut self, done: u64, now: std::time::Instant) {
+        match self.mark {
+            Some((at, from)) if done >= from => {
+                let secs = now.saturating_duration_since(at).as_secs_f64();
+                if secs >= 1.0 {
+                    let measured = ((done - from) as f64 / secs) as u64;
+                    self.rate = Some(match self.rate {
+                        Some(r) => (r + measured) / 2,
+                        None => measured,
+                    });
+                    self.mark = Some((now, done));
+                }
+            }
+            _ => self.mark = Some((now, done)),
+        }
+        self.done = done;
+    }
+
     /// Whole percent, when the size is known.
     pub fn percent(&self) -> Option<u64> {
         self.total
@@ -1416,13 +1472,7 @@ impl App {
         match event {
             DownloadEvent::Queued { id, title } => {
                 if !self.downloads.iter().any(|r| r.id == id) {
-                    self.downloads.push(DownloadRow {
-                        id,
-                        title,
-                        done: 0,
-                        total: None,
-                        state: DownloadState::Waiting,
-                    });
+                    self.downloads.push(DownloadRow::new(id, title));
                 }
                 true
             }
@@ -1430,11 +1480,11 @@ impl App {
                 let Some(row) = self.downloads.iter_mut().find(|r| r.id == id) else {
                     return false;
                 };
-                let before = (row.state, row.percent());
+                let before = (row.state, row.percent(), row.rate);
                 row.state = DownloadState::Running;
-                row.done = done;
+                row.note_progress(done, std::time::Instant::now());
                 row.total = total;
-                before != (row.state, row.percent())
+                before != (row.state, row.percent(), row.rate)
             }
             // The worker sends `Msg::Landed` instead; taken as booked.
             DownloadEvent::Finished { id, .. } | DownloadEvent::FinishedAlbum { id, .. } => {
@@ -2074,12 +2124,17 @@ impl App {
             .chain(self.held.iter().map(|h| h.origin().clone()))
             .collect();
         let mut planned = Vec::new();
+        let mut dirs: HashMap<String, PathBuf> = HashMap::new();
         for track in tracks {
             if book.index.contains_ref(&track.r#ref).is_some() || !known.insert(track.r#ref.clone())
             {
                 continue;
             }
-            let dest = offline_path::track_path(root, &track, &|p| {
+            let dir = dirs
+                .entry(offline_path::track_album_key(&track))
+                .or_insert_with_key(|key| claim_album_dir(root, &track.album, key))
+                .clone();
+            let dest = offline_path::track_path(&dir, &track, &|p| {
                 p.exists() || taken.contains(&path_case_key(p))
             });
             taken.insert(path_case_key(&dest));
@@ -2135,7 +2190,7 @@ impl App {
                 if complete || !known.insert(album.r#ref.clone()) {
                     continue;
                 }
-                let dir = offline_path::album_dir(root, &album);
+                let dir = claim_album_dir(root, &album.title, &offline_path::remote_album_key(&album));
                 planned.push(Held::Album {
                     source: client.clone(),
                     album,
@@ -2480,6 +2535,7 @@ impl App {
                 title: (*title).into(),
                 artist: "Nova Lune".into(),
                 album: "Marées".into(),
+                album_id: Some("al1".into()),
                 track_number: Some(i as u32 + 1),
                 duration: Some(Duration::from_secs(*secs)),
                 size: None,
@@ -2542,11 +2598,11 @@ impl App {
             .into_iter()
             .enumerate()
             .map(|(i, (title, done, total, state))| DownloadRow {
-                id: i as JobId,
-                title: title.into(),
                 done,
                 total,
                 state,
+                rate: (state == DownloadState::Running).then_some(2_400_000),
+                ..DownloadRow::new(i as JobId, title.into())
             })
             .collect();
         self.show_downloads = true;

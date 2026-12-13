@@ -406,6 +406,7 @@ impl BandcampClient {
             title: info.title.clone(),
             artist: item.band.clone(),
             album: item.title.clone(),
+            album_id: Some(item.key.clone()),
             track_number: Some(info.number),
             duration: info.duration.map(Duration::from_secs_f64),
             size: None,

@@ -1,4 +1,4 @@
-use domain::entities::source::{RemoteAlbum, RemoteTrack};
+use domain::entities::source::{RemoteAlbum, RemoteTrack, SourceId};
 use std::path::{Path, PathBuf};
 
 const MAX_COMPONENT_CHARS: usize = 100;
@@ -25,25 +25,53 @@ pub fn sanitize(name: &str) -> String {
     }
 }
 
-/// Dossier hors ligne d'un album : `root/Serveurs/<source>/<Artiste>/<Album>`,
-/// le même que celui de `track_path` pour ses pistes.
-pub fn album_dir(root: &Path, album: &RemoteAlbum) -> PathBuf {
-    root.join("Serveurs")
-        .join(album.r#ref.source.to_string())
-        .join(sanitize(&album.artist))
-        .join(sanitize(&album.title))
+/// Fichier caché posé dans le dossier d'un album téléchargé : il porte la clé de
+/// l'album (`album_key`), pour qu'un autre album du même nom aille ailleurs.
+pub const ALBUM_MARKER: &str = ".listening-unicorns-album";
+
+/// Qui occupe un dossier candidat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    /// Le dossier n'existe pas.
+    Nobody,
+    /// Le dossier est déjà celui de cet album.
+    This,
+    /// Un autre album, ou un dossier qui n'est pas à nous.
+    Other,
 }
 
-/// Chemin hors ligne d'une piste :
-/// `root/Serveurs/<source>/<Artiste>/<Album>/<nn> - <Titre>.<ext>`.
+/// Clé d'un album : sa source et son identifiant chez elle, sinon son artiste et son titre.
+pub fn album_key(source: &SourceId, album_id: Option<&str>, artist: &str, album: &str) -> String {
+    match album_id.filter(|id| !id.is_empty()) {
+        Some(id) => format!("{source}\nid:{id}"),
+        None => format!("{source}\nnom:{artist}\n{album}"),
+    }
+}
+
+/// Clé de l'album d'une piste (voir `album_key`).
+pub fn track_album_key(t: &RemoteTrack) -> String {
+    album_key(&t.r#ref.source, t.album_id.as_deref(), &t.artist, &t.album)
+}
+
+/// Clé d'un album distant (voir `album_key`).
+pub fn remote_album_key(a: &RemoteAlbum) -> String {
+    album_key(&a.r#ref.source, Some(&a.r#ref.item), &a.artist, &a.title)
+}
+
+/// Dossier hors ligne d'un album : `root/<Album>`, ou `root/<Album> (2)`, `(3)`…
+/// quand le nom est pris par un autre album. `holder` dit qui occupe un candidat.
+pub fn album_dir(root: &Path, title: &str, holder: &dyn Fn(&Path) -> Holder) -> PathBuf {
+    let name = sanitize(title);
+    std::iter::once(root.join(&name))
+        .chain((2u32..).map(|n| root.join(format!("{name} ({n})"))))
+        .find(|d| holder(d) != Holder::Other)
+        .expect("suite infinie")
+}
+
+/// Chemin d'une piste dans le dossier de son album : `dir/<nn> - <Titre>.<ext>`.
 /// `is_taken` indique qu'un chemin est occupé par un fichier d'une autre origine ;
 /// on suffixe alors ` (2)`, ` (3)`… avant l'extension.
-pub fn track_path(root: &Path, t: &RemoteTrack, is_taken: &dyn Fn(&Path) -> bool) -> PathBuf {
-    let dir = root
-        .join("Serveurs")
-        .join(t.r#ref.source.to_string())
-        .join(sanitize(&t.artist))
-        .join(sanitize(&t.album));
+pub fn track_path(dir: &Path, t: &RemoteTrack, is_taken: &dyn Fn(&Path) -> bool) -> PathBuf {
     let title = sanitize(&t.title);
     let stem = match t.track_number {
         Some(n) => format!("{n:02} - {title}"),
@@ -70,36 +98,42 @@ pub fn track_path(root: &Path, t: &RemoteTrack, is_taken: &dyn Fn(&Path) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use domain::entities::source::{RemoteRef, SourceId};
 
     #[test]
-    fn album_dir_matches_track_path_folder() {
-        let source = SourceId::new();
-        let r#ref = RemoteRef {
-            source: source.clone(),
-            item: "a1".into(),
-        };
-        let album = RemoteAlbum {
-            r#ref: r#ref.clone(),
-            title: "Mon: album".into(),
-            artist: "Les/Artistes".into(),
-            year: None,
-            cover: None,
-            track_count: 1,
-        };
-        let track = RemoteTrack {
-            r#ref,
-            title: "T".into(),
-            artist: "Les/Artistes".into(),
-            album: "Mon: album".into(),
-            track_number: Some(1),
-            duration: None,
-            size: None,
-            suffix: "flac".into(),
-            cover: None,
-        };
-        let root = Path::new("/r");
-        let path = track_path(root, &track, &|_| false);
-        assert_eq!(path.parent(), Some(album_dir(root, &album).as_path()));
+    fn album_dir_is_the_title_under_root() {
+        let d = album_dir(Path::new("/r"), "Mon: album", &|_| Holder::Nobody);
+        assert_eq!(d, PathBuf::from("/r/Mon_ album"));
+    }
+
+    #[test]
+    fn album_dir_reuses_its_own_folder() {
+        let d = album_dir(Path::new("/r"), "A", &|_| Holder::This);
+        assert_eq!(d, PathBuf::from("/r/A"));
+    }
+
+    #[test]
+    fn album_dir_skips_folders_of_other_albums() {
+        let d = album_dir(Path::new("/r"), "A", &|p| {
+            if p == Path::new("/r/A") || p == Path::new("/r/A (2)") {
+                Holder::Other
+            } else {
+                Holder::Nobody
+            }
+        });
+        assert_eq!(d, PathBuf::from("/r/A (3)"));
+    }
+
+    #[test]
+    fn album_key_prefers_the_id() {
+        let s = SourceId::new();
+        assert_eq!(
+            album_key(&s, Some("al1"), "X", "A"),
+            album_key(&s, Some("al1"), "Y", "A")
+        );
+        assert_ne!(album_key(&s, None, "X", "A"), album_key(&s, None, "Y", "A"));
+        assert_ne!(
+            album_key(&s, Some("al1"), "X", "A"),
+            album_key(&SourceId::new(), Some("al1"), "X", "A")
+        );
     }
 }

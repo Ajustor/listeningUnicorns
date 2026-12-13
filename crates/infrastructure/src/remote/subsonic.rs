@@ -210,6 +210,8 @@ struct SongItem {
     artist: String,
     #[serde(default)]
     album: String,
+    #[serde(rename = "albumId")]
+    album_id: Option<String>,
     track: Option<u32>,
     duration: Option<u64>,
     size: Option<u64>,
@@ -281,6 +283,7 @@ fn to_track(source: &SourceId, s: SongItem) -> RemoteTrack {
         title: s.title,
         artist: s.artist,
         album: s.album,
+        album_id: s.album_id,
         track_number: s.track,
         duration: s.duration.map(Duration::from_secs),
         size: s.size,
