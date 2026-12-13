@@ -160,7 +160,7 @@
   - `forget_source(&self, source: &SourceId)` : arrête ses téléchargements et vide ses fichiers ;
   - `open_reader(&self, path: &Path) -> Option<GrowingReader>` (`GrowingReader: Read + Seek + Send + Sync + 'static`, défini dans `stream_cache.rs`) : `None` si le chemin n'est pas en cours de téléchargement ;
   - `impl MediaResolver for StreamCache`.
-- **Chemin de cache :** `<dir>/<hex de sha-free hash de "<source>/<item>">.<ext>`. Utiliser `std::hash::DefaultHasher`, sur 16 caractères hexadécimaux. `ext` vient du premier `StreamBody`. Tant qu'il n'est pas connu, on écrit dans `<hash>.part`, puis on renomme dès l'arrivée des en-têtes et avant tout `Ready`.
+- **Chemin de cache :** `<dir>/<hash>.<ext>`, où `<hash>` est `"<source>/<item>"` passé dans `std::hash::DefaultHasher`, en 16 caractères hexadécimaux. `ext` vient du premier `StreamBody`. Tant qu'il n'est pas connu, on écrit dans `<hash>.part`, puis on renomme dès l'arrivée des en-têtes et avant tout `Ready`.
 - **Comportement :**
   - `resolve` renvoie `Ready` dès que 512 Kio sont écrits, ou que le fichier est complet.
   - Un fichier déjà complet dans le cache donne `Ready` sans réseau, et son heure de dernière lecture est mise à jour.
