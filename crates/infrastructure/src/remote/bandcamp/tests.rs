@@ -1125,9 +1125,15 @@ fn stream_client(fake: &Fake) -> BandcampClient {
 /// Collection d'une page : `p1` avec `tracklists` (2 titres), puis `items` sans
 /// `tracklists`, puis le titre seul `p9`.
 fn catalog_fake(extra_items: &[String]) -> Fake {
+    catalog_fake_at(extra_items, None)
+}
+
+/// Comme `catalog_fake`, les pages d'album (`item_url`) servies par `album_base` s'il
+/// est donné, sinon par le site lui-même.
+fn catalog_fake_at(extra_items: &[String], album_base: Option<String>) -> Fake {
     let fake = Fake::start();
     fake.route("GET", "/", |_| Reply::html(home("42")));
-    let base = fake.base.clone();
+    let base = album_base.unwrap_or_else(|| fake.base.clone());
     let mut items = vec![item("beta", "First", "a", 1, "z1", "")];
     items.extend(extra_items.iter().cloned());
     items.push(item("Beta", "Solo Song", "t", 9, "z9", ""));
@@ -1356,15 +1362,14 @@ fn open_stream_resumes_with_range() {
 
 #[test]
 fn open_stream_caches_the_page_for_ten_minutes() {
+    assert_eq!(STREAM_TTL, Duration::from_secs(10 * 60));
     let fake = streaming_fake(&audio(100));
-    let c = stream_client(&fake);
+    let mut c = stream_client(&fake);
     c.open_stream(&rref(&c, "p2#1"), 0).unwrap();
     c.open_stream(&rref(&c, "p2#2"), 0).unwrap();
     assert_eq!(count(&fake, "GET", "/a2"), 1);
-    // au-delà de 10 minutes, la page est relue
-    for (at, _) in c.streams.lock().unwrap().values_mut() {
-        *at -= STREAM_TTL;
-    }
+    // durée de vie écoulée : la page est relue
+    c.stream_ttl = Duration::ZERO;
     c.open_stream(&rref(&c, "p2#1"), 0).unwrap();
     assert_eq!(count(&fake, "GET", "/a2"), 2);
 }
@@ -1478,4 +1483,82 @@ fn stream_urls_never_leak() {
         assert_no_leak(&format!("{e:?}"));
     }
     assert_no_leak(&format!("{c:?}"));
+}
+
+#[test]
+fn refused_album_page_on_another_origin_is_not_session_loss() {
+    for refusal in [401, 403, 404, 410] {
+        let pages = Fake::start();
+        pages.route("GET", "/a2", move |_| Reply::status(refusal, "no"));
+        let fake = catalog_fake_at(
+            &[item("Alpha", "Second", "a", 2, "z2", "")],
+            Some(pages.base.clone()),
+        );
+        let c = stream_client(&fake);
+        let tracks = c.catalog(&mut |_| {}).unwrap();
+        let refs: Vec<&str> = tracks.iter().map(|t| t.r#ref.item.as_str()).collect();
+        assert_eq!(refs, vec!["p1#1", "p1#2", "p9"], "{refusal}");
+        assert_eq!(
+            c.open_stream(&rref(&c, "p2#1"), 0).err(),
+            Some(SourceError::NotFound),
+            "{refusal}"
+        );
+        // fan_id et collection gardés : rien n'est relu
+        let (homes, posts) = (count(&fake, "GET", "/"), count(&fake, "POST", COLL));
+        c.artists().unwrap();
+        assert_eq!(count(&fake, "GET", "/"), homes, "{refusal}");
+        assert_eq!(count(&fake, "POST", COLL), posts, "{refusal}");
+        assert!(pages.requests().iter().all(|r| r.cookie.is_none()));
+    }
+    // sur l'origine du site, un refus reste une session perdue
+    let fake = catalog_fake(&[item("Alpha", "Second", "a", 2, "z2", "")]);
+    fake.route("GET", "/a2", |_| Reply::status(403, "no"));
+    assert_eq!(stream_client(&fake).catalog(&mut |_| {}), Err(plain(AUTH)));
+    // une page de défi reste un blocage, même sur une autre origine
+    let pages = Fake::start();
+    pages.route("GET", "/a2", |_| {
+        Reply::status(403, "<title>Client Challenge</title>")
+    });
+    let fake = catalog_fake_at(
+        &[item("Alpha", "Second", "a", 2, "z2", "")],
+        Some(pages.base.clone()),
+    );
+    assert_eq!(
+        stream_client(&fake).catalog(&mut |_| {}),
+        Err(plain(CHALLENGE))
+    );
+}
+
+#[test]
+fn open_stream_page_without_tralbum_is_not_found() {
+    let fake = streaming_fake(&audio(10));
+    fake.route("GET", "/a2", |_| Reply::html("<html>no tralbum</html>"));
+    let c = stream_client(&fake);
+    assert_eq!(
+        c.open_stream(&rref(&c, "p2#1"), 0).err(),
+        Some(SourceError::NotFound)
+    );
+}
+
+#[test]
+fn open_stream_uses_a_stale_collection() {
+    let data = audio(100);
+    let fake = streaming_fake(&data);
+    let mut c = stream_client(&fake);
+    c.artists().unwrap();
+    let posts = count(&fake, "POST", COLL);
+    // collection périmée et session expirée : l'écoute ne relit pas la collection
+    c.collection_ttl = Duration::ZERO;
+    fake.route("POST", COLL, |_| {
+        Reply::json(r#"{"error":true,"error_message":"No auth: please log in"}"#)
+    });
+    let body = c.open_stream(&rref(&c, "p2#1"), 0).unwrap();
+    assert_eq!(read_all(body), data);
+    assert_eq!(count(&fake, "POST", COLL), posts);
+    // achat absent de la collection périmée : elle est relue
+    assert_eq!(
+        c.open_stream(&rref(&c, "p77#1"), 0).err(),
+        Some(plain(AUTH))
+    );
+    assert_eq!(count(&fake, "POST", COLL), posts + 1);
 }

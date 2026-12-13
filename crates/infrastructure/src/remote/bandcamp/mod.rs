@@ -96,6 +96,9 @@ pub struct BandcampClient {
     fan_id: Mutex<Option<u64>>,
     collection: Mutex<Option<(Instant, Collection)>>,
     page_gap: Duration,
+    /// `COLLECTION_TTL` et `STREAM_TTL`, réglables par les tests.
+    collection_ttl: Duration,
+    stream_ttl: Duration,
     /// Adresses d'écoute par clé d'achat, lues sur la page de l'album.
     streams: Mutex<HashMap<String, (Instant, Streams)>>,
 }
@@ -222,6 +225,8 @@ impl BandcampClient {
             fan_id: Mutex::new(None),
             collection: Mutex::new(None),
             page_gap: PAGE_GAP,
+            collection_ttl: COLLECTION_TTL,
+            stream_ttl: STREAM_TTL,
             streams: Mutex::new(HashMap::new()),
         }
     }
@@ -336,6 +341,34 @@ impl BandcampClient {
         Ok(text)
     }
 
+    /// Page d'album (`item_url`). Sur une autre origine que le site (sous-domaine de
+    /// l'artiste, domaine propre), aucun cookie n'est envoyé : un refus 401, 403, 404 ou
+    /// 410 y signifie une page absente (`NotFound`), pas une session perdue.
+    fn album_page(&self, url: &str) -> Result<String, SourceError> {
+        let resp = match self.send_with("GET", url, None, None)? {
+            Ok(resp) => resp,
+            Err((code, resp)) => {
+                let foreign = !self.may_send_cookie(resp.get_url());
+                if foreign && matches!(code, 401 | 403 | 404 | 410) {
+                    let text = resp.into_string().unwrap_or_default();
+                    return Err(if parse::is_challenge(&text) {
+                        plain(CHALLENGE)
+                    } else {
+                        SourceError::NotFound
+                    });
+                }
+                return Err(self.status_error(code, resp));
+            }
+        };
+        let text = resp
+            .into_string()
+            .map_err(|_| SourceError::Server("réponse illisible".into()))?;
+        if parse::is_challenge(&text) {
+            return Err(plain(CHALLENGE));
+        }
+        Ok(text)
+    }
+
     /// Session perdue en cours de route : fan_id et collection seront relus au prochain
     /// essai.
     fn auth_lost(&self) -> SourceError {
@@ -406,7 +439,7 @@ impl BandcampClient {
         {
             let mut guard = self.collection.lock().unwrap();
             if let Some((at, col)) = guard.as_mut() {
-                if at.elapsed() < COLLECTION_TTL {
+                if at.elapsed() < self.collection_ttl {
                     return Ok(f(col));
                 }
             }
@@ -483,7 +516,7 @@ impl BandcampClient {
             return Ok((item, t));
         }
         let url = item.item_url.clone().ok_or(SourceError::NotFound)?;
-        let html = self.get_text(&url)?;
+        let html = self.album_page(&url)?;
         let tracks = parse::album_page_tracks(&html)
             .ok_or_else(|| SourceError::Server("page d'album illisible".into()))?;
         if let Some((_, col)) = self.collection.lock().unwrap().as_mut() {
@@ -667,7 +700,7 @@ impl BandcampClient {
                         std::thread::sleep(self.page_gap);
                     }
                     page_read = true;
-                    let html = match self.get_text(url) {
+                    let html = match self.album_page(url) {
                         Ok(html) => html,
                         Err(SourceError::NotFound) => continue,
                         Err(e) => return Err(e),
@@ -693,15 +726,15 @@ impl BandcampClient {
             .lock()
             .unwrap()
             .get(&item.key)
-            .filter(|(at, _)| at.elapsed() < STREAM_TTL)
+            .filter(|(at, _)| at.elapsed() < self.stream_ttl)
             .map(|(_, urls)| urls.clone());
         let urls = match cached {
             Some(urls) => urls,
             None => {
                 let url = item.item_url.as_deref().ok_or(SourceError::NotFound)?;
-                let html = self.get_text(url)?;
-                let urls = parse::album_page_streams(&html)
-                    .ok_or_else(|| SourceError::Server("page d'album illisible".into()))?;
+                let html = self.album_page(url)?;
+                // page sans `data-tralbum` : pas d'écoute à lire
+                let urls = parse::album_page_streams(&html).ok_or(SourceError::NotFound)?;
                 self.streams
                     .lock()
                     .unwrap()
@@ -955,9 +988,21 @@ impl MusicSourcePort for BandcampClient {
     /// Écoute MP3 128 de la page de l'album. `NotFound` : pas d'écoute pour ce titre.
     fn open_stream(&self, track: &RemoteRef, from: u64) -> Result<StreamBody, SourceError> {
         let (key, number) = split_item(&track.item);
-        let item = self
-            .with_collection(|c| c.items.iter().find(|i| i.key == key).cloned())?
-            .ok_or(SourceError::NotFound)?;
+        // Une collection périmée suffit pour trouver la page de l'album : elle n'est relue
+        // (avec le cookie) que si l'achat n'y est pas, ou s'il n'y en a aucune.
+        let find = |c: &Collection| c.items.iter().find(|i| i.key == key).cloned();
+        let stale = self
+            .collection
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, c)| find(c));
+        let item = match stale {
+            Some(item) => item,
+            None => self
+                .with_collection(|c| find(c))?
+                .ok_or(SourceError::NotFound)?,
+        };
         let number = if item.single {
             None
         } else {
