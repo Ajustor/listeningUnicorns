@@ -7,9 +7,9 @@ use infrastructure::remote::bandcamp;
 use rune::{Color, El, TextEdit, Transition, Tx, col, el, row, text, text_input};
 
 use super::theme::{Palette, SMOOTH, SNAPPY, font, rgb};
-use super::widgets::{icon_button, pill};
+use super::widgets::{icon_button, pill, pill_base};
 use crate::icons;
-use crate::state::{App, SourceForm};
+use crate::state::{App, QUALITY_RAW, STREAM_QUALITIES, SourceForm, unix_now};
 
 /// The "Sources" card: the list, the form (when open) and the offline folder.
 pub fn card(s: &App, p: &Palette) -> El {
@@ -20,7 +20,7 @@ pub fn card(s: &App, p: &Palette) -> El {
             .wrap(),
     );
     for src in s.sources.sources() {
-        body = body.child(source_row(src, p));
+        body = body.child(source_row(s, src, p));
     }
     body = match &s.source_form {
         Some(form) => body.child(form_view(form, p)),
@@ -78,9 +78,25 @@ fn pill_open_folder(p: &Palette) -> El {
     })
 }
 
-fn source_row(src: &Source, p: &Palette) -> El {
+fn source_row(s: &App, src: &Source, p: &Palette) -> El {
     let id = src.id.clone();
-    let (edit_id, browse_id, delete_id) = (id.clone(), id.clone(), id.clone());
+    let (edit_id, browse_id, delete_id, refresh_id) =
+        (id.clone(), id.clone(), id.clone(), id.clone());
+    let subsonic = src.kind == SourceKind::Subsonic;
+    let mut detail = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(src.name.clone()).font(font::BODY).color(p.text))
+        .child(text(row_detail(src)).font(font::SMALL).color(p.dim));
+    if let Some(line) = subsonic.then(|| s.catalog_line(&id, unix_now())).flatten() {
+        detail = detail.child(
+            text(line)
+                .key(format!("sources/{id}/catalog"))
+                .font(font::SMALL)
+                .color(p.dim),
+        );
+    }
     // The press areas are siblings: a pressable parent would swallow its buttons' taps.
     let info = row()
         .key(format!("sources/row/{id}"))
@@ -90,14 +106,23 @@ fn source_row(src: &Source, p: &Palette) -> El {
         .min_w(0.0)
         .py(2.0)
         .on_press(move |s: &mut App| s.open_source_form(Some(&edit_id)))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text(src.name.clone()).font(font::BODY).color(p.text))
-                .child(text(row_detail(src)).font(font::SMALL).color(p.dim)),
-        );
+        .child(detail);
+    let refresh = subsonic.then(|| {
+        let key = format!("sources/{id}/refresh");
+        if s.syncing.contains(&id) {
+            // Under way: shown, and silent.
+            pill_base(&key, Some(&icons::REFRESH), "Actualisation…", false, p).opacity(0.6)
+        } else {
+            pill(
+                &key,
+                Some(&icons::REFRESH),
+                "Actualiser",
+                false,
+                p,
+                move |s: &mut App| s.refresh_catalog(&refresh_id),
+            )
+        }
+    });
     row()
         .w_full()
         .px(14.0)
@@ -107,6 +132,7 @@ fn source_row(src: &Source, p: &Palette) -> El {
         .radius(12.0)
         .fill(Color::WHITE.alpha(0.05))
         .child(info)
+        .children(refresh)
         .child(icon_button(
             format!("sources/browse/{id}"),
             &icons::CHEVRON_RIGHT,
@@ -275,8 +301,35 @@ fn form_view(f: &SourceForm, p: &Palette) -> El {
             &f.password,
             |f| &mut f.password,
             p,
-        ));
+        ))
+        .child(quality_selector(f, p));
     form_end(form, f, p)
+}
+
+/// « Qualité en streaming »: Origine, or an MP3 bit rate the server converts to.
+fn quality_selector(f: &SourceForm, p: &Palette) -> El {
+    let mut choices = row().key("source-form/quality").gap(8.0).flex_wrap();
+    let all = std::iter::once((QUALITY_RAW, "Origine")).chain(STREAM_QUALITIES);
+    for (key, label) in all {
+        let on = match (&f.quality, key) {
+            (None, QUALITY_RAW) => true,
+            (Some(q), k) => q == k,
+            _ => false,
+        };
+        choices = choices.child(pill(
+            &format!("source-form/quality/{key}"),
+            None,
+            label,
+            on,
+            p,
+            move |s: &mut App| s.set_form_quality(key),
+        ));
+    }
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(text("Qualité en streaming").font(font::TINY).color(p.dim))
+        .child(choices)
 }
 
 /// The form's buttons and the outcome of the last test or save.

@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
+use domain::entities::source::RemoteRef;
 use rune::{
     Color, Cx, El, GrowthSpec, ScrollSpec, Transition, col, el, icon, row, text, text_input,
 };
@@ -10,7 +11,7 @@ use rune::{
 use super::theme::{Palette, SNAPPY, font};
 use super::widgets::{artwork, empty, equalizer, pill};
 use crate::icons;
-use crate::state::{App, Sort, View, fmt_time};
+use crate::state::{App, LibraryFilter, Sort, View, fmt_time};
 
 /// The scrolling content column for the current view.
 pub fn content(s: &App, cx: &mut Cx<App>, p: &Palette, wide: bool) -> El {
@@ -151,6 +152,93 @@ fn search_field(s: &App, p: &Palette) -> El {
 
 pub(super) fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n > 1 { many } else { one })
+}
+
+/// The cloud mark that says a title (or an album) is only on a server.
+fn cloud(key: String, p: &Palette) -> El {
+    icon(&icons::CLOUD, 12.0)
+        .key(key)
+        .color(p.dim)
+        .a11y_hidden()
+}
+
+/// A title with the cloud after it when `remote`.
+fn title_line(title: String, color: Color, remote: Option<String>, p: &Palette) -> El {
+    let title = text(title).font(font::BODY).color(color).truncate();
+    match remote {
+        None => title,
+        Some(key) => row()
+            .gap(6.0)
+            .center_y()
+            .min_w(0.0)
+            .child(title.shrink().min_w(0.0))
+            .child(cloud(key, p)),
+    }
+}
+
+/// « Tout » / « Sur l'appareil », at the head of the Albums and Artists pages.
+/// Absent while no server's title is in the library (unless it is on, to be
+/// switched off).
+fn filter_bar(s: &App, scope: &str, p: &Palette, pad: f32) -> Option<El> {
+    let any_remote = s.catalogs.values().any(|c| !c.tracks.is_empty());
+    if !any_remote && s.library_filter == LibraryFilter::All {
+        return None;
+    }
+    let mut bar = row()
+        .key(format!("{scope}/filter"))
+        .px(pad)
+        .pb(10.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap();
+    for (id, label, filter) in [
+        ("all", "Tout", LibraryFilter::All),
+        ("local", "Sur l'appareil", LibraryFilter::Local),
+    ] {
+        let on = s.library_filter == filter;
+        bar = bar.child(
+            el().key(format!("{scope}/filter/{id}"))
+                .role("radio")
+                .label(label)
+                .checked(on)
+                .px(12.0)
+                .h(30.0)
+                .center()
+                .radius(15.0)
+                .fill(if on {
+                    p.accent.alpha(0.2)
+                } else {
+                    Color::WHITE.alpha(0.05)
+                })
+                .border(
+                    1.0,
+                    if on {
+                        p.accent.alpha(0.5)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .hover_brightness(1.15)
+                .press_scale(0.95)
+                .motion(SNAPPY)
+                .on_press(move |s: &mut App| s.set_library_filter(filter))
+                .child(
+                    text(label)
+                        .font(font::SMALL)
+                        .color(if on { p.accent } else { p.dim }),
+                ),
+        );
+    }
+    Some(bar)
+}
+
+/// The titles of an album that the library filter lets show.
+fn shown_tracks(s: &App, tracks: &[usize]) -> Vec<usize> {
+    tracks
+        .iter()
+        .copied()
+        .filter(|&t| s.library_filter == LibraryFilter::All || !s.is_remote(t))
+        .collect()
 }
 
 // ── Tracks ───────────────────────────────────────────────────────────────────
@@ -411,6 +499,7 @@ pub fn track_row(s: &App, list: &Rc<Vec<usize>>, pos: usize, with_art: bool, p: 
         el().size(28.0, 44.0).center().child(inner)
     };
 
+    let remote = s.is_remote(ti);
     let meta = if with_art {
         format!("{} · {}", t.artist, t.album)
     } else {
@@ -434,7 +523,11 @@ pub fn track_row(s: &App, list: &Rc<Vec<usize>>, pos: usize, with_art: bool, p: 
         .hover_fill(Color::WHITE.alpha(0.05))
         .press_scale(0.985)
         .motion(SNAPPY)
+        .opacity(if remote && !s.online { 0.5 } else { 1.0 })
         .on_press(move |s: &mut App| s.play_list(&list, pos))
+        // The only entry of a menu: long press (phone) or right click (desktop).
+        .on_long_press(move |s: &mut App, _, _| s.enqueue(&[ti]))
+        .on_secondary_press(move |s: &mut App, _, _| s.enqueue(&[ti]))
         .child(lead)
         .child(
             col()
@@ -442,12 +535,12 @@ pub fn track_row(s: &App, list: &Rc<Vec<usize>>, pos: usize, with_art: bool, p: 
                 .shrink()
                 .min_w(0.0)
                 .gap(3.0)
-                .child(
-                    text(t.title.clone())
-                        .font(font::BODY)
-                        .color(title_color)
-                        .truncate(),
-                )
+                .child(title_line(
+                    t.title.clone(),
+                    title_color,
+                    remote.then(|| format!("track/{ti}/cloud")),
+                    p,
+                ))
                 .child(text(meta).font(font::SMALL).color(p.dim).truncate()),
         )
         .child(
@@ -519,7 +612,7 @@ fn albums_page(s: &App, p: &Palette, pad: f32, width: f32) -> El {
     }
     let albums = s.filtered_albums();
     let sub = (!s.albums.is_empty()).then(|| plural(s.albums.len(), "album", "albums"));
-    let page = col()
+    let mut page = col()
         .key("albums-page")
         .w_full()
         .pb(24.0)
@@ -535,6 +628,7 @@ fn albums_page(s: &App, p: &Palette, pad: f32, width: f32) -> El {
     if s.tracks.is_empty() {
         return page.child(library_empty(s, p));
     }
+    page = page.children(filter_bar(s, "albums", p, pad));
     if albums.is_empty() {
         return page.child(empty(
             "no-match",
@@ -574,6 +668,7 @@ fn album_card(s: &App, a: usize, n: usize, p: &Palette) -> El {
         .label(format!("{} — {}", al.title, al.artist))
         .gap(8.0)
         .min_w(0.0)
+        .opacity(if !al.has_local && !s.online { 0.5 } else { 1.0 })
         .hover_scale(1.03)
         .press_scale(0.96)
         .motion(SNAPPY)
@@ -594,12 +689,12 @@ fn album_card(s: &App, a: usize, n: usize, p: &Palette) -> El {
             col()
                 .gap(2.0)
                 .min_w(0.0)
-                .child(
-                    text(al.title.clone())
-                        .font(font::BODY)
-                        .color(p.text)
-                        .truncate(),
-                )
+                .child(title_line(
+                    al.title.clone(),
+                    p.text,
+                    (!al.has_local).then(|| format!("album/{a}/cloud")),
+                    p,
+                ))
                 .child(text(sub).font(font::SMALL).color(p.dim).truncate()),
         )
 }
@@ -864,16 +959,21 @@ fn folder_page(s: &App, f: usize, p: &Palette, pad: f32, wide: bool, width: f32)
 
 fn album_page(s: &App, a: usize, p: &Palette, pad: f32, wide: bool) -> El {
     let al = &s.albums[a];
-    let list: Rc<Vec<usize>> = Rc::new(al.tracks.clone());
-    let total: f64 = al
-        .tracks
+    let list: Rc<Vec<usize>> = Rc::new(shown_tracks(s, &al.tracks));
+    let total: f64 = list
         .iter()
         .filter_map(|&t| s.tracks[t].duration)
         .map(|d| d.as_secs_f64())
         .sum();
+    // The first server's title: its album is what « Télécharger » fetches.
+    let download = al
+        .tracks
+        .iter()
+        .find_map(|&t| s.remote_track(t))
+        .and_then(|r| Some((r.r#ref.source.clone(), r.album_id.clone()?)));
     let mut info = format!(
         "{} · {}",
-        plural(al.tracks.len(), "titre", "titres"),
+        plural(list.len(), "titre", "titres"),
         fmt_time(total)
     );
     if let Some(y) = al.year {
@@ -928,6 +1028,33 @@ fn album_page(s: &App, a: usize, p: &Palette, pad: f32, wide: bool) -> El {
                         move |s: &mut App| s.shuffle_list(&list)
                     },
                 ))
+                .child(pill(
+                    "album/enqueue",
+                    Some(&icons::QUEUE),
+                    "Ajouter à la file",
+                    false,
+                    p,
+                    {
+                        let list = list.clone();
+                        move |s: &mut App| s.enqueue(&list)
+                    },
+                ))
+                .children(download.map(|(source, item)| {
+                    pill(
+                        "album/download",
+                        Some(&icons::DOWNLOAD),
+                        "Télécharger",
+                        false,
+                        p,
+                        move |s: &mut App| {
+                            let album = RemoteRef {
+                                source: source.clone(),
+                                item: item.clone(),
+                            };
+                            s.download_album(source.clone(), album)
+                        },
+                    )
+                }))
                 .child(pill(
                     "album/artist",
                     None,
@@ -1004,6 +1131,7 @@ fn artists_page(s: &App, p: &Palette, pad: f32) -> El {
     if s.tracks.is_empty() {
         return page.child(library_empty(s, p));
     }
+    page = page.children(filter_bar(s, "artists", p, pad));
     if artists.is_empty() {
         return page.child(empty(
             "no-match",
@@ -1066,10 +1194,16 @@ fn artists_page(s: &App, p: &Palette, pad: f32) -> El {
 
 fn artist_page(s: &App, i: usize, p: &Palette, pad: f32, width: f32) -> El {
     let ar = &s.artists[i];
+    let albums: Vec<usize> = ar
+        .albums
+        .iter()
+        .copied()
+        .filter(|&a| s.album_shown(a))
+        .collect();
     let all: Rc<Vec<usize>> = Rc::new(
-        ar.albums
+        albums
             .iter()
-            .flat_map(|&a| s.albums[a].tracks.iter().copied())
+            .flat_map(|&a| shown_tracks(s, &s.albums[a].tracks))
             .collect(),
     );
     let hero = row()
@@ -1099,8 +1233,8 @@ fn artist_page(s: &App, i: usize, p: &Palette, pad: f32, width: f32) -> El {
                 .child(
                     text(format!(
                         "{} · {}",
-                        plural(ar.albums.len(), "album", "albums"),
-                        plural(ar.track_count, "titre", "titres")
+                        plural(albums.len(), "album", "albums"),
+                        plural(all.len(), "titre", "titres")
                     ))
                     .font(font::SMALL)
                     .color(p.dim),
@@ -1141,5 +1275,5 @@ fn artist_page(s: &App, i: usize, p: &Palette, pad: f32, width: f32) -> El {
         .child(hero)
         .child(actions)
         .child(text("Albums").font(font::H2).color(p.text).px(pad).pb(12.0))
-        .child(album_grid(s, "artist-albums", &ar.albums, p, pad, width))
+        .child(album_grid(s, "artist-albums", &albums, p, pad, width))
 }

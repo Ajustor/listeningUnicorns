@@ -95,20 +95,29 @@ fn transport(s: &App, p: &Palette, key: &str, big: bool) -> El {
         .child(repeat_btn(&format!("{key}/repeat"), s, p, side))
 }
 
+/// The position, or « Chargement… » while a server's title is being fetched.
+fn position_label(s: &App) -> String {
+    if s.player.loading {
+        "Chargement…".to_string()
+    } else {
+        fmt_time(s.shown_position())
+    }
+}
+
 fn time_row(s: &App, p: &Palette) -> El {
     let d = s.duration();
     row()
         .w_full()
         .justify_between()
+        .child(text(position_label(s)).font(font::TINY).color(p.dim))
         .child(
-            text(fmt_time(s.shown_position()))
-                .font(font::TINY)
-                .color(p.dim),
-        )
-        .child(
-            text(format!("-{}", fmt_time((d - s.shown_position()).max(0.0))))
-                .font(font::TINY)
-                .color(p.dim),
+            text(if s.player.loading {
+                String::new()
+            } else {
+                format!("-{}", fmt_time((d - s.shown_position()).max(0.0)))
+            })
+            .font(font::TINY)
+            .color(p.dim),
         )
 }
 
@@ -213,11 +222,7 @@ pub fn bar(s: &App, cx: &mut Cx<App>, p: &Palette) -> El {
                 .w_full()
                 .gap(10.0)
                 .center_y()
-                .child(
-                    text(fmt_time(s.shown_position()))
-                        .font(font::TINY)
-                        .color(p.dim),
-                )
+                .child(text(position_label(s)).font(font::TINY).color(p.dim))
                 .child(el().key("bar/seek-wrap").grow(1.0).child(slider(
                     "bar/seek",
                     progress(s),

@@ -513,6 +513,8 @@ pub struct PlayerSnap {
     pub queue_index: Option<usize>,
     /// Title and artist of a track cast here (not in the library).
     pub external: Option<(String, String)>,
+    /// A server's title is being fetched: the bar says so instead of the position.
+    pub loading: bool,
 }
 
 impl PlayerSnap {
@@ -530,6 +532,7 @@ impl PlayerSnap {
             queue: p.queue().tracks().to_vec(),
             queue_index: p.queue().current_index(),
             external: p.external().map(|t| (t.title.clone(), t.artist.clone())),
+            loading: s.loading,
         }
     }
 
@@ -566,6 +569,8 @@ pub struct SourceForm {
     pub kind: SourceKind,
     /// Bandcamp: the download format's key (see `bandcamp::FORMATS`).
     pub format: String,
+    /// Subsonic: the streaming quality's key in `Source.format` (`None`: Origine).
+    pub quality: Option<String>,
     pub name: TextEdit,
     pub url: TextEdit,
     pub user: TextEdit,
@@ -586,6 +591,17 @@ fn origin(url: &str) -> String {
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
     format!("{scheme}://{host}")
 }
+
+/// Key of « Origine » in the quality selector (stored as `None`).
+pub const QUALITY_RAW: &str = "raw";
+
+/// The streaming qualities of a Subsonic source: key stored in `Source.format`
+/// and label.
+pub const STREAM_QUALITIES: [(&str, &str); 3] = [
+    ("mp3-320", "MP3 320"),
+    ("mp3-192", "MP3 192"),
+    ("mp3-128", "MP3 128"),
+];
 
 /// Where Bandcamp sources point (there is no address to type).
 const BANDCAMP_URL: &str = "https://bandcamp.com";
@@ -608,6 +624,9 @@ impl SourceForm {
             .unwrap_or_else(|| bandcamp::FORMATS[0].0.to_string());
         Self {
             editing: editing.map(|s| s.id.clone()),
+            quality: editing
+                .filter(|_| kind == SourceKind::Subsonic)
+                .and_then(|s| s.format.clone()),
             kind,
             format,
             name,
@@ -671,6 +690,7 @@ impl std::fmt::Debug for SourceForm {
             .field("editing", &self.editing)
             .field("kind", &self.kind)
             .field("format", &self.format)
+            .field("quality", &self.quality)
             .field("name", &self.name.text)
             .field("url", &self.url.text)
             .field("user", &self.user.text)
@@ -1851,6 +1871,19 @@ impl App {
         }
     }
 
+    /// Picks the streaming quality of the open Subsonic form (`"raw"`: Origine).
+    pub fn set_form_quality(&mut self, key: &str) {
+        if let Some(form) = &mut self.source_form
+            && form.kind == SourceKind::Subsonic
+        {
+            if key == QUALITY_RAW {
+                form.quality = None;
+            } else if STREAM_QUALITIES.iter().any(|(k, _)| *k == key) {
+                form.quality = Some(key.to_string());
+            }
+        }
+    }
+
     pub fn close_source_form(&mut self) {
         self.source_form = None;
     }
@@ -1864,7 +1897,7 @@ impl App {
             self.save_bandcamp();
             return;
         }
-        // The streaming quality is kept as stored (`None`: Origine).
+        // The quality before the edit, to tell when it changes.
         let old_format = self.source_form.as_ref().and_then(|f| f.editing.as_ref()).and_then(|id| {
             self.sources.sources().iter().find(|s| &s.id == id).map(|s| s.format.clone())
         });
@@ -1895,7 +1928,7 @@ impl App {
             name,
             base_url: form.clean_url(),
             user,
-            format: old_format.clone().flatten(),
+            format: form.quality.clone(),
         };
         let id = source.id.clone();
         let quality_changed = old_format.is_some_and(|old| old != source.format);
@@ -2172,6 +2205,18 @@ impl App {
         if let Some(client) = self.client(id) {
             services().stream_cache.set_client(id.clone(), client);
         }
+    }
+
+    /// « 12 430 titres · il y a 2 h » for a source whose catalog is known.
+    pub fn catalog_line(&self, id: &SourceId, now: u64) -> Option<String> {
+        let c = self.catalogs.get(id)?;
+        let n = c.tracks.len();
+        Some(format!(
+            "{} {} · {}",
+            thousands(n),
+            if n > 1 { "titres" } else { "titre" },
+            age_label(now.saturating_sub(c.synced_at))
+        ))
     }
 
     fn is_subsonic(&self, id: &SourceId) -> bool {
@@ -3970,8 +4015,32 @@ pub fn fmt_time(sec: f64) -> String {
     }
 }
 
+/// `12430` as « 12 430 » (a plain space: the app shows no other separator).
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// How long ago, rounded down: « à l'instant », « il y a 12 min », « il y a 2 h »,
+/// « il y a 3 j ».
+pub(crate) fn age_label(secs: u64) -> String {
+    match secs {
+        0..60 => "à l'instant".to_string(),
+        60..3600 => format!("il y a {} min", secs / 60),
+        3600..86400 => format!("il y a {} h", secs / 3600),
+        _ => format!("il y a {} j", secs / 86400),
+    }
+}
+
 /// Seconds since the UNIX epoch.
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -4177,6 +4246,7 @@ pub fn demo_scene(s: &mut App) {
             queue: list.iter().map(|&i| s.tracks[i].id.clone()).collect(),
             queue_index: Some(1),
             external: None,
+            loading: false,
         };
         s.eq_phase = 3;
         s.request_current_cover();

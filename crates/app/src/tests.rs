@@ -1532,7 +1532,9 @@ mod remote {
         ) -> Result<Vec<RemoteTrack>, SourceError> {
             self.gate()?;
             let mut all = self.tracks_of("al1");
-            all.push(self.track("t4", "Houle", "Marées", 4));
+            let mut houle = self.track("t4", "Houle", "Marées", 4);
+            houle.album_id = Some("al1".into());
+            all.push(houle);
             all.extend(self.tracks_of("al2"));
             Ok(all)
         }
@@ -2593,6 +2595,303 @@ mod remote {
         s.demo = true;
         let again = App::new_with_config_dir(cfg);
         assert_eq!(again.library_filter, LibraryFilter::Local);
+    }
+
+    // ── The library screens with the servers' titles ─────────────────────────
+
+    fn album_index(s: &App, title: &str) -> usize {
+        s.albums.iter().position(|a| a.title == title).unwrap()
+    }
+
+    fn opacity_of(rt: &Runtime<App>, key: &str) -> f32 {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("{key} is on screen"))
+            .opacity
+    }
+
+    /// The key of a title's row on an album page.
+    fn row_key(s: &App, title: &str) -> String {
+        format!("album-rows/{}", s.tracks[index_of(s, title)].id)
+    }
+
+    fn on_screen(rt: &Runtime<App>, text: &str) -> bool {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .any(|e| e.text.as_deref() == Some(text))
+    }
+
+    /// The library of the fake server shown in a wide window, on `view`.
+    fn library_rt(view: View) -> (Runtime<App>, SourceId, Arc<FakeSource>) {
+        let (mut s, fake, id, _root) = setup();
+        synced(&mut s, &id);
+        s.set_sort(crate::state::Sort::Title);
+        s.go(view);
+        let mut rt = browser(s, (1120.0, 1800.0));
+        settle(&mut rt);
+        (rt, id, fake)
+    }
+
+    #[test]
+    fn cloud_marks_remote_albums_and_tracks() {
+        let (mut rt, _id, _fake) = library_rt(View::Albums);
+        let s = &rt.state;
+        let (reflux, marees) = (album_index(s, "Reflux"), album_index(s, "Marées"));
+        let (houle, sel) = (index_of(s, "Houle"), index_of(s, "Sel"));
+        assert!(rt.find(&format!("album/{reflux}/cloud")).is_some());
+        assert!(rt.find(&format!("album/{marees}/cloud")).is_none());
+        rt.state.go(View::Album(marees));
+        settle(&mut rt);
+        assert!(rt.find(&format!("track/{houle}/cloud")).is_some());
+        assert!(rt.find(&format!("track/{sel}/cloud")).is_none());
+    }
+
+    #[test]
+    fn filter_pills_switch_the_albums_page() {
+        use crate::state::LibraryFilter;
+        let (mut rt, _id, _fake) = library_rt(View::Albums);
+        let reflux = album_index(&rt.state, "Reflux");
+        let card = format!("album-{}", rt.state.albums[reflux].key);
+        assert!(rt.find(&card).is_some());
+        tap(&mut rt, "albums/filter/local");
+        assert_eq!(rt.state.library_filter, LibraryFilter::Local);
+        assert!(rt.find(&card).is_none(), "remote-only albums are hidden");
+        tap(&mut rt, "albums/filter/all");
+        assert_eq!(rt.state.library_filter, LibraryFilter::All);
+        assert!(rt.find(&card).is_some());
+        // The artists page has its own pills.
+        rt.state.go(View::Artists);
+        settle(&mut rt);
+        tap(&mut rt, "artists/filter/local");
+        assert_eq!(rt.state.library_filter, LibraryFilter::Local);
+        assert!(rt.find("artists/filter/all").is_some());
+    }
+
+    #[test]
+    fn local_filter_applies_to_the_detail_pages() {
+        use crate::state::LibraryFilter;
+        let (mut rt, _id, _fake) = library_rt(View::Albums);
+        let s = &rt.state;
+        let (marees, reflux) = (album_index(s, "Marées"), album_index(s, "Reflux"));
+        let artist = s
+            .artists
+            .iter()
+            .position(|a| a.albums.contains(&reflux))
+            .unwrap();
+        let reflux_card = format!("album-{}", s.albums[reflux].key);
+        rt.state.go(View::Album(marees));
+        settle(&mut rt);
+        assert!(rt.find(&row_key(&rt.state, "Houle")).is_some());
+        rt.state.set_library_filter(LibraryFilter::Local);
+        settle(&mut rt);
+        assert!(rt.find(&row_key(&rt.state, "Sel")).is_some());
+        assert!(rt.find(&row_key(&rt.state, "Houle")).is_none());
+        rt.state.go(View::Artist(artist));
+        settle(&mut rt);
+        assert!(rt.find(&reflux_card).is_none());
+        rt.state.set_library_filter(LibraryFilter::All);
+        settle(&mut rt);
+        assert!(rt.find(&reflux_card).is_some());
+    }
+
+    /// Stops what the enqueue started and empties the shared player.
+    fn clear_player(fake: &FakeSource) {
+        let mut p = crate::state::services().player.lock().unwrap();
+        let _ = p.stop();
+        p.set_queue(Vec::new());
+        drop(p);
+        fake.hold_stream.store(false, SeqCst);
+    }
+
+    #[test]
+    fn enqueue_button_adds_the_album() {
+        let (mut rt, id, fake) = library_rt(View::Albums);
+        fake.hold_stream.store(true, SeqCst);
+        rt.state.connect_source(&id);
+        let reflux = album_index(&rt.state, "Reflux");
+        let n = rt.state.albums[reflux].tracks.len();
+        assert_eq!(n, 2);
+        rt.state.go(View::Album(reflux));
+        settle(&mut rt);
+        tap(&mut rt, "album/enqueue");
+        let toasts: Vec<_> = rt.state.toasts.iter().map(|t| t.text.clone()).collect();
+        clear_player(&fake);
+        assert!(
+            toasts.contains(&format!("{n} titres ajoutés à la file")),
+            "{toasts:?}"
+        );
+    }
+
+    #[test]
+    fn right_click_enqueues_a_title() {
+        let (mut rt, id, fake) = library_rt(View::Albums);
+        fake.hold_stream.store(true, SeqCst);
+        rt.state.connect_source(&id);
+        let reflux = album_index(&rt.state, "Reflux");
+        rt.state.go(View::Album(reflux));
+        settle(&mut rt);
+        let (x, y) = rt.find(&row_key(&rt.state, "Ressac")).unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let toasts: Vec<_> = rt.state.toasts.iter().map(|t| t.text.clone()).collect();
+        clear_player(&fake);
+        assert!(
+            toasts.contains(&"Ajouté à la file".to_string()),
+            "{toasts:?}"
+        );
+    }
+
+    #[test]
+    fn album_page_downloads_the_albums_remote_titles() {
+        let (mut rt, _id, fake) = library_rt(View::Albums);
+        let s = &rt.state;
+        let marees = album_index(s, "Marées");
+        let houle = index_of(s, "Houle");
+        assert!(s.remote_track(houle).unwrap().album_id.is_some());
+        fake.hold_download.store(true, SeqCst);
+        rt.state.go(View::Album(marees));
+        settle(&mut rt);
+        tap(&mut rt, "album/download");
+        pump(&mut rt, |s| !s.downloads.is_empty());
+        fake.hold_download.store(false, SeqCst);
+        pump(&mut rt, |s| s.downloads.is_empty());
+        assert!(fake.downloads.load(SeqCst) > 0);
+        // An album with nothing remote has no such button.
+        let s = &rt.state;
+        let local_only = s
+            .albums
+            .iter()
+            .position(|a| !a.tracks.iter().any(|&t| s.is_remote(t)))
+            .expect("a local album");
+        rt.state.go(View::Album(local_only));
+        settle(&mut rt);
+        assert!(rt.find("album/download").is_none());
+    }
+
+    #[test]
+    fn loading_shows_chargement() {
+        let (mut rt, _id, _fake) = library_rt(View::Albums);
+        let t = index_of(&rt.state, "Sel");
+        rt.state.player.current = Some(rt.state.tracks[t].id.clone());
+        rt.state.player.status = domain::entities::player_state::PlaybackStatus::Playing;
+        settle(&mut rt);
+        assert!(!on_screen(&rt, "Chargement…"));
+        rt.state.player.loading = true;
+        settle(&mut rt);
+        assert!(on_screen(&rt, "Chargement…"));
+    }
+
+    #[test]
+    fn offline_dims_remote_tiles() {
+        let (mut rt, _id, _fake) = library_rt(View::Albums);
+        let s = &rt.state;
+        let (reflux, marees) = (album_index(s, "Reflux"), album_index(s, "Marées"));
+        let (rk, mk) = (
+            format!("album-{}", s.albums[reflux].key),
+            format!("album-{}", s.albums[marees].key),
+        );
+        assert!((opacity_of(&rt, &rk) - 1.0).abs() < 0.01);
+        rt.state.online = false;
+        settle(&mut rt);
+        assert!((opacity_of(&rt, &rk) - 0.5).abs() < 0.01);
+        assert!((opacity_of(&rt, &mk) - 1.0).abs() < 0.01);
+        rt.state.go(View::Album(marees));
+        settle(&mut rt);
+        assert!((opacity_of(&rt, &row_key(&rt.state, "Houle")) - 0.5).abs() < 0.01);
+        assert!((opacity_of(&rt, &row_key(&rt.state, "Sel")) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn source_row_shows_count_and_age() {
+        use infrastructure::persistence::catalog_store::Catalog;
+        let (mut s, fake, id, _root) = setup();
+        let tracks: Vec<RemoteTrack> = (0..12_430)
+            .map(|i| {
+                let mut t = fake.tracks_of("al1")[0].clone();
+                t.r#ref = fake_ref(&id, &format!("x{i}"));
+                t
+            })
+            .collect();
+        let synced_at = crate::state::unix_now() - (2 * 3600 + 10 * 60);
+        s.catalogs.insert(id.clone(), Catalog { synced_at, tracks });
+        s.view = View::Settings;
+        let mut rt = browser(s, (1120.0, 1800.0));
+        settle(&mut rt);
+        assert!(on_screen(&rt, "12 430 titres · il y a 2 h"));
+        assert!(rt.find(&format!("sources/{id}/refresh")).is_some());
+        assert!(on_screen(&rt, "Actualiser"));
+        // A sync under way: the button says so and does not answer.
+        rt.state.syncing.insert(id.clone());
+        settle(&mut rt);
+        assert!(on_screen(&rt, "Actualisation…"));
+        tap(&mut rt, &format!("sources/{id}/refresh"));
+        assert!(on_screen(&rt, "Actualisation…"));
+    }
+
+    #[test]
+    fn age_is_rounded_down() {
+        use crate::state::age_label;
+        assert_eq!(age_label(59), "à l'instant");
+        assert_eq!(age_label(60), "il y a 1 min");
+        assert_eq!(age_label(3599), "il y a 59 min");
+        assert_eq!(age_label(7800), "il y a 2 h");
+        assert_eq!(age_label(86400 * 3 + 5), "il y a 3 j");
+    }
+
+    #[test]
+    fn quality_selector_saves_the_format() {
+        let (mut s, _fake, id, _root) = setup();
+        s.view = View::Settings;
+        s.open_source_form(Some(&id));
+        let mut rt = browser(s, (1120.0, 2400.0));
+        settle(&mut rt);
+        for key in ["raw", "mp3-320", "mp3-192", "mp3-128"] {
+            assert!(rt.find(&format!("source-form/quality/{key}")).is_some());
+        }
+        assert!(on_screen(&rt, "Qualité en streaming"));
+        tap(&mut rt, "source-form/quality/mp3-192");
+        tap(&mut rt, "sources/form/save");
+        assert!(rt.state.source_form.is_none(), "saved");
+        let format = |rt: &Runtime<App>| rt.state.sources.sources()[0].format.clone();
+        assert_eq!(format(&rt).as_deref(), Some("mp3-192"));
+        // Back to Origine.
+        rt.state.open_source_form(Some(&id));
+        settle(&mut rt);
+        tap(&mut rt, "source-form/quality/raw");
+        tap(&mut rt, "sources/form/save");
+        assert_eq!(format(&rt), None);
+    }
+
+    #[test]
+    fn changing_the_quality_empties_the_source_cache() {
+        let (mut s, _fake, id, _root) = setup();
+        let dir = crate::stream_cache_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = infrastructure::remote::stream_cache::cache_key(&fake_ref(&id, "q1"));
+        let (media, mark) = (
+            dir.join(format!("{key}.mp3")),
+            dir.join(format!("{key}.src")),
+        );
+        std::fs::write(&media, b"audio").unwrap();
+        std::fs::write(&mark, id.0.to_string()).unwrap();
+        // Saved again with the same quality: the cache stays.
+        s.open_source_form(Some(&id));
+        s.save_source();
+        assert!(s.source_form.is_none());
+        assert!(media.exists());
+        // A new quality: the files in the old one go.
+        s.open_source_form(Some(&id));
+        s.set_form_quality("mp3-128");
+        s.save_source();
+        assert!(s.source_form.is_none());
+        assert_eq!(s.sources.sources()[0].format.as_deref(), Some("mp3-128"));
+        assert!(!media.exists());
+        assert!(!mark.exists());
     }
 
     /// Release only (`cargo test --release -- --ignored`): about 330 ms in a
