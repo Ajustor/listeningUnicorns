@@ -1,4 +1,4 @@
-use application::ports::music_source_port::MusicSourcePort;
+use application::ports::music_source_port::{MusicSourcePort, StreamBody};
 use domain::entities::source::{
     RemoteAlbum, RemoteArtist, RemoteRef, RemoteTrack, SearchResults, Source, SourceId,
 };
@@ -34,6 +34,8 @@ pub struct SubsonicClient {
     base_url: String,
     user: String,
     password: String,
+    /// Clé de qualité de streaming (`None` : origine, sinon `mp3-<débit>`).
+    quality: Option<String>,
     agent: ureq::Agent,
 }
 
@@ -84,6 +86,7 @@ impl SubsonicClient {
             base_url: source.base_url.clone(),
             user: source.user.clone(),
             password,
+            quality: source.format.clone(),
             agent,
         }
     }
@@ -92,6 +95,15 @@ impl SubsonicClient {
         &self,
         method: &str,
         params: &[(&str, &str)],
+    ) -> Result<ureq::Response, SourceError> {
+        self.request_with(method, params, &[])
+    }
+
+    fn request_with(
+        &self,
+        method: &str,
+        params: &[(&str, &str)],
+        headers: &[(&str, &str)],
     ) -> Result<ureq::Response, SourceError> {
         let salt = format!(
             "{:012x}",
@@ -108,6 +120,9 @@ impl SubsonicClient {
             .query("f", "json");
         for (k, v) in params {
             req = req.query(k, v);
+        }
+        for (k, v) in headers {
+            req = req.set(k, v);
         }
         req.call().map_err(|e| match e {
             ureq::Error::Status(401 | 403, _) => SourceError::Auth,
@@ -146,6 +161,14 @@ struct Body {
     album: Option<AlbumBody>,
     #[serde(rename = "searchResult3")]
     search: Option<SearchBody>,
+    #[serde(rename = "albumList2")]
+    album_list: Option<AlbumListBody>,
+}
+
+#[derive(Deserialize, Default)]
+struct AlbumListBody {
+    #[serde(default)]
+    album: Vec<AlbumItem>,
 }
 
 #[derive(Deserialize)]
@@ -348,6 +371,48 @@ pub(crate) fn parse_search(json: &str, source: &SourceId) -> Result<SearchResult
     })
 }
 
+/// Titres d'une page de `search3` (sans artistes ni albums).
+fn parse_song_page(json: &str, source: &SourceId) -> Result<Vec<RemoteTrack>, SourceError> {
+    Ok(parse_search(json, source)?.tracks)
+}
+
+fn parse_album_page(json: &str, source: &SourceId) -> Result<Vec<RemoteAlbum>, SourceError> {
+    Ok(parse_body(json)?
+        .album_list
+        .unwrap_or_default()
+        .album
+        .into_iter()
+        .map(|a| to_album(source, a))
+        .collect())
+}
+
+/// Extension de fichier d'après le `Content-Type` d'un flux.
+fn ext_for(content_type: &str) -> &'static str {
+    match content_type {
+        "audio/flac" | "audio/x-flac" => "flac",
+        "audio/ogg" => "ogg",
+        "audio/mp4" => "m4a",
+        _ => "mp3",
+    }
+}
+
+/// Débit (kbit/s) d'une clé de qualité `mp3-<débit>` ; `None` pour l'origine.
+fn bitrate_of(quality: Option<&str>) -> Option<&'static str> {
+    match quality {
+        Some("mp3-320") => Some("320"),
+        Some("mp3-192") => Some("192"),
+        Some("mp3-128") => Some("128"),
+        _ => None,
+    }
+}
+
+/// Taille du fichier entier d'après `Content-Range: bytes a-b/total`.
+fn total_from_range(value: &str) -> Option<u64> {
+    value.rsplit_once('/')?.1.trim().parse().ok()
+}
+
+const PAGE: usize = 500;
+
 /// Exposé aux tests d'intégration uniquement.
 #[doc(hidden)]
 pub mod testing {
@@ -407,6 +472,40 @@ fn error_from_body(resp: ureq::Response) -> SourceError {
     }
 }
 
+impl SubsonicClient {
+    /// Repli quand `search3` ne rend rien : parcourt chaque album annoncé par le serveur.
+    fn catalog_by_albums(
+        &self,
+        progress: &mut dyn FnMut(usize),
+    ) -> Result<Vec<RemoteTrack>, SourceError> {
+        let size = PAGE.to_string();
+        let mut albums: Vec<RemoteAlbum> = Vec::new();
+        loop {
+            let offset = albums.len().to_string();
+            let text = self.call_text(
+                "getAlbumList2",
+                &[
+                    ("type", "alphabeticalByName"),
+                    ("size", &size),
+                    ("offset", &offset),
+                ],
+            )?;
+            let page = parse_album_page(&text, &self.source)?;
+            let short = page.len() < PAGE;
+            albums.extend(page);
+            if short {
+                break;
+            }
+        }
+        let mut all = Vec::new();
+        for album in &albums {
+            all.extend(self.album_tracks(&album.r#ref)?);
+            progress(all.len());
+        }
+        Ok(all)
+    }
+}
+
 impl MusicSourcePort for SubsonicClient {
     fn ping(&self) -> Result<(), SourceError> {
         parse_ping(&self.call_text("ping", &[])?)
@@ -441,6 +540,68 @@ impl MusicSourcePort for SubsonicClient {
             ],
         )?;
         parse_search(&text, &self.source)
+    }
+
+    fn catalog(&self, progress: &mut dyn FnMut(usize)) -> Result<Vec<RemoteTrack>, SourceError> {
+        let page = PAGE.to_string();
+        let mut all: Vec<RemoteTrack> = Vec::new();
+        loop {
+            let offset = all.len().to_string();
+            let text = self.call_text(
+                "search3",
+                &[
+                    ("query", ""),
+                    ("artistCount", "0"),
+                    ("albumCount", "0"),
+                    ("songCount", &page),
+                    ("songOffset", &offset),
+                ],
+            )?;
+            let songs = parse_song_page(&text, &self.source)?;
+            let short = songs.len() < PAGE;
+            all.extend(songs);
+            progress(all.len());
+            if short {
+                break;
+            }
+        }
+        if all.is_empty() {
+            all = self.catalog_by_albums(progress)?;
+        }
+        Ok(all)
+    }
+
+    fn open_stream(&self, track: &RemoteRef, from: u64) -> Result<StreamBody, SourceError> {
+        let mut params = vec![("id", track.item.as_str())];
+        match bitrate_of(self.quality.as_deref()) {
+            Some(rate) => {
+                params.push(("format", "mp3"));
+                params.push(("maxBitRate", rate));
+            }
+            None => params.push(("format", "raw")),
+        }
+        let range = format!("bytes={from}-");
+        let headers: &[(&str, &str)] = if from > 0 { &[("Range", &range)] } else { &[] };
+        let resp = self.request_with("stream", &params, headers)?;
+        if is_api_error_content(&resp) {
+            return Err(error_from_body(resp));
+        }
+        if from > 0 && resp.status() != 206 {
+            return Err(SourceError::Server("reprise refusée".into()));
+        }
+        let length = resp
+            .header("Content-Length")
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let total = resp
+            .header("Content-Range")
+            .and_then(total_from_range)
+            .or(length.map(|l| l + from));
+        let ext = ext_for(resp.content_type()).to_string();
+        Ok(StreamBody {
+            reader: Box::new(resp.into_reader()),
+            total,
+            ext,
+        })
     }
 
     fn cover(&self, cover: &str, size: u32) -> Result<Vec<u8>, SourceError> {

@@ -1,8 +1,17 @@
 use domain::entities::source::{RemoteAlbum, RemoteArtist, RemoteRef, RemoteTrack, SearchResults};
 use domain::errors::SourceError;
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+/// Flux audio ouvert sur une source distante.
+pub struct StreamBody {
+    pub reader: Box<dyn Read + Send>,
+    /// Taille du fichier entier (pas seulement de ce qui reste à lire), si connue.
+    pub total: Option<u64>,
+    /// Extension du fichier d'après le type de contenu (`mp3`, `flac`…).
+    pub ext: String,
+}
 
 /// Accès à une source de musique distante (ex. un serveur Subsonic).
 pub trait MusicSourcePort: Send + Sync {
@@ -20,6 +29,17 @@ pub trait MusicSourcePort: Send + Sync {
         out: &mut dyn Write,
         progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
     ) -> Result<(), SourceError>;
+
+    /// Tous les titres de la source ; `progress` reçoit le nombre de titres lus jusque-là.
+    /// La moindre erreur rend `Err`, sans résultat partiel.
+    fn catalog(&self, _progress: &mut dyn FnMut(usize)) -> Result<Vec<RemoteTrack>, SourceError> {
+        Ok(Vec::new())
+    }
+
+    /// Ouvre la lecture d'un titre à partir de l'octet `from`.
+    fn open_stream(&self, _track: &RemoteRef, _from: u64) -> Result<StreamBody, SourceError> {
+        Err(SourceError::NotFound)
+    }
 
     /// Vrai si la source ne vend que des albums entiers (pas de titre isolé).
     fn whole_albums(&self) -> bool {
