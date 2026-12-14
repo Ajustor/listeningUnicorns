@@ -1,11 +1,13 @@
 //! Serveur HTTP du cast : routes du récepteur et service des médias (avec `Range`).
 
+use super::growing::{GrowingMedia, ReadSeek};
 use application::ports::cast_port::CastReceiverPort;
 use domain::entities::cast::{CastControl, CastMedia, PairRequest};
 use rand::RngCore;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,13 +20,27 @@ const MAX_IN_FLIGHT: usize = 32;
 /// Taille maximale d'un corps JSON reçu.
 const MAX_BODY: u64 = 64 * 1024;
 
+/// Pochette obtenue à la demande, dans le fil de la requête ; `None` : pas de pochette.
+pub type CoverFetch = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+
+/// La pochette d'un titre partagé.
+#[derive(Clone)]
+pub enum SharedCover {
+    /// Un fichier image, servi tel quel.
+    File(PathBuf),
+    /// Des octets obtenus seulement quand l'appareil la demande.
+    Fetch(CoverFetch),
+}
+
 /// Un titre partagé : le jeton, le fichier audio et sa pochette éventuelle.
-type Shared = (String, PathBuf, Option<PathBuf>);
+type Shared = (String, PathBuf, Option<SharedCover>);
 
 /// Table des fichiers partagés, indexés par jeton aléatoire de 128 bits.
 #[derive(Clone, Default)]
 pub struct MediaShare {
     entries: Arc<Mutex<VecDeque<Shared>>>,
+    /// Fichiers du cache de streaming peut-être encore en téléchargement.
+    growing: Option<Arc<dyn GrowingMedia>>,
 }
 
 impl MediaShare {
@@ -32,8 +48,16 @@ impl MediaShare {
         Self::default()
     }
 
+    /// Table qui sert aussi les fichiers du cache de streaming en cours de téléchargement.
+    pub fn with_growing(growing: Arc<dyn GrowingMedia>) -> Self {
+        Self {
+            growing: Some(growing),
+            ..Self::default()
+        }
+    }
+
     /// Partage un fichier et renvoie son jeton ; le plus ancien est retiré au-delà de deux.
-    pub fn share(&self, path: PathBuf, cover: Option<PathBuf>) -> String {
+    pub fn share(&self, path: PathBuf, cover: Option<SharedCover>) -> String {
         let mut raw = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut raw);
         let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
@@ -42,19 +66,37 @@ impl MediaShare {
         while e.len() > MAX_SHARED {
             e.pop_front();
         }
+        self.keep_shared(&e);
         token
     }
 
     pub fn clear(&self) {
-        self.entries.lock().unwrap().clear();
+        let mut e = self.entries.lock().unwrap();
+        e.clear();
+        self.keep_shared(&e);
     }
 
     /// Ne partage plus le fichier de ce jeton ; les autres restent.
     pub fn remove(&self, token: &str) {
-        self.entries.lock().unwrap().retain(|(t, _, _)| t != token);
+        let mut e = self.entries.lock().unwrap();
+        e.retain(|(t, _, _)| t != token);
+        self.keep_shared(&e);
     }
 
-    fn lookup(&self, token: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+    /// Part reçue de `path` s'il vient du cache de streaming ; `None` sinon.
+    pub fn received_share(&self, path: &Path) -> Option<f64> {
+        self.growing.as_ref()?.received_share(path)
+    }
+
+    /// Signale au cache les fichiers encore partagés ; appelé sous le verrou de la table
+    /// pour que le dernier appel reçu soit toujours le dernier état.
+    fn keep_shared(&self, entries: &VecDeque<Shared>) {
+        if let Some(g) = &self.growing {
+            g.keep_shared(entries.iter().map(|(_, p, _)| p.clone()).collect());
+        }
+    }
+
+    fn lookup(&self, token: &str) -> Option<(PathBuf, Option<SharedCover>)> {
         self.entries
             .lock()
             .unwrap()
@@ -99,7 +141,7 @@ impl CastServer {
                 let (r, m, b) = (receiver.clone(), media.clone(), pair_busy.clone());
                 std::thread::spawn(move || {
                     let _slot = slot;
-                    let _ = handle(req, r.as_ref(), &m, &b);
+                    let _ = handle(req, r.as_ref(), &m, &b, port);
                 });
             }
         });
@@ -193,6 +235,7 @@ fn handle(
     rx: &dyn CastReceiverPort,
     media: &MediaShare,
     pair_busy: &AtomicBool,
+    port: u16,
 ) -> io::Result<()> {
     let method = req.method().clone();
     let url = req.url().split('?').next().unwrap_or("").to_string();
@@ -200,14 +243,20 @@ fn handle(
     // `HEAD` : tiny_http n'envoie pas le corps, les en-têtes sont ceux de `GET`.
     if method == Method::Get || method == Method::Head {
         if let Some(token) = url.strip_prefix("/media/") {
-            return match media.lookup(token) {
-                Some((path, _)) => serve_file(req, &path),
-                None => text(req, 404, "not found"),
+            // La table n'est plus verrouillée : l'attente des octets ne bloque personne.
+            let Some((path, _)) = media.lookup(token) else {
+                return text(req, 404, "not found");
             };
+            if let Some((reader, len)) = media.growing.as_ref().and_then(|g| g.open_growing(&path))
+            {
+                return serve_growing(req, &path, reader, len, port);
+            }
+            return serve_file(req, &path);
         }
         if let Some(token) = url.strip_prefix("/cover/") {
             return match media.lookup(token) {
-                Some((_, Some(cover))) => serve_file(req, &cover),
+                Some((_, Some(SharedCover::File(cover)))) => serve_file(req, &cover),
+                Some((_, Some(SharedCover::Fetch(fetch)))) => serve_fetched_cover(req, &fetch),
                 _ => text(req, 404, "not found"),
             };
         }
@@ -330,38 +379,45 @@ fn parse_range(value: &str, len: u64) -> RangeSpec {
     RangeSpec::Part(start, end.map_or(len - 1, |e| e.min(len - 1)))
 }
 
+/// Code, premier octet et nombre d'octets à servir d'un média de `len` octets selon
+/// l'en-tête `Range` ; `None` : plage hors du fichier (416). Ajoute `Content-Range`.
+fn plan_range(req: &Request, len: u64, headers: &mut Vec<Header>) -> Option<(u16, u64, u64)> {
+    let range = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Range"))
+        .map(|h| h.value.as_str().to_string());
+    match range.map(|r| parse_range(&r, len)) {
+        None | Some(RangeSpec::Whole) => Some((200, 0, len)),
+        Some(RangeSpec::Part(s, e)) => {
+            headers.push(header("Content-Range", &format!("bytes {s}-{e}/{len}")));
+            Some((206, s, e - s + 1))
+        }
+        Some(RangeSpec::Unsatisfiable) => None,
+    }
+}
+
+fn unsatisfiable(req: Request, len: u64) -> io::Result<()> {
+    req.respond(
+        Response::from_string("range not satisfiable")
+            .with_status_code(416)
+            .with_header(header("Content-Range", &format!("bytes */{len}"))),
+    )
+}
+
 fn serve_file(req: Request, path: &Path) -> io::Result<()> {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(_) => return text(req, 404, "not found"),
     };
     let len = file.metadata()?.len();
-    let range = req
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("Range"))
-        .map(|h| h.value.as_str().to_string());
     let mut headers = vec![
         header("Content-Type", mime(path)),
         header("Accept-Ranges", "bytes"),
         header("Access-Control-Allow-Origin", "*"),
     ];
-    let (code, start, count) = match range {
-        None => (200, 0, len),
-        Some(r) => match parse_range(&r, len) {
-            RangeSpec::Whole => (200, 0, len),
-            RangeSpec::Part(s, e) => {
-                headers.push(header("Content-Range", &format!("bytes {s}-{e}/{len}")));
-                (206, s, e - s + 1)
-            }
-            RangeSpec::Unsatisfiable => {
-                return req.respond(
-                    Response::from_string("range not satisfiable")
-                        .with_status_code(416)
-                        .with_header(header("Content-Range", &format!("bytes */{len}"))),
-                );
-            }
-        },
+    let Some((code, start, count)) = plan_range(&req, len, &mut headers) else {
+        return unsatisfiable(req, len);
     };
     file.seek(SeekFrom::Start(start))?;
     req.respond(Response::new(
@@ -372,6 +428,168 @@ fn serve_file(req: Request, path: &Path) -> io::Result<()> {
         None,
     ))
 }
+
+/// Sert un fichier encore en téléchargement : taille connue, comme `serve_file` (plages
+/// comprises) ; inconnue, le fichier entier sans longueur, `Range` ignorée. Le lecteur
+/// attend les octets manquants ; son erreur coupe la réponse.
+fn serve_growing(
+    req: Request,
+    path: &Path,
+    mut reader: Box<dyn ReadSeek>,
+    len: Option<u64>,
+    port: u16,
+) -> io::Result<()> {
+    let mut headers = vec![
+        header("Content-Type", mime(path)),
+        header("Access-Control-Allow-Origin", "*"),
+    ];
+    let Some(len) = len else {
+        return send_body(req, 200, headers, reader, None, port);
+    };
+    headers.push(header("Accept-Ranges", "bytes"));
+    let Some((code, start, count)) = plan_range(&req, len, &mut headers) else {
+        return unsatisfiable(req, len);
+    };
+    reader.seek(SeekFrom::Start(start))?;
+    send_body(req, code, headers, reader.take(count), Some(count), port)
+}
+
+/// Type d'une image d'après ses premiers octets.
+fn image_type(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(&[0xFF, 0xD8]) {
+        Some("image/jpeg")
+    } else if data.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        Some("image/png")
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn serve_fetched_cover(req: Request, fetch: &CoverFetch) -> io::Result<()> {
+    let Some((data, kind)) = fetch().and_then(|d| image_type(&d).map(|t| (d, t))) else {
+        return text(req, 404, "not found");
+    };
+    req.respond(
+        Response::from_data(data)
+            .with_header(header("Content-Type", kind))
+            .with_header(header("Access-Control-Allow-Origin", "*")),
+    )
+}
+
+/// Envoie une réponse dont le corps est lu de `body` au fil de l'eau : `len` connue,
+/// `Content-Length` ; inconnue, découpage `chunked`. Écrite à la main : `respond` de
+/// tiny_http, sur une erreur du lecteur, garde ce qu'il a en tampon et laisse le client
+/// attendre ; ici les octets lus partent tout de suite et, sur une erreur, une ligne de
+/// bloc invalide (longueur inconnue) ou la fermeture de la connexion (longueur connue)
+/// fait échouer le client aussitôt. `port` : celui du serveur, pour trouver la connexion.
+fn send_body(
+    req: Request,
+    code: u16,
+    mut headers: Vec<Header>,
+    mut body: impl Read,
+    len: Option<u64>,
+    port: u16,
+) -> io::Result<()> {
+    let head_only = *req.method() == Method::Head;
+    let peer = req.remote_addr().copied();
+    match len {
+        Some(n) => headers.push(header("Content-Length", &n.to_string())),
+        None => headers.push(header("Transfer-Encoding", "chunked")),
+    }
+    let status = StatusCode(code);
+    let mut out = req.into_writer();
+    write!(
+        out,
+        "HTTP/1.1 {code} {}\r\n",
+        status.default_reason_phrase()
+    )?;
+    for h in &headers {
+        write!(out, "{}: {}\r\n", h.field, h.value)?;
+    }
+    out.write_all(b"\r\n")?;
+    out.flush()?;
+    if head_only {
+        return Ok(());
+    }
+    let chunked = len.is_none();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match body.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if chunked {
+                    // Taille de bloc illisible : le client abandonne sans attendre.
+                    let _ = out.write_all(b"coupure\r\n");
+                    let _ = out.flush();
+                } else {
+                    // Rien ne dit « corps incomplet » dans le flux : tiny_http garde la
+                    // connexion ouverte et le client attendrait les octets manquants.
+                    let _ = out.flush();
+                    drop(out);
+                    if let Some(peer) = peer {
+                        cut_connection(peer, port);
+                    }
+                }
+                return Err(e);
+            }
+        };
+        if chunked {
+            write!(out, "{n:x}\r\n")?;
+            out.write_all(&buf[..n])?;
+            out.write_all(b"\r\n")?;
+        } else {
+            out.write_all(&buf[..n])?;
+        }
+        out.flush()?;
+    }
+    if chunked {
+        out.write_all(b"0\r\n\r\n")?;
+    }
+    out.flush()
+}
+
+/// Ferme la connexion TCP du client `peer` vers le port `port` du serveur : tiny_http ne
+/// donne pas accès à sa socket, retrouvée parmi les descripteurs du processus.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn cut_connection(peer: SocketAddr, port: u16) {
+    use std::mem::ManuallyDrop;
+    use std::net::{Shutdown, TcpStream};
+    use std::os::fd::FromRawFd;
+    let Ok(dir) = std::fs::read_dir("/proc/self/fd") else {
+        return;
+    };
+    for entry in dir.flatten() {
+        let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let socket = std::fs::read_link(entry.path())
+            .is_ok_and(|l| l.to_string_lossy().starts_with("socket:"));
+        if !socket {
+            continue;
+        }
+        // SAFETY: le descripteur n'est jamais fermé ici (`ManuallyDrop`) ; il n'est
+        // qu'interrogé, puis coupé seulement s'il porte exactement cette connexion.
+        let stream = ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(fd) });
+        let ours = stream.peer_addr().is_ok_and(|a| a == peer)
+            && stream.local_addr().is_ok_and(|a| a.port() == port);
+        if ours {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+    }
+}
+
+/// Ailleurs, le client finit sur son propre délai d'attente.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn cut_connection(_peer: SocketAddr, _port: u16) {}
 
 #[cfg(test)]
 mod tests {
@@ -683,7 +901,7 @@ mod tests {
         let cover = dir.path().join("c.jpg");
         std::fs::write(&audio, b"AUDIO").unwrap();
         std::fs::write(&cover, b"COVER").unwrap();
-        let t = media.share(audio.clone(), Some(cover));
+        let t = media.share(audio.clone(), Some(SharedCover::File(cover)));
         let r = ureq::get(&format!("{base}/cover/{t}")).call().unwrap();
         assert_eq!(r.header("Content-Type"), Some("image/jpeg"));
         assert_eq!(r.header("Access-Control-Allow-Origin"), Some("*"));
@@ -748,5 +966,368 @@ mod tests {
         release.send(()).unwrap();
         assert_eq!(first.join().unwrap(), 200);
         assert_eq!(status_of(ureq::get(&format!("{base}/media/x")).call()), 404);
+    }
+
+    /// Rend `left` octets puis une erreur.
+    struct Failing {
+        left: usize,
+    }
+
+    impl Read for Failing {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.left == 0 {
+                return Err(io::Error::other("téléchargement échoué"));
+            }
+            let n = buf.len().min(self.left);
+            buf[..n].fill(7);
+            self.left -= n;
+            Ok(n)
+        }
+    }
+
+    /// Le client voit une erreur, et vite (pas par son propre délai), quand le lecteur
+    /// du corps échoue, longueur connue ou non.
+    #[test]
+    fn reader_error_cuts_the_response() {
+        for len in [Some(4000u64), None] {
+            let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+            let port = server.server_addr().to_ip().unwrap().port();
+            let s = server.clone();
+            std::thread::spawn(move || {
+                for req in s.incoming_requests() {
+                    std::thread::spawn(move || {
+                        let _ = send_body(req, 200, vec![], Failing { left: 1000 }, len, port);
+                    });
+                }
+            });
+            let agent = ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_secs(10))
+                .build();
+            let started = std::time::Instant::now();
+            let resp = agent
+                .get(&format!("http://127.0.0.1:{port}/"))
+                .call()
+                .unwrap();
+            let mut body = Vec::new();
+            let read = resp.into_reader().read_to_end(&mut body);
+            let took = started.elapsed();
+            assert!(
+                read.is_err(),
+                "longueur {len:?} : fin propre après {} octets",
+                body.len()
+            );
+            assert!(
+                took < std::time::Duration::from_secs(5),
+                "longueur {len:?} : {took:?}"
+            );
+            server.unblock();
+        }
+    }
+
+    /// Octets d'un téléchargement simulé, ajoutés à la main.
+    #[derive(Default)]
+    struct Feed {
+        /// Octets reçus, téléchargement fini, téléchargement échoué.
+        state: Mutex<(Vec<u8>, bool, bool)>,
+        changed: std::sync::Condvar,
+    }
+
+    impl Feed {
+        fn push(&self, bytes: &[u8]) {
+            self.state.lock().unwrap().0.extend_from_slice(bytes);
+            self.changed.notify_all();
+        }
+        fn finish(&self) {
+            self.state.lock().unwrap().1 = true;
+            self.changed.notify_all();
+        }
+        fn fail(&self) {
+            self.state.lock().unwrap().2 = true;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Lit `Feed` en attendant les octets pas encore reçus.
+    struct FeedReader {
+        feed: Arc<Feed>,
+        pos: u64,
+    }
+
+    impl Read for FeedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut st = self.feed.state.lock().unwrap();
+            loop {
+                let have = st.0.len() as u64;
+                if self.pos < have {
+                    let from = self.pos as usize;
+                    let n = buf.len().min(st.0.len() - from);
+                    buf[..n].copy_from_slice(&st.0[from..from + n]);
+                    self.pos += n as u64;
+                    return Ok(n);
+                }
+                if st.2 {
+                    return Err(io::Error::other("téléchargement échoué"));
+                }
+                if st.1 {
+                    return Ok(0);
+                }
+                st = self.feed.changed.wait(st).unwrap();
+            }
+        }
+    }
+
+    impl Seek for FeedReader {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            match to {
+                SeekFrom::Start(n) => self.pos = n,
+                _ => return Err(io::Error::other("non pris en charge")),
+            }
+            Ok(self.pos)
+        }
+    }
+
+    /// Un fichier en cours de téléchargement : chemin, octets, taille entière si connue.
+    type Growing = (PathBuf, Arc<Feed>, Option<u64>);
+
+    #[derive(Default)]
+    struct FakeGrowing {
+        files: Mutex<Vec<Growing>>,
+        kept: Mutex<Vec<Vec<PathBuf>>>,
+    }
+
+    impl GrowingMedia for FakeGrowing {
+        fn open_growing(&self, path: &Path) -> Option<(Box<dyn ReadSeek>, Option<u64>)> {
+            let files = self.files.lock().unwrap();
+            let (_, feed, len) = files.iter().find(|(p, _, _)| p == path)?;
+            let reader = FeedReader {
+                feed: feed.clone(),
+                pos: 0,
+            };
+            Some((Box::new(reader), *len))
+        }
+        fn received_share(&self, _: &Path) -> Option<f64> {
+            Some(0.5)
+        }
+        fn keep_shared(&self, paths: Vec<PathBuf>) {
+            self.kept.lock().unwrap().push(paths);
+        }
+    }
+
+    fn start_growing() -> (CastServer, Arc<FakeGrowing>, MediaShare, String) {
+        let fake = Arc::new(Fake {
+            casts: AtomicUsize::new(0),
+            refuse: false,
+            gate: Mutex::new(None),
+        });
+        let growing = Arc::new(FakeGrowing::default());
+        let media = MediaShare::with_growing(growing.clone());
+        let server = CastServer::start(fake, media.clone()).unwrap();
+        let base = format!("http://127.0.0.1:{}", server.port());
+        (server, growing, media, base)
+    }
+
+    /// Un fichier de 4 000 octets en cours de téléchargement, `received` déjà reçus ; le
+    /// reste arrive 200 ms plus tard.
+    fn growing_4000(
+        growing: &FakeGrowing,
+        media: &MediaShare,
+        len: Option<u64>,
+        received: usize,
+    ) -> (Vec<u8>, String) {
+        let data: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
+        let path = PathBuf::from("/cache/stream/titre.mp3");
+        let feed = Arc::new(Feed::default());
+        feed.push(&data[..received]);
+        growing
+            .files
+            .lock()
+            .unwrap()
+            .push((path.clone(), feed.clone(), len));
+        let rest = data[received..].to_vec();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            feed.push(&rest);
+            feed.finish();
+        });
+        (data, media.share(path, None))
+    }
+
+    fn agent() -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+    }
+
+    #[test]
+    fn growing_file_is_served_whole_with_its_full_length() {
+        let (_s, growing, media, base) = start_growing();
+        let (data, t) = growing_4000(&growing, &media, Some(4000), 1000);
+        let r = agent().get(&format!("{base}/media/{t}")).call().unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.header("Content-Length"), Some("4000"));
+        assert_eq!(r.header("Accept-Ranges"), Some("bytes"));
+        assert_eq!(r.header("Content-Type"), Some("audio/mpeg"));
+        assert_eq!(r.header("Access-Control-Allow-Origin"), Some("*"));
+        assert_eq!(body_of(r), data);
+    }
+
+    #[test]
+    fn range_past_received_waits_for_bytes() {
+        let (_s, growing, media, base) = start_growing();
+        let (data, t) = growing_4000(&growing, &media, Some(4000), 1000);
+        let r = agent()
+            .get(&format!("{base}/media/{t}"))
+            .set("Range", "bytes=3000-")
+            .call()
+            .unwrap();
+        assert_eq!(r.status(), 206);
+        assert_eq!(r.header("Content-Range"), Some("bytes 3000-3999/4000"));
+        assert_eq!(r.header("Content-Length"), Some("1000"));
+        assert_eq!(body_of(r), data[3000..]);
+    }
+
+    #[test]
+    fn unknown_length_is_streamed_without_ranges() {
+        let (_s, growing, media, base) = start_growing();
+        let (data, t) = growing_4000(&growing, &media, None, 1000);
+        let r = agent()
+            .get(&format!("{base}/media/{t}"))
+            .set("Range", "bytes=10-")
+            .call()
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.header("Content-Length"), None);
+        assert_eq!(r.header("Accept-Ranges"), None);
+        assert_eq!(r.header("Content-Range"), None);
+        assert_eq!(body_of(r), data);
+    }
+
+    #[test]
+    fn head_on_growing_file_gives_headers_without_body() {
+        let (_s, growing, media, base) = start_growing();
+        let (_data, t) = growing_4000(&growing, &media, Some(4000), 1000);
+        let r = agent().head(&format!("{base}/media/{t}")).call().unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.header("Content-Length"), Some("4000"));
+        assert_eq!(r.header("Accept-Ranges"), Some("bytes"));
+        assert_eq!(r.header("Content-Type"), Some("audio/mpeg"));
+        assert!(body_of(r).is_empty());
+    }
+
+    #[test]
+    fn failed_download_cuts_the_response() {
+        let (_s, growing, media, base) = start_growing();
+        let path = PathBuf::from("/cache/stream/echec.mp3");
+        let feed = Arc::new(Feed::default());
+        feed.push(&[1u8; 1000]);
+        growing
+            .files
+            .lock()
+            .unwrap()
+            .push((path.clone(), feed.clone(), Some(4000)));
+        let t = media.share(path, None);
+        let r = agent().get(&format!("{base}/media/{t}")).call().unwrap();
+        assert_eq!(r.header("Content-Length"), Some("4000"));
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            feed.fail();
+        });
+        let started = std::time::Instant::now();
+        let mut body = Vec::new();
+        assert!(r.into_reader().read_to_end(&mut body).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(body.len(), 1000);
+    }
+
+    /// Une PNG minimale : la signature suffit au serveur.
+    const PNG: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+
+    #[test]
+    fn lazy_cover_is_fetched_on_request() {
+        let (_s, _f, media, base) = start(false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let fetch: CoverFetch = Arc::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            Some(PNG.to_vec())
+        });
+        let t = media.share(
+            PathBuf::from("/nulle/part.mp3"),
+            Some(SharedCover::Fetch(fetch)),
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let r = ureq::get(&format!("{base}/cover/{t}")).call().unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.header("Content-Type"), Some("image/png"));
+        assert_eq!(r.header("Access-Control-Allow-Origin"), Some("*"));
+        assert_eq!(body_of(r), PNG);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn lazy_cover_missing_is_404() {
+        let (_s, _f, media, base) = start(false);
+        let fetch: CoverFetch = Arc::new(|| None);
+        let t = media.share(
+            PathBuf::from("/nulle/part.mp3"),
+            Some(SharedCover::Fetch(fetch)),
+        );
+        assert_eq!(
+            status_of(ureq::get(&format!("{base}/cover/{t}")).call()),
+            404
+        );
+        // Des octets qui ne sont pas une image connue : pas de pochette non plus.
+        let fetch: CoverFetch = Arc::new(|| Some(b"pas une image".to_vec()));
+        let t = media.share(
+            PathBuf::from("/nulle/part.mp3"),
+            Some(SharedCover::Fetch(fetch)),
+        );
+        assert_eq!(
+            status_of(ureq::get(&format!("{base}/cover/{t}")).call()),
+            404
+        );
+    }
+
+    #[test]
+    fn image_type_reads_the_signature() {
+        assert_eq!(image_type(&[0xFF, 0xD8, 0xFF]), Some("image/jpeg"));
+        assert_eq!(image_type(PNG), Some("image/png"));
+        assert_eq!(image_type(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(image_type(b"RIFF\0\0\0\0WAVE"), None);
+        assert_eq!(image_type(b""), None);
+    }
+
+    #[test]
+    fn shared_paths_are_kept() {
+        let growing = Arc::new(FakeGrowing::default());
+        let media = MediaShare::with_growing(growing.clone());
+        let paths: Vec<PathBuf> = (0..3)
+            .map(|i| PathBuf::from(format!("/c/{i}.mp3")))
+            .collect();
+        let tokens: Vec<String> = paths.iter().map(|p| media.share(p.clone(), None)).collect();
+        media.remove(&tokens[1]);
+        let kept = growing.kept.lock().unwrap();
+        assert_eq!(kept.len(), 4);
+        assert_eq!(kept.last().unwrap(), &vec![paths[2].clone()]);
+        drop(kept);
+        media.clear();
+        assert!(growing.kept.lock().unwrap().last().unwrap().is_empty());
+    }
+
+    #[test]
+    fn received_share_comes_from_the_cache() {
+        let plain = MediaShare::new();
+        assert_eq!(plain.received_share(Path::new("/c/a.mp3")), None);
+        let media = MediaShare::with_growing(Arc::new(FakeGrowing::default()));
+        assert_eq!(media.received_share(Path::new("/c/a.mp3")), Some(0.5));
+    }
+
+    #[test]
+    fn plain_files_are_still_served_with_growing_media() {
+        let (_s, _g, media, base) = start_growing();
+        let (_d, data, t) = shared_1000(&media);
+        let r = ureq::get(&format!("{base}/media/{t}")).call().unwrap();
+        assert_eq!(r.header("Content-Length"), Some("1000"));
+        assert_eq!(body_of(r), data);
     }
 }

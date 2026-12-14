@@ -34,7 +34,7 @@ use domain::repositories::track_repository::TrackRepository;
 use infrastructure::cast::chromecast::client::ChromecastClient;
 use infrastructure::cast::client::{self, HttpCastClient};
 use infrastructure::cast::discovery::Discovery;
-use infrastructure::cast::server::{CastServer, MediaShare};
+use infrastructure::cast::server::{CastServer, MediaShare, SharedCover};
 use infrastructure::persistence::cast_store::{DeviceIdentity, TrustStore, TrustedDevice};
 
 use crate::platform;
@@ -1051,7 +1051,7 @@ impl MediaPublisher for SharePublisher {
             return None;
         }
         let cover = self.write_cover(path);
-        let token = self.media.share(path.to_path_buf(), cover.clone());
+        let token = self.media.share(path.to_path_buf(), cover.clone().map(SharedCover::File));
         let base = self.base();
         let url = format!("{base}/media/{token}");
         let cover_url = cover.is_some().then(|| format!("{base}/cover/{token}"));
