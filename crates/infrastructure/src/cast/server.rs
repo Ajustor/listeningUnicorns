@@ -7,7 +7,6 @@ use rand::RngCore;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -141,7 +140,7 @@ impl CastServer {
                 let (r, m, b) = (receiver.clone(), media.clone(), pair_busy.clone());
                 std::thread::spawn(move || {
                     let _slot = slot;
-                    let _ = handle(req, r.as_ref(), &m, &b, port);
+                    let _ = handle(req, r.as_ref(), &m, &b);
                 });
             }
         });
@@ -235,7 +234,6 @@ fn handle(
     rx: &dyn CastReceiverPort,
     media: &MediaShare,
     pair_busy: &AtomicBool,
-    port: u16,
 ) -> io::Result<()> {
     let method = req.method().clone();
     let url = req.url().split('?').next().unwrap_or("").to_string();
@@ -249,7 +247,7 @@ fn handle(
             };
             if let Some((reader, len)) = media.growing.as_ref().and_then(|g| g.open_growing(&path))
             {
-                return serve_growing(req, &path, reader, len, port);
+                return serve_growing(req, &path, reader, len);
             }
             return serve_file(req, &path);
         }
@@ -437,21 +435,20 @@ fn serve_growing(
     path: &Path,
     mut reader: Box<dyn ReadSeek>,
     len: Option<u64>,
-    port: u16,
 ) -> io::Result<()> {
     let mut headers = vec![
         header("Content-Type", mime(path)),
         header("Access-Control-Allow-Origin", "*"),
     ];
     let Some(len) = len else {
-        return send_body(req, 200, headers, reader, None, port);
+        return send_body(req, 200, headers, reader, None);
     };
     headers.push(header("Accept-Ranges", "bytes"));
     let Some((code, start, count)) = plan_range(&req, len, &mut headers) else {
         return unsatisfiable(req, len);
     };
     reader.seek(SeekFrom::Start(start))?;
-    send_body(req, code, headers, reader.take(count), Some(count), port)
+    send_body(req, code, headers, reader.take(count), Some(count))
 }
 
 /// Type d'une image d'après ses premiers octets.
@@ -479,21 +476,19 @@ fn serve_fetched_cover(req: Request, fetch: &CoverFetch) -> io::Result<()> {
 }
 
 /// Envoie une réponse dont le corps est lu de `body` au fil de l'eau : `len` connue,
-/// `Content-Length` ; inconnue, découpage `chunked`. Écrite à la main : `respond` de
-/// tiny_http, sur une erreur du lecteur, garde ce qu'il a en tampon et laisse le client
-/// attendre ; ici les octets lus partent tout de suite et, sur une erreur, une ligne de
-/// bloc invalide (longueur inconnue) ou la fermeture de la connexion (longueur connue)
-/// fait échouer le client aussitôt. `port` : celui du serveur, pour trouver la connexion.
+/// `Content-Length` ; inconnue, découpage `chunked` (client HTTP/1.1 supposé). Écrite à
+/// la main : `respond` de tiny_http, sur une erreur du lecteur, garde ce qu'il a en
+/// tampon. Ici les octets lus partent tout de suite ; sur une erreur, longueur inconnue,
+/// une ligne de bloc invalide fait échouer le client aussitôt ; longueur connue, rien de
+/// plus n'est écrit : le corps reste incomplet et le client échoue à son délai d'attente.
 fn send_body(
     req: Request,
     code: u16,
     mut headers: Vec<Header>,
     mut body: impl Read,
     len: Option<u64>,
-    port: u16,
 ) -> io::Result<()> {
     let head_only = *req.method() == Method::Head;
-    let peer = req.remote_addr().copied();
     match len {
         Some(n) => headers.push(header("Content-Length", &n.to_string())),
         None => headers.push(header("Transfer-Encoding", "chunked")),
@@ -524,16 +519,10 @@ fn send_body(
                 if chunked {
                     // Taille de bloc illisible : le client abandonne sans attendre.
                     let _ = out.write_all(b"coupure\r\n");
-                    let _ = out.flush();
-                } else {
-                    // Rien ne dit « corps incomplet » dans le flux : tiny_http garde la
-                    // connexion ouverte et le client attendrait les octets manquants.
-                    let _ = out.flush();
-                    drop(out);
-                    if let Some(peer) = peer {
-                        cut_connection(peer, port);
-                    }
                 }
+                // Longueur connue : tiny_http garde la connexion ouverte, le corps n'est
+                // jamais complet et le client échoue à son propre délai.
+                let _ = out.flush();
                 return Err(e);
             }
         };
@@ -551,45 +540,6 @@ fn send_body(
     }
     out.flush()
 }
-
-/// Ferme la connexion TCP du client `peer` vers le port `port` du serveur : tiny_http ne
-/// donne pas accès à sa socket, retrouvée parmi les descripteurs du processus.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn cut_connection(peer: SocketAddr, port: u16) {
-    use std::mem::ManuallyDrop;
-    use std::net::{Shutdown, TcpStream};
-    use std::os::fd::FromRawFd;
-    let Ok(dir) = std::fs::read_dir("/proc/self/fd") else {
-        return;
-    };
-    for entry in dir.flatten() {
-        let Some(fd) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| n.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        let socket = std::fs::read_link(entry.path())
-            .is_ok_and(|l| l.to_string_lossy().starts_with("socket:"));
-        if !socket {
-            continue;
-        }
-        // SAFETY: le descripteur n'est jamais fermé ici (`ManuallyDrop`) ; il n'est
-        // qu'interrogé, puis coupé seulement s'il porte exactement cette connexion.
-        let stream = ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(fd) });
-        let ours = stream.peer_addr().is_ok_and(|a| a == peer)
-            && stream.local_addr().is_ok_and(|a| a.port() == port);
-        if ours {
-            let _ = stream.shutdown(Shutdown::Both);
-            return;
-        }
-    }
-}
-
-/// Ailleurs, le client finit sur son propre délai d'attente.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn cut_connection(_peer: SocketAddr, _port: u16) {}
 
 #[cfg(test)]
 mod tests {
@@ -985,8 +935,8 @@ mod tests {
         }
     }
 
-    /// Le client voit une erreur, et vite (pas par son propre délai), quand le lecteur
-    /// du corps échoue, longueur connue ou non.
+    /// Le client voit une erreur quand le lecteur du corps échoue : longueur inconnue,
+    /// aussitôt ; connue, à son délai d'attente, sans jamais un corps complet.
     #[test]
     fn reader_error_cuts_the_response() {
         for len in [Some(4000u64), None] {
@@ -996,12 +946,12 @@ mod tests {
             std::thread::spawn(move || {
                 for req in s.incoming_requests() {
                     std::thread::spawn(move || {
-                        let _ = send_body(req, 200, vec![], Failing { left: 1000 }, len, port);
+                        let _ = send_body(req, 200, vec![], Failing { left: 1000 }, len);
                     });
                 }
             });
             let agent = ureq::AgentBuilder::new()
-                .timeout(std::time::Duration::from_secs(10))
+                .timeout_read(std::time::Duration::from_secs(1))
                 .build();
             let started = std::time::Instant::now();
             let resp = agent
@@ -1016,10 +966,13 @@ mod tests {
                 "longueur {len:?} : fin propre après {} octets",
                 body.len()
             );
-            assert!(
-                took < std::time::Duration::from_secs(5),
-                "longueur {len:?} : {took:?}"
-            );
+            assert_eq!(body.len(), 1000, "longueur {len:?}");
+            if len.is_none() {
+                assert!(
+                    took < std::time::Duration::from_millis(500),
+                    "longueur inconnue : {took:?}"
+                );
+            }
             server.unblock();
         }
     }
@@ -1226,16 +1179,18 @@ mod tests {
             .unwrap()
             .push((path.clone(), feed.clone(), Some(4000)));
         let t = media.share(path, None);
-        let r = agent().get(&format!("{base}/media/{t}")).call().unwrap();
+        // Le client échoue à son délai d'attente, jamais sur un corps tronqué pris pour entier.
+        let client = ureq::AgentBuilder::new()
+            .timeout_read(std::time::Duration::from_secs(1))
+            .build();
+        let r = client.get(&format!("{base}/media/{t}")).call().unwrap();
         assert_eq!(r.header("Content-Length"), Some("4000"));
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(100));
             feed.fail();
         });
-        let started = std::time::Instant::now();
         let mut body = Vec::new();
         assert!(r.into_reader().read_to_end(&mut body).is_err());
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(body.len(), 1000);
     }
 
