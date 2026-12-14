@@ -1050,6 +1050,8 @@ pub struct App {
     pub syncing: HashSet<SourceId>,
     /// Syncs asked for with « Actualiser »: their failure is told.
     manual_sync: HashSet<SourceId>,
+    /// Sources whose saved albums changed during a sync: its result is stale.
+    resync: HashSet<SourceId>,
     /// When each source's last sync started.
     sync_started: HashMap<SourceId, std::time::Instant>,
     /// The saved catalogs are still being read (launch syncs wait for them).
@@ -1189,6 +1191,7 @@ impl App {
             saved_store,
             syncing: HashSet::new(),
             manual_sync: HashSet::new(),
+            resync: HashSet::new(),
             sync_started: HashMap::new(),
             catalogs_loading: false,
             online: true,
@@ -2355,6 +2358,7 @@ impl App {
         self.catalogs.remove(id);
         self.syncing.remove(id);
         self.manual_sync.remove(id);
+        self.resync.remove(id);
         self.sync_started.remove(id);
         // Every title of the source the player may hold, shown or not.
         let gone: HashSet<TrackId> = services()
@@ -2411,6 +2415,133 @@ impl App {
             .any(|s| &s.id == id && streams(&s.kind))
     }
 
+    /// Is this a discovery source (Jamendo, Internet Archive)?
+    pub fn is_discovery(&self, id: &SourceId) -> bool {
+        self.sources
+            .sources()
+            .iter()
+            .any(|s| &s.id == id && discovery(&s.kind))
+    }
+
+    pub fn is_saved_album(&self, source: &SourceId, album: &RemoteRef) -> bool {
+        self.saved_albums
+            .get(source)
+            .is_some_and(|l| l.iter().any(|a| &a.r#ref == album))
+    }
+
+    /// Adds the album to the library (its titles join the source's catalog) or
+    /// takes it out. Only discovery sources keep albums.
+    pub fn toggle_saved_album(&mut self, source: SourceId, album: RemoteAlbum, tracks: &[RemoteTrack]) {
+        if !self.is_discovery(&source) {
+            return;
+        }
+        let item = album.r#ref.item.clone();
+        let list = self.saved_albums.entry(source.clone()).or_default();
+        let added = match list.iter().position(|a| a.r#ref == album.r#ref) {
+            Some(at) => {
+                list.remove(at);
+                false
+            }
+            None => {
+                list.push(album);
+                true
+            }
+        };
+        if let Some(store) = &self.saved_store
+            && store.save(&source, list).is_err()
+        {
+            self.toast("Impossible d'enregistrer la bibliothèque");
+        }
+        let catalog = self.catalogs.entry(source.clone()).or_insert_with(|| Catalog {
+            synced_at: unix_now(),
+            tracks: Vec::new(),
+        });
+        if added {
+            for t in tracks {
+                if catalog.tracks.iter().all(|c| c.r#ref != t.r#ref) {
+                    let mut t = t.clone();
+                    t.album_id.get_or_insert_with(|| item.clone());
+                    catalog.tracks.push(t);
+                }
+            }
+        } else {
+            catalog.tracks.retain(|t| t.album_id.as_deref() != Some(item.as_str()));
+        }
+        // The copy on the device is written off the UI thread.
+        if let Some(store) = self.catalog_store.clone() {
+            let (id, copy) = (source.clone(), catalog.clone());
+            std::thread::spawn(move || {
+                let _ = store.save(&id, &copy);
+            });
+        }
+        // A sync in flight started from the old list: its answer is dropped.
+        if self.syncing.contains(&source) {
+            self.resync.insert(source);
+        }
+        self.rebuild_library();
+        self.toast(if added {
+            "Ajouté à la bibliothèque"
+        } else {
+            "Retiré de la bibliothèque"
+        });
+    }
+
+    /// Lets the player find titles of a page that are not in the library.
+    fn publish_played(&self, tracks: &[RemoteTrack]) -> Vec<TrackId> {
+        let mut map = services().remote_tracks.write().unwrap_or_else(|e| e.into_inner());
+        let mut covers = services().remote_covers.write().unwrap_or_else(|e| e.into_inner());
+        tracks
+            .iter()
+            .map(|t| {
+                let track = catalog::to_track(t);
+                let id = track.id.clone();
+                if let Some(c) = &t.cover {
+                    covers
+                        .entry(id.clone())
+                        .or_insert_with(|| (t.r#ref.source.clone(), c.clone()));
+                }
+                map.entry(id.clone()).or_insert(track);
+                id
+            })
+            .collect()
+    }
+
+    /// Plays a page's titles from `index`, saved in the library or not.
+    pub fn play_remote(&mut self, tracks: &[RemoteTrack], index: usize) {
+        if tracks.is_empty() {
+            return;
+        }
+        if !self.online {
+            self.toast("Hors connexion");
+            return;
+        }
+        let ids = self.publish_played(tracks);
+        let res = services().player.lock().unwrap().play_queue(ids, index);
+        self.after(res);
+    }
+
+    /// Adds a page's titles to the queue.
+    pub fn enqueue_remote(&mut self, tracks: &[RemoteTrack]) {
+        if tracks.is_empty() {
+            return;
+        }
+        if !self.online {
+            self.toast("Hors connexion");
+            return;
+        }
+        let ids = self.publish_played(tracks);
+        let n = ids.len();
+        let res = services().player.lock().unwrap().enqueue(ids);
+        if res.is_ok() {
+            self.toast(if n == 1 {
+                "Ajouté à la file".to_string()
+            } else {
+                format!("{n} titres ajoutés à la file")
+            });
+        }
+        self.after(res);
+    }
+
     /// « Actualiser »: syncs the catalog, and says so if it fails.
     pub fn refresh_catalog(&mut self, id: &SourceId) {
         if self.streams_from(id) {
@@ -2427,6 +2558,10 @@ impl App {
         }
         // The demo (and the tests) never reach a real server.
         if self.demo && self.client_override.is_none() {
+            return;
+        }
+        // The saved albums are not read yet: an empty list would wipe the catalog.
+        if self.catalogs_loading && self.is_discovery(id) {
             return;
         }
         let Some(client) = self.client(id) else {
@@ -2479,6 +2614,15 @@ impl App {
         unsaved: Option<String>,
     ) {
         self.syncing.remove(&id);
+        // The saved albums changed meanwhile: this answer is stale.
+        if self.resync.remove(&id) {
+            if self.streams_from(&id) {
+                self.sync_catalog(&id);
+            } else if let Some(store) = &self.catalog_store {
+                store.remove(&id);
+            }
+            return;
+        }
         let manual = self.manual_sync.remove(&id);
         // Deleted meanwhile: nothing is kept, not even what the sync saved.
         if !self.streams_from(&id) {

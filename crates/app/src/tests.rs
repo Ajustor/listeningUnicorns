@@ -3417,6 +3417,104 @@ mod remote {
         assert!(!s.saved_albums.contains_key(&id));
     }
 
+    fn album_tracks_of(id: &SourceId, item: &str) -> Vec<RemoteTrack> {
+        vec![
+            bc_track(id, item, 1, "Premier", "Aurore"),
+            bc_track(id, item, 2, "Second", "Aurore"),
+        ]
+    }
+
+    fn queued() -> (Vec<domain::entities::track::TrackId>, Option<usize>) {
+        let p = crate::state::services().player.lock().unwrap();
+        (p.queue().tracks().to_vec(), p.queue().current_index())
+    }
+
+    #[test]
+    fn play_remote_queues_unsaved_album() {
+        let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
+        let tracks = album_tracks_of(&id, "al1");
+        s.play_remote(&tracks, 1);
+        let ids: Vec<domain::entities::track::TrackId> = tracks.iter().map(|t| application::catalog::to_track(t).id).collect();
+        let (queue, at) = queued();
+        assert_eq!(queue, ids);
+        assert_eq!(at, Some(1));
+        // The player's repository finds them through this map.
+        let known = crate::state::services().remote_tracks.read().unwrap();
+        assert!(ids.iter().all(|id| known.contains_key(id)));
+    }
+
+    #[test]
+    fn play_remote_offline_toasts() {
+        let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
+        s.play_remote(&album_tracks_of(&id, "al1"), 0);
+        let before = queued();
+        s.online = false;
+        s.play_remote(&album_tracks_of(&id, "al2"), 0);
+        assert_eq!(queued(), before);
+        assert_eq!(s.toasts.last().unwrap().text, "Hors connexion");
+    }
+
+    #[test]
+    fn enqueue_remote_toasts_count() {
+        let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
+        s.enqueue_remote(&album_tracks_of(&id, "al1"));
+        assert_eq!(s.toasts.last().unwrap().text, "2 titres ajoutés à la file");
+    }
+
+    #[test]
+    fn save_album_adds_it_to_library() {
+        let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
+        let album = disc_album(&id, "al1");
+        let tracks = album_tracks_of(&id, "al1");
+        assert!(!s.is_saved_album(&id, &album.r#ref));
+        s.toggle_saved_album(id.clone(), album.clone(), &tracks);
+        assert!(s.is_saved_album(&id, &album.r#ref));
+        assert_eq!(s.toasts.last().unwrap().text, "Ajouté à la bibliothèque");
+        assert_eq!(album_titles(&s, "Aurore"), ["Premier", "Second"]);
+        assert!(s.is_remote(index_of(&s, "Premier")));
+        // Twice the same titles do not double.
+        s.toggle_saved_album(id.clone(), album.clone(), &tracks);
+        assert!(!s.is_saved_album(&id, &album.r#ref));
+        assert_eq!(s.toasts.last().unwrap().text, "Retiré de la bibliothèque");
+        assert!(s.albums.iter().all(|a| a.title != "Aurore"));
+        assert!(s.catalogs[&id].tracks.is_empty());
+    }
+
+    #[test]
+    fn saved_album_survives_restart() {
+        let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
+        let dir = s.config_dir.clone().unwrap();
+        let album = disc_album(&id, "al1");
+        s.toggle_saved_album(id.clone(), album.clone(), &album_tracks_of(&id, "al1"));
+        let store = infrastructure::persistence::saved_albums_store::SavedAlbumsStore::new(dir);
+        assert_eq!(store.load(&id), vec![album]);
+    }
+
+    #[test]
+    fn save_album_ignored_for_subsonic() {
+        let (mut s, _fake, id) = discovery_setup(SourceKind::Subsonic);
+        let album = disc_album(&id, "al1");
+        s.toggle_saved_album(id.clone(), album.clone(), &album_tracks_of(&id, "al1"));
+        assert!(!s.is_saved_album(&id, &album.r#ref));
+        assert!(s.saved_albums.is_empty());
+        assert!(s.toasts.is_empty());
+    }
+
+    #[test]
+    fn add_during_sync_is_not_overwritten_by_it() {
+        let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
+        // The sync starts with no saved album; its result waits in the channel.
+        s.sync_catalog(&id);
+        assert!(s.syncing.contains(&id));
+        let album = disc_album(&id, "al1");
+        s.toggle_saved_album(id.clone(), album.clone(), &album_tracks_of(&id, "al1"));
+        // The stale (empty) result arrives: dropped, and a new sync follows.
+        wait_for(&mut s, |s| !s.syncing.contains(&id));
+        assert!(s.is_saved_album(&id, &album.r#ref));
+        assert_eq!(s.catalogs[&id].tracks.len(), 2);
+        assert_eq!(album_titles(&s, "Aurore"), ["Premier", "Second"]);
+    }
+
     #[test]
     fn bandcamp_catalog_appears_in_albums() {
         let (mut s, _fake, id) = bandcamp_setup();

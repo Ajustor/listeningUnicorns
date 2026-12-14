@@ -2,6 +2,7 @@
 //! titles, with the download buttons and the "Téléchargé" badges.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
 use domain::entities::source::{RemoteAlbum, RemoteArtist, RemoteRef, RemoteTrack, SourceId};
 use rune::{Color, El, GrowthSpec, Transition, col, el, icon, row, text, text_input};
@@ -196,7 +197,11 @@ fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
         page = page
             .child(section_title(
                 "remote/albums-title",
-                if discovery && !searching { "Populaires" } else { "Albums" },
+                if discovery && !searching {
+                    "Populaires"
+                } else {
+                    "Albums"
+                },
                 p,
                 pad,
             ))
@@ -205,7 +210,7 @@ fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
     if !r.tracks.is_empty() {
         page = page
             .child(section_title("remote/tracks-title", "Titres", p, pad))
-            .child(track_rows(s, id, &r.tracks, pad, true, p));
+            .child(track_rows(s, id, &r.tracks, None, pad, true, p));
     }
     page
 }
@@ -502,6 +507,58 @@ fn album_page(s: &App, id: &SourceId, album: &RemoteRef, p: &Palette, pad: f32, 
         );
     }
     let mut actions = row().pt(10.0).gap(10.0).flex_wrap();
+    if s.streams_from(id) && !tracks.is_empty() {
+        let (play, queue) = (tracks.clone(), tracks.clone());
+        actions = actions
+            .child(pill(
+                &format!("remote/play/album/{}", album.item),
+                Some(&icons::PLAY),
+                "Lire",
+                true,
+                p,
+                move |s: &mut App| s.play_remote(&play, 0),
+            ))
+            .child(pill(
+                &format!("remote/enqueue/album/{}", album.item),
+                Some(&icons::QUEUE),
+                "Ajouter à la file",
+                false,
+                p,
+                move |s: &mut App| s.enqueue_remote(&queue),
+            ));
+    }
+    if let Some(first) = first
+        && s.is_discovery(id)
+    {
+        let saved = s.is_saved_album(id, album);
+        let (src, tracks) = (id.clone(), tracks.clone());
+        let model = s
+            .remote
+            .albums
+            .iter()
+            .find(|a| &a.r#ref == album)
+            .cloned()
+            .unwrap_or_else(|| RemoteAlbum {
+                r#ref: album.clone(),
+                title: first.album.clone(),
+                artist: first.artist.clone(),
+                year: None,
+                cover: first.cover.clone(),
+                track_count: tracks.len() as u32,
+            });
+        actions = actions.child(pill(
+            &format!("remote/library/album/{}", album.item),
+            Some(if saved { &icons::CLOSE } else { &icons::CHECK }),
+            if saved {
+                "Retirer de la bibliothèque"
+            } else {
+                "Ajouter à la bibliothèque"
+            },
+            false,
+            p,
+            move |s: &mut App| s.toggle_saved_album(src.clone(), model.clone(), &tracks),
+        ));
+    }
     if done < tracks.len() {
         let (src, r) = (id.clone(), album.clone());
         actions = actions.child(pill(
@@ -570,13 +627,15 @@ fn album_page(s: &App, id: &SourceId, album: &RemoteRef, p: &Palette, pad: f32, 
             p,
         ));
     }
-    page.child(track_rows(s, id, tracks, pad, false, p))
+    let queue = s.streams_from(id).then(|| Rc::new(tracks.clone()));
+    page.child(track_rows(s, id, tracks, queue, pad, false, p))
 }
 
 fn track_rows(
     s: &App,
     id: &SourceId,
     tracks: &[RemoteTrack],
+    queue: Option<Rc<Vec<RemoteTrack>>>,
     pad: f32,
     with_art: bool,
     p: &Palette,
@@ -587,7 +646,7 @@ fn track_rows(
         .px(pad - 8.0)
         .gap(2.0);
     for (i, t) in tracks.iter().enumerate() {
-        list = list.child(track_row(s, id, t, i, with_art, p));
+        list = list.child(track_row(s, id, t, (i, queue.clone()), with_art, p));
     }
     list
 }
@@ -609,7 +668,7 @@ fn track_row(
     s: &App,
     id: &SourceId,
     t: &RemoteTrack,
-    pos: usize,
+    (pos, queue): (usize, Option<Rc<Vec<RemoteTrack>>>),
     with_art: bool,
     p: &Palette,
 ) -> El {
@@ -663,6 +722,14 @@ fn track_row(
                 )
                 .child(text(meta).font(font::SMALL).color(p.dim).truncate()),
         );
+    if let Some(queue) = queue {
+        r = r
+            .role("button")
+            .hover_fill(Color::WHITE.alpha(0.05))
+            .press_scale(0.985)
+            .motion(SNAPPY)
+            .on_press(move |s: &mut App| s.play_remote(&queue, pos));
+    }
     if downloaded {
         r = r.child(badge(&item, p));
     }
