@@ -623,6 +623,8 @@ impl SourceForm {
             |f: fn(&Source) -> &String| TextEdit::new(editing.map(f).cloned().unwrap_or_default());
         let name = match (editing, &kind) {
             (None, SourceKind::Bandcamp) => TextEdit::new("Bandcamp"),
+            (None, SourceKind::Jamendo) => TextEdit::new("Jamendo"),
+            (None, SourceKind::InternetArchive) => TextEdit::new("Internet Archive"),
             _ => text(|s| &s.name),
         };
         let format = editing
@@ -1812,6 +1814,8 @@ impl App {
                 clients.insert(id.clone(), client.clone());
                 Some(client)
             }
+            // Tâche 5
+            SourceKind::Jamendo | SourceKind::InternetArchive => None,
         }
     }
 
@@ -4061,7 +4065,18 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 
 /// The kinds of source whose catalog shows in the library and streams.
 fn streams(kind: &SourceKind) -> bool {
-    matches!(kind, SourceKind::Subsonic | SourceKind::Bandcamp)
+    matches!(
+        kind,
+        SourceKind::Subsonic
+            | SourceKind::Bandcamp
+            | SourceKind::Jamendo
+            | SourceKind::InternetArchive
+    )
+}
+
+/// The kinds of source with no account, browsed through their featured albums.
+pub fn discovery(kind: &SourceKind) -> bool {
+    matches!(kind, SourceKind::Jamendo | SourceKind::InternetArchive)
 }
 
 pub use application::catalog::normalize;

@@ -4,12 +4,12 @@
 
 use domain::entities::source::{Source, SourceKind};
 use infrastructure::remote::bandcamp;
-use rune::{Color, El, TextEdit, Transition, Tx, col, el, row, text, text_input};
+use rune::{col, el, row, text, text_input, Color, El, TextEdit, Transition, Tx};
 
-use super::theme::{Palette, SMOOTH, SNAPPY, font, rgb};
+use super::theme::{font, rgb, Palette, SMOOTH, SNAPPY};
 use super::widgets::{icon_button, pill, pill_base};
 use crate::icons;
-use crate::state::{App, QUALITY_RAW, STREAM_QUALITIES, SourceForm, unix_now};
+use crate::state::{unix_now, App, SourceForm, QUALITY_RAW, STREAM_QUALITIES};
 
 /// The "Sources" card: the list, the form (when open) and the offline folder.
 pub fn card(s: &App, p: &Palette) -> El {
@@ -155,6 +155,8 @@ fn source_row(s: &App, src: &Source, p: &Palette) -> El {
 fn row_detail(src: &Source) -> String {
     match src.kind {
         SourceKind::Subsonic => format!("{} · {}", src.user, src.base_url),
+        SourceKind::Jamendo => "Jamendo".to_string(),
+        SourceKind::InternetArchive => "Internet Archive".to_string(),
         SourceKind::Bandcamp => format!(
             "Bandcamp · {}",
             bandcamp::format_label(src.format.as_deref().unwrap_or(bandcamp::FORMATS[0].0))

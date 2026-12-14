@@ -30,6 +30,8 @@ impl std::fmt::Display for SourceId {
 pub enum SourceKind {
     Subsonic,
     Bandcamp,
+    Jamendo,
+    InternetArchive,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,6 +97,17 @@ pub struct SearchResults {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_kinds_round_trip() {
+        for (kind, text) in [
+            (SourceKind::Jamendo, "\"Jamendo\""),
+            (SourceKind::InternetArchive, "\"InternetArchive\""),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), text);
+            assert_eq!(serde_json::from_str::<SourceKind>(text).unwrap(), kind);
+        }
+    }
 
     #[test]
     fn source_id_short_display_is_8_hex() {

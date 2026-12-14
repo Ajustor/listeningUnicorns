@@ -41,6 +41,11 @@ pub trait MusicSourcePort: Send + Sync {
         Err(SourceError::NotFound)
     }
 
+    /// Albums mis en avant par la source (« Populaires ») ; vide si elle n'en propose pas.
+    fn featured(&self) -> Result<Vec<RemoteAlbum>, SourceError> {
+        Ok(Vec::new())
+    }
+
     /// Vrai si la source ne vend que des albums entiers (pas de titre isolé).
     fn whole_albums(&self) -> bool {
         false
@@ -110,6 +115,7 @@ mod tests {
             item: "a1".into(),
         };
         assert!(!port.whole_albums());
+        assert_eq!(port.featured(), Ok(vec![]));
         assert_eq!(port.album_of(&r), None);
         let res = port.download_album(&r, Path::new("/x"), &HashSet::new(), &mut |_, _| true);
         assert_eq!(res, Err(SourceError::NotFound));
