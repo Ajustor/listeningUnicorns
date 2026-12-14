@@ -319,6 +319,11 @@ impl StreamCache {
         self.settled.notify_all();
     }
 
+    /// Dossier du cache : tous ses fichiers y sont.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Lecteur d'un fichier en cours de téléchargement ; `None` s'il ne l'est pas.
     pub fn open_reader(&self, path: &Path) -> Option<GrowingReader> {
         let key = path.file_stem()?.to_str()?;
@@ -1900,7 +1905,9 @@ mod tests {
     fn idle_limit_resets_on_progress() {
         let dir = tempfile::tempdir().unwrap();
         let (_cache, reader, ctl) = manual_reader(dir.path(), 700 * KIB);
-        let mut reader = reader.with_idle_limit(Duration::from_millis(300));
+        // Un envoi toutes les 150 ms, une limite quatre fois plus longue : seul l'arrêt
+        // des progrès peut la dépasser.
+        let mut reader = reader.with_idle_limit(Duration::from_millis(600));
         let mut head = vec![0u8; 512 * KIB];
         reader.read_exact(&mut head).unwrap();
         let sender = std::thread::spawn(move || {

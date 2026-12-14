@@ -517,8 +517,9 @@ fn send_body(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 if chunked {
-                    // Taille de bloc illisible : le client abandonne sans attendre.
-                    let _ = out.write_all(b"coupure\r\n");
+                    // Taille de bloc illisible (aucun chiffre hexadécimal) : le client
+                    // abandonne sans attendre.
+                    let _ = out.write_all(b"zz\r\n");
                 }
                 // Longueur connue : tiny_http garde la connexion ouverte, le corps n'est
                 // jamais complet et le client échoue à son propre délai.
@@ -1192,6 +1193,48 @@ mod tests {
         let mut body = Vec::new();
         assert!(r.into_reader().read_to_end(&mut body).is_err());
         assert_eq!(body.len(), 1000);
+    }
+
+    #[test]
+    fn failed_download_of_unknown_length_never_ends_on_a_chunk_size() {
+        use std::io::Write as _;
+        let (s, growing, media, _base) = start_growing();
+        let path = PathBuf::from("/cache/stream/echec-sans-taille.mp3");
+        let feed = Arc::new(Feed::default());
+        feed.push(&[1u8; 1000]);
+        growing
+            .files
+            .lock()
+            .unwrap()
+            .push((path.clone(), feed.clone(), None));
+        let t = media.share(path, None);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            feed.fail();
+        });
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", s.port())).unwrap();
+        tcp.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+        write!(tcp, "GET /media/{t} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = tcp.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+        let start = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let body = &raw[start..];
+        assert!(body.starts_with(b"3e8\r\n"), "{body:?}");
+        // Après le bloc reçu : une ligne qu'aucun client ne lit comme une taille de bloc.
+        let after = &body[5 + 1000 + 2..];
+        assert!(!after.is_empty(), "une ligne marque la coupure");
+        assert!(
+            !after[0].is_ascii_hexdigit(),
+            "{:?}",
+            String::from_utf8_lossy(after)
+        );
     }
 
     /// Une PNG minimale : la signature suffit au serveur.

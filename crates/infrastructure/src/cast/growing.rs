@@ -18,6 +18,7 @@ pub trait GrowingMedia: Send + Sync {
     fn open_growing(&self, path: &Path) -> Option<(Box<dyn ReadSeek>, Option<u64>)>;
     /// Part reçue de `path` (voir `StreamCache::received_share`).
     fn received_share(&self, path: &Path) -> Option<f64>;
-    /// Les fichiers partagés : jamais effacés du cache tant qu'ils le sont.
+    /// Les fichiers partagés : jamais effacés du cache tant qu'ils le sont. Appelé sous le
+    /// verrou de la table de `MediaShare` : ne doit ni bloquer ni rappeler `MediaShare`.
     fn keep_shared(&self, paths: Vec<PathBuf>);
 }
