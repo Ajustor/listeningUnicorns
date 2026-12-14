@@ -3610,6 +3610,7 @@ mod cast {
     use domain::errors::DomainError;
     use domain::repositories::track_repository::TrackRepository;
     use infrastructure::cast::chromecast::fake::FakeChromecast;
+    use infrastructure::cast::server::CoverFetch;
     use infrastructure::persistence::in_memory_repository::InMemoryTrackRepository;
     use infrastructure::remote::stream_cache::cache_key;
 
@@ -3769,7 +3770,11 @@ mod cast {
                     let covers = stream.clone();
                     (
                         Arc::new(move |path: &Path| stream.track_of(path)),
-                        Arc::new(move |track: &Track| covers.cover(track)),
+                        Arc::new(move |track: &Track| {
+                            let (covers, track) = (covers.clone(), track.clone());
+                            let fetch: CoverFetch = Arc::new(move || covers.cover(&track));
+                            Some(fetch)
+                        }),
                     )
                 }
                 None => (Arc::new(|_: &Path| None), Arc::new(|_: &Track| None)),
@@ -4029,6 +4034,9 @@ mod cast {
         ready: AtomicBool,
         /// Covers asked for.
         covers: AtomicUsize,
+        /// The source's verdict on the next title asked for: failed, with
+        /// this message (once).
+        fail: Mutex<Option<String>>,
     }
 
     impl FakeStream {
@@ -4038,7 +4046,13 @@ mod cast {
                 tracks,
                 ready: AtomicBool::new(false),
                 covers: AtomicUsize::new(0),
+                fail: Mutex::new(None),
             })
+        }
+
+        /// The next title asked for failed (its download cut), with `message`.
+        fn fail_next(&self, message: &str) {
+            *self.fail.lock().unwrap() = Some(message.to_string());
         }
 
         fn file_of(&self, track: &Track) -> PathBuf {
@@ -4072,6 +4086,9 @@ mod cast {
         fn resolve(&self, track: &Track) -> Resolved {
             if track.remote.is_none() {
                 return Resolved::Ready(track.path.clone());
+            }
+            if let Some(message) = self.fail.lock().unwrap().take() {
+                return Resolved::Failed(message);
             }
             if self.ready.load(Ordering::SeqCst) {
                 Resolved::Ready(self.file_of(track))
@@ -4167,6 +4184,43 @@ mod cast {
             a.player.lock().unwrap().get_state().status,
             PlaybackStatus::Paused
         );
+    }
+
+    #[test]
+    fn streamed_track_cut_during_the_cast_is_reported_as_here() {
+        let dir = super::config_dir().join("music");
+        let houle = streamed_song("Houle");
+        let sel = song(&dir, "Sel", true);
+        let stream = FakeStream::new(super::config_dir().join("stream"), vec![houle.clone()]);
+        stream.set_ready();
+        let a = Device::streaming("Pixel 8", vec![houle.clone(), sel.clone()], stream.clone());
+        let b = Device::new("Salon", Vec::new());
+        // The receiver cannot finish its download: the phone's file is cut.
+        std::fs::write(b.config.join("cast-cache"), b"not a folder").unwrap();
+        a.player
+            .lock()
+            .unwrap()
+            .play_queue(vec![houle.id.clone(), sel.id.clone()], 0)
+            .unwrap();
+        a.hub.cast_to(b.device());
+        b.answer_pair(true);
+        assert_eq!(a.started(), "Salon");
+        stream.fail_next("Houle : lecture impossible (réseau)");
+        let reason = a.wait(|m| match m {
+            Msg::CastStopped(reason) => Some(reason),
+            _ => None,
+        });
+        assert_eq!(reason, "Diffusion sur Salon arrêtée");
+        assert!(!a.audio.is_remote());
+        let mut p = a.player.lock().unwrap();
+        // The same message as here (the library goes offline with it).
+        assert_eq!(
+            p.take_error().as_deref(),
+            Some("Houle : lecture impossible (réseau)")
+        );
+        // The queue moved on, paused.
+        assert_eq!(p.current_track().map(|t| t.id), Some(sel.id.clone()));
+        assert_eq!(p.get_state().status, PlaybackStatus::Paused);
     }
 
     #[test]
@@ -4747,8 +4801,12 @@ mod cast {
                 let asked = asked.clone();
                 Arc::new(move |t: &Track| {
                     assert_eq!(t.title, "Houle");
-                    asked.fetch_add(1, Ordering::SeqCst);
-                    Some(b"\x89PNG\r\n\x1a\nIMG".to_vec())
+                    let asked = asked.clone();
+                    let fetch: CoverFetch = Arc::new(move || {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        Some(b"\x89PNG\r\n\x1a\nIMG".to_vec())
+                    });
+                    Some(fetch)
                 })
             },
         );
@@ -4759,6 +4817,36 @@ mod cast {
         assert_eq!(r.header("Content-Type"), Some("image/png"));
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         assert!(!covers.exists(), "no cover file written");
+    }
+
+    #[test]
+    fn streamed_track_without_a_known_cover_has_no_cover_url() {
+        use application::cast::MediaPublisher;
+        use infrastructure::cast::server::{CastServer, MediaShare};
+
+        let media = MediaShare::new();
+        let server = CastServer::start(Arc::new(NoReceiver), media.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("0123456789abcdef.mp3");
+        std::fs::write(&file, b"AUDIO").unwrap();
+        let houle = streamed_song("Houle");
+        let publisher = crate::cast::SharePublisher::new(
+            media,
+            "127.0.0.1".into(),
+            server.port(),
+            Arc::new(|_| None),
+            dir.path().join("covers"),
+        )
+        .streaming(
+            {
+                let file = file.clone();
+                Arc::new(move |p: &Path| (p == file).then(|| houle.clone()))
+            },
+            // Neither the session nor the server knows a cover for it.
+            Arc::new(|_: &Track| None),
+        );
+        let (_, cover) = publisher.publish(&file).expect("published");
+        assert_eq!(cover, None);
     }
 
     // ── Chromecast ──────────────────────────────────────────────────────────
@@ -4910,6 +4998,48 @@ mod cast {
             a.player.lock().unwrap().current_track().map(|t| t.id),
             Some(tracks[1].id.clone())
         );
+    }
+
+    #[test]
+    fn streamed_track_cut_on_a_chromecast_is_reported_as_here() {
+        let fake = FakeChromecast::start();
+        let dir = super::config_dir().join("music");
+        let houle = streamed_song("Houle");
+        let b = file_song(&dir, "B", "mp3");
+        let stream = FakeStream::new(super::config_dir().join("stream"), vec![houle.clone()]);
+        stream.set_ready();
+        let tracks = vec![houle.clone(), b.clone()];
+        let a = Device::streaming("Pixel 8", tracks.clone(), stream.clone());
+        let a = casting_chromecast_with(a, &fake, &tracks, false);
+        assert_eq!(loads(&fake).len(), 1);
+        // The download fails: the server cuts the response, the Chromecast
+        // reports an error.
+        stream.fail_next("Houle : lecture impossible (réseau)");
+        fake.set_player_state("IDLE", Some("ERROR"));
+        let toasts = Mutex::new(Vec::new());
+        let collect = || {
+            while let Ok(m) = a.rx.try_recv() {
+                if let Msg::CastToast(text) = m {
+                    toasts.lock().unwrap().push(text);
+                }
+            }
+        };
+        until("the player moves to B", || {
+            collect();
+            let mut p = a.player.lock().unwrap();
+            p.tick();
+            p.current_track().map(|t| t.id) == Some(b.id.clone())
+        });
+        // The same message as here, not a refusal by the device.
+        assert_eq!(
+            a.player.lock().unwrap().take_error().as_deref(),
+            Some("Houle : lecture impossible (réseau)")
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        collect();
+        let toasts = toasts.into_inner().unwrap();
+        assert!(toasts.is_empty(), "{toasts:?}");
+        assert!(a.audio.is_remote(), "the cast goes on");
     }
 
     #[test]
