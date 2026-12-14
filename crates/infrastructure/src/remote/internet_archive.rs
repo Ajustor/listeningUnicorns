@@ -292,10 +292,14 @@ fn parse_duration(s: &str) -> Option<Duration> {
         for part in s.split(':') {
             secs = secs * 60.0 + part.trim().parse::<f64>().ok()?;
         }
-        return (secs.is_finite() && secs >= 0.0).then(|| Duration::from_secs_f64(secs));
+        return (secs.is_finite() && secs >= 0.0)
+            .then(|| Duration::try_from_secs_f64(secs).ok())
+            .flatten();
     }
     let v: f64 = s.parse().ok()?;
-    (v.is_finite() && v >= 0.0).then(|| Duration::from_secs_f64(v))
+    (v.is_finite() && v >= 0.0)
+        .then(|| Duration::try_from_secs_f64(v).ok())
+        .flatten()
 }
 
 fn parse_number(s: &str) -> Option<u32> {
@@ -413,6 +417,13 @@ impl MusicSourcePort for ArchiveClient {
     }
 
     fn search(&self, q: &str) -> Result<SearchResults, SourceError> {
+        if q.trim().is_empty() {
+            return Ok(SearchResults {
+                artists: Vec::new(),
+                albums: Vec::new(),
+                tracks: Vec::new(),
+            });
+        }
         let extra = format!("({})", escape_query(q));
         let docs = self.search_docs(Some(&extra), None, 50)?;
         let mut artists: Vec<RemoteArtist> = Vec::new();
@@ -583,7 +594,7 @@ mod tests {
         });
         let albums = client(&fake, None).featured().unwrap();
         assert_eq!(albums.len(), 1);
-        assert!(albums[0].title.starts_with("Bi"));
+        assert_eq!(albums[0].title, "Bi p");
     }
 
     const META: &str = r#"{"metadata":{"title":"Concert","creator":["Zed","Y"]},"files":[
@@ -670,7 +681,6 @@ mod tests {
                 .iter()
                 .any(|r| r.path == "/download/id1/track01.flac")
         );
-        assert_eq!(extension("track01.flac"), "flac");
     }
 
     #[test]
@@ -717,5 +727,33 @@ mod tests {
     fn duration_formats() {
         assert_eq!(parse_duration("1:02:03"), Some(Duration::from_secs(3723)));
         assert_eq!(parse_duration("abc"), None);
+        assert_eq!(parse_duration("1e300"), None);
+        assert_eq!(parse_duration("99999999999999999999"), None);
+        assert_eq!(parse_duration("1e300:00"), None);
+    }
+
+    #[test]
+    fn empty_search_makes_no_request() {
+        let fake = Fake::start();
+        let r = client(&fake, None).search("  ").unwrap();
+        assert!(r.albums.is_empty() && r.artists.is_empty());
+        assert_eq!(fake.hits(), 0);
+    }
+
+    #[test]
+    fn album_tracks_report_mp3_derivative_suffix_and_size() {
+        let fake = Fake::start();
+        fake.route("GET", "/metadata/id1", |_| {
+            Reply::json(
+                r#"{"metadata":{},"files":[
+                {"name":"t.flac","format":"Flac","source":"original","size":"900"},
+                {"name":"t.mp3","format":"VBR MP3","source":"derivative","original":"t.flac","size":"123"}]}"#,
+            )
+        });
+        let c = client(&fake, None);
+        let t = c.album_tracks(&rref(&c, "id1")).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].suffix, "mp3");
+        assert_eq!(t[0].size, Some(123));
     }
 }
