@@ -2622,6 +2622,11 @@ impl App {
         // so `online` says nothing new.
         if self.is_discovery(id) && self.saved_albums.get(id).is_none_or(Vec::is_empty) {
             self.manual_sync.remove(id);
+            self.sync_started.insert(id.clone(), std::time::Instant::now());
+            // Already empty: only `synced_at` would change.
+            if self.catalogs.get(id).is_some_and(|c| c.tracks.is_empty()) {
+                return;
+            }
             let catalog = Catalog {
                 synced_at: unix_now(),
                 tracks: Vec::new(),
@@ -2780,7 +2785,7 @@ impl App {
 
     /// Starts the syncs that are due: a catalog older than 6 h (or none),
     /// and every 2 min without network.
-    fn sync_due_catalogs(&mut self) {
+    pub(crate) fn sync_due_catalogs(&mut self) {
         if self.catalogs_loading {
             return;
         }

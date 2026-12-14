@@ -3548,6 +3548,20 @@ mod remote {
     }
 
     #[test]
+    fn offline_tick_does_not_rewrite_empty_discovery_catalog() {
+        let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
+        s.online = false;
+        s.sync_due_catalogs();
+        assert!(s.catalogs[&id].tracks.is_empty());
+        // A marker: a second pass that rewrote the catalog would reset it.
+        s.catalogs.get_mut(&id).unwrap().synced_at = 7;
+        s.sync_due_catalogs();
+        s.sync_catalog(&id);
+        assert_eq!(s.catalogs[&id].synced_at, 7);
+        assert!(!s.online);
+    }
+
+    #[test]
     fn remote_page_load_brings_back_online() {
         let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
         s.online = false;
