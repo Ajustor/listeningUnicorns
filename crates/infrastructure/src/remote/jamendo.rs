@@ -1,7 +1,7 @@
 //! Source Jamendo : API v3.0 publique. L'identifiant client est le seul secret ; il ne sort
 //! jamais dans une erreur, un journal ou un `Debug` (les URLs qui le portent restent ici).
 
-use super::subsonic::{host_of, read_detail, transport_detail};
+use super::subsonic::{copy_with_progress, host_of, read_detail, transport_detail};
 use application::ports::music_source_port::{MusicSourcePort, StreamBody};
 use domain::entities::source::{
     RemoteAlbum, RemoteArtist, RemoteRef, RemoteTrack, SearchResults, Source, SourceId,
@@ -13,7 +13,6 @@ use std::time::Duration;
 
 const API: &str = "https://api.jamendo.com/v3.0";
 const USERCONTENT: &str = "https://usercontent.jamendo.com";
-const CHUNK: usize = 64 * 1024;
 const DEFAULT_FORMAT: &str = "mp32";
 const REFUSED: &str = "Identifiant client Jamendo refusé";
 
@@ -171,11 +170,16 @@ impl Flex {
     }
 }
 
+/// Chaîne qui tolère `null` (traité comme vide).
+fn null_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 struct Headers {
     status: String,
     code: Option<Flex>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_string")]
     error_message: String,
 }
 
@@ -202,36 +206,36 @@ fn parse_results<T: for<'de> Deserialize<'de>>(json: &str) -> Result<Vec<T>, Sou
 #[derive(Deserialize)]
 struct ArtistItem {
     id: Flex,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_string")]
     name: String,
 }
 
 #[derive(Deserialize)]
 struct AlbumItem {
     id: Flex,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_string")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_string")]
     artist_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_string")]
     releasedate: String,
 }
 
 #[derive(Deserialize)]
 struct TrackItem {
     id: Flex,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_string")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_string")]
     artist_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_string")]
     album_name: String,
     album_id: Option<Flex>,
     position: Option<Flex>,
     duration: Option<Flex>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_string")]
     audio: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_string")]
     audiodownload: String,
     #[serde(default)]
     audiodownload_allowed: bool,
@@ -257,7 +261,11 @@ fn to_album(source: &SourceId, a: AlbumItem) -> RemoteAlbum {
         },
         title: a.name,
         artist: a.artist_name,
-        year: a.releasedate.get(..4).and_then(|y| y.parse().ok()),
+        year: a
+            .releasedate
+            .get(..4)
+            .and_then(|y| y.parse().ok())
+            .filter(|y| *y > 0),
         cover: Some(id),
         track_count: 0,
     }
@@ -386,34 +394,7 @@ impl MusicSourcePort for JamendoClient {
         let total = resp
             .header("Content-Length")
             .and_then(|v| v.trim().parse::<u64>().ok());
-        let mut reader = resp.into_reader();
-        let mut buf = vec![0u8; CHUNK];
-        let mut done = 0u64;
-        loop {
-            // Remplit le tampon pour ne rapporter qu'un progrès par 64 Kio.
-            let mut filled = 0;
-            while filled < CHUNK {
-                match reader.read(&mut buf[filled..]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => {
-                        return Err(SourceError::Unreachable(read_detail(e.kind()).to_string()));
-                    }
-                }
-            }
-            if filled > 0 {
-                out.write_all(&buf[..filled])
-                    .map_err(|e| SourceError::Io(e.to_string()))?;
-                done += filled as u64;
-            }
-            if !progress(done, total) {
-                return Err(SourceError::Cancelled);
-            }
-            if filled < CHUNK {
-                return Ok(());
-            }
-        }
+        copy_with_progress(resp.into_reader(), out, total, progress)
     }
 }
 
@@ -505,6 +486,28 @@ mod tests {
         assert_eq!(t.duration, Some(Duration::from_secs(215)));
         assert_eq!(t.suffix, "mp3");
         assert_eq!(t.cover.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn null_strings_are_tolerated() {
+        let fake = Fake::start();
+        fake.route("GET", "/tracks/", |_| {
+            ok(r#"[{"id":"7","name":"T","audio":null,"album_name":null,"album_id":"1"}]"#)
+        });
+        let c = client(&fake, None);
+        let t = &c.album_tracks(&rref(&c, "1")).unwrap()[0];
+        assert_eq!(t.album, "");
+        assert_eq!(t.title, "T");
+        let a = to_album(
+            &c.source,
+            AlbumItem {
+                id: Flex::N(1),
+                name: String::new(),
+                artist_name: String::new(),
+                releasedate: "0000-00-00".into(),
+            },
+        );
+        assert_eq!(a.year, None);
     }
 
     #[test]

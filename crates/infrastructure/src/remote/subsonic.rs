@@ -68,6 +68,42 @@ pub(crate) fn read_detail(kind: std::io::ErrorKind) -> &'static str {
     }
 }
 
+/// Copie `reader` dans `out` par blocs de 64 Kio ; `progress` reçoit (octets copiés, total
+/// connu) et, s'il renvoie `false`, la copie s'arrête avec `SourceError::Cancelled`.
+pub(crate) fn copy_with_progress(
+    mut reader: impl Read,
+    out: &mut dyn Write,
+    total: Option<u64>,
+    progress: &mut dyn FnMut(u64, Option<u64>) -> bool,
+) -> Result<(), SourceError> {
+    let mut buf = vec![0u8; CHUNK];
+    let mut done = 0u64;
+    loop {
+        // Remplit le tampon pour ne rapporter qu'un progrès par 64 Kio.
+        let mut filled = 0;
+        while filled < CHUNK {
+            match reader.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(SourceError::Unreachable(read_detail(e.kind()).to_string())),
+            }
+        }
+        if filled > 0 {
+            out.write_all(&buf[..filled])
+                .map_err(|e| SourceError::Io(e.to_string()))?;
+            done += filled as u64;
+        }
+        let last = filled < CHUNK;
+        if !progress(done, total) {
+            return Err(SourceError::Cancelled);
+        }
+        if last {
+            return Ok(());
+        }
+    }
+}
+
 pub(crate) fn host_of(base: &str) -> String {
     let rest = base.split_once("://").map_or(base, |(_, r)| r);
     let authority = rest.split('/').next().unwrap_or("");
@@ -630,34 +666,6 @@ impl MusicSourcePort for SubsonicClient {
         let total = resp
             .header("Content-Length")
             .and_then(|v| v.trim().parse::<u64>().ok());
-        let mut reader = resp.into_reader();
-        let mut buf = vec![0u8; CHUNK];
-        let mut done = 0u64;
-        loop {
-            // Remplit le tampon pour ne rapporter qu'un progrès par 64 Kio.
-            let mut filled = 0;
-            while filled < CHUNK {
-                match reader.read(&mut buf[filled..]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => {
-                        return Err(SourceError::Unreachable(read_detail(e.kind()).to_string()))
-                    }
-                }
-            }
-            if filled > 0 {
-                out.write_all(&buf[..filled])
-                    .map_err(|e| SourceError::Io(e.to_string()))?;
-                done += filled as u64;
-            }
-            let last = filled < CHUNK;
-            if !progress(done, total) {
-                return Err(SourceError::Cancelled);
-            }
-            if last {
-                return Ok(());
-            }
-        }
+        copy_with_progress(resp.into_reader(), out, total, progress)
     }
 }
