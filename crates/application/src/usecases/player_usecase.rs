@@ -56,6 +56,9 @@ pub struct PlayerUseCase {
     /// Where the loading track goes once started (`resume_here` while it
     /// loaded); only ever for the current track.
     resume_at: Option<Duration>,
+    /// The last track skipped because it could not be played, until another
+    /// one is played (see `output_failed`).
+    skipped: Option<TrackId>,
 }
 
 impl PlayerUseCase {
@@ -73,6 +76,7 @@ impl PlayerUseCase {
             error: None,
             failures: 0,
             resume_at: None,
+            skipped: None,
         }
     }
 
@@ -93,6 +97,7 @@ impl PlayerUseCase {
             .find_by_id(id)?
             .ok_or_else(|| DomainError::NotFound(id.to_string()))?;
         self.resume_at = None;
+        self.skipped = None;
 
         // The resolver hears of the new current track before of its next:
         // else it would cancel the download of the track being moved to.
@@ -186,18 +191,60 @@ impl PlayerUseCase {
     /// the queue moves on, as at the end of a track. When nothing in the queue
     /// plays (or it repeats this very track), playback stops.
     fn skip_failed(&mut self, message: String) -> Result<(), DomainError> {
+        let failed = self.state.current_track_id.clone();
         self.error = Some(message);
         self.resume_at = None;
         self.state.loading = false;
         self.failures += 1;
-        if self.state.repeat == RepeatMode::One || self.failures >= self.queue.len().max(1) {
+        let result = if self.state.repeat == RepeatMode::One
+            || self.failures >= self.queue.len().max(1)
+        {
             self.failures = 0;
-            self.audio.stop()?;
             self.state.status = PlaybackStatus::Stopped;
             self.state.position = Duration::ZERO;
-            return Ok(());
+            self.audio.stop()
+        } else {
+            self.handle_finished()
+        };
+        self.skipped = failed;
+        result
+    }
+
+    /// The current track is a server's title its source failed (download
+    /// cut, title refused): skipped with the source's message, as when it
+    /// fails to load. False when its file is fine, or not a server's.
+    fn skip_if_source_failed(&mut self) -> bool {
+        if self.external.is_some() || self.state.loading {
+            return false;
         }
-        self.handle_finished()
+        let Some(track) = self.current_track().filter(|t| t.remote.is_some()) else {
+            return false;
+        };
+        // The current track is already the resolver's: asking does not
+        // cancel anything.
+        match self.resolve(&track) {
+            Resolved::Failed(m) => {
+                let _ = self.skip_failed(m);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The output could not play the track `id` (the device cast to failed
+    /// or refused it). A server's title its source failed is skipped with the
+    /// source's message, as it would be here: true then, also when it was
+    /// skipped already. False: the output's own failure, nothing done.
+    pub fn output_failed(&mut self, id: &TrackId) -> bool {
+        if self.skipped.as_ref() == Some(id) {
+            return true;
+        }
+        if self.state.status == PlaybackStatus::Stopped
+            || self.state.current_track_id.as_ref() != Some(id)
+        {
+            return false;
+        }
+        self.skip_if_source_failed()
     }
 
     pub fn toggle_play_pause(&mut self) -> Result<(), DomainError> {
@@ -233,6 +280,7 @@ impl PlayerUseCase {
         self.before_external = None;
         self.failures = 0;
         self.resume_at = None;
+        self.skipped = None;
         self.state.loading = false;
         self.state.status = PlaybackStatus::Stopped;
         self.state.current_track_id = None;
@@ -445,7 +493,11 @@ impl PlayerUseCase {
                     self.state.position = Duration::ZERO;
                     return;
                 }
-                let _ = self.handle_finished();
+                // A server's title ended early by its download failing is
+                // skipped with the source's message.
+                if !self.skip_if_source_failed() {
+                    let _ = self.handle_finished();
+                }
             }
         }
     }
@@ -532,19 +584,29 @@ impl PlayerUseCase {
     /// The file of the current track, to hand to another output: a local
     /// track's path, a remote one's file once the resolver has it. None when
     /// stopped or still loading (a `tick` then starts it on the new output).
+    /// A remote track its source failed meanwhile is skipped with its
+    /// message: the file is then the next one's.
     pub fn current_file(&mut self) -> Option<PathBuf> {
-        if self.state.status == PlaybackStatus::Stopped || self.state.loading {
-            return None;
-        }
-        let track = self.current_track()?;
-        if track.remote.is_none() {
-            return Some(track.path);
-        }
-        // The current track is already the resolver's: asking does not
-        // cancel anything.
-        match self.resolve(&track) {
-            Resolved::Ready(path) => Some(path),
-            _ => None,
+        loop {
+            if self.state.status == PlaybackStatus::Stopped || self.state.loading {
+                return None;
+            }
+            let track = self.current_track()?;
+            if track.remote.is_none() {
+                return Some(track.path);
+            }
+            // The current track is already the resolver's: asking does not
+            // cancel anything.
+            match self.resolve(&track) {
+                Resolved::Ready(path) => return Some(path),
+                Resolved::Pending => return None,
+                // Skipping either stops, loads or plays another track.
+                Resolved::Failed(m) => {
+                    if self.skip_failed(m).is_err() {
+                        return None;
+                    }
+                }
+            }
         }
     }
 
@@ -588,7 +650,14 @@ impl PlayerUseCase {
                     self.resume_at = Some(position);
                     return Ok(());
                 }
-                Resolved::Failed(m) => return self.skip_failed(m),
+                Resolved::Failed(m) => {
+                    self.skip_failed(m)?;
+                    // The next track waits, paused, as this one would have.
+                    if paused && self.state.status == PlaybackStatus::Playing {
+                        self.toggle_play_pause()?;
+                    }
+                    return Ok(());
+                }
             }
         }
         if paused {

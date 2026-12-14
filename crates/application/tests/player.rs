@@ -26,6 +26,8 @@ struct FakeAudio {
     share: Mutex<Option<f64>>,
     /// `play` of this path fails, as a decoder on a file cut short would.
     broken: Mutex<Option<PathBuf>>,
+    /// `play`, `seek` and `pause`, in the order they came.
+    order: Mutex<Vec<&'static str>>,
 }
 
 impl AudioPort for FakeAudio {
@@ -37,6 +39,7 @@ impl AudioPort for FakeAudio {
         if self.broken.lock().unwrap().as_deref() == Some(path) {
             return Err(DomainError::Audio("flux interrompu".into()));
         }
+        self.order.lock().unwrap().push("play");
         self.played.lock().unwrap().push(path.to_path_buf());
         self.starts.lock().unwrap().push(start);
         *self.finished.lock().unwrap() = false;
@@ -44,6 +47,7 @@ impl AudioPort for FakeAudio {
         Ok(())
     }
     fn pause(&self) -> Result<(), DomainError> {
+        self.order.lock().unwrap().push("pause");
         *self.paused.lock().unwrap() = true;
         Ok(())
     }
@@ -54,6 +58,7 @@ impl AudioPort for FakeAudio {
         Ok(())
     }
     fn seek(&self, to: Duration) -> Result<(), DomainError> {
+        self.order.lock().unwrap().push("seek");
         self.seeks.lock().unwrap().push(to);
         Ok(())
     }
@@ -998,4 +1003,148 @@ fn resume_at_is_forgotten_when_another_track_becomes_current() {
     assert_eq!(played(&audio), [PathBuf::from("/cache/r1.mp3")]);
     assert!(audio.seeks.lock().unwrap().is_empty());
     assert_eq!(p.get_state().position, Duration::ZERO);
+}
+
+#[test]
+fn resume_here_paused_on_a_ready_remote_track_plays_seeks_then_pauses() {
+    let (mut p, audio, resolver, ids, _) = setup_mixed_repo(&[true]);
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.play_queue(ids, 0).unwrap();
+    audio.order.lock().unwrap().clear();
+    p.resume_here(Duration::from_secs(30), true).unwrap();
+    assert_eq!(*audio.order.lock().unwrap(), ["play", "seek", "pause"]);
+    assert_eq!(*audio.seeks.lock().unwrap(), [Duration::from_secs(30)]);
+    assert_eq!(p.get_state().position, Duration::from_secs(30));
+    assert!(!p.get_state().loading);
+    assert_eq!(p.get_state().status, PlaybackStatus::Paused);
+}
+
+#[test]
+fn resume_here_paused_on_a_failed_track_stays_paused() {
+    let failed = || Resolved::Failed("r0 : lecture impossible (réseau)".into());
+    // The next one is a file here: loaded, not playing aloud.
+    let (mut p, audio, resolver, ids, _) = setup_mixed_repo(&[true, false]);
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.play_queue(ids.clone(), 0).unwrap();
+    resolver.answer("r0", failed());
+    p.resume_here(Duration::from_secs(30), true).unwrap();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert_eq!(played(&audio).last(), Some(&PathBuf::from("/m/1.mp3")));
+    assert!(*audio.paused.lock().unwrap(), "the next one is paused");
+    assert_eq!(p.get_state().status, PlaybackStatus::Paused);
+    assert_eq!(
+        p.take_error().as_deref(),
+        Some("r0 : lecture impossible (réseau)")
+    );
+
+    // The next one is a server's title: it loads, paused.
+    let (mut p, audio, resolver, ids, _) = setup_mixed_repo(&[true, true]);
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.play_queue(ids.clone(), 0).unwrap();
+    resolver.answer("r0", failed());
+    p.resume_here(Duration::from_secs(30), true).unwrap();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert!(p.get_state().loading);
+    assert_eq!(p.get_state().status, PlaybackStatus::Paused);
+    resolver.answer("r1", Resolved::Ready(PathBuf::from("/cache/r1.mp3")));
+    p.tick();
+    assert_eq!(
+        played(&audio),
+        [PathBuf::from("/cache/r0.mp3")],
+        "paused: the tick does not start it"
+    );
+}
+
+// --- The source failing a track the output was playing ---
+
+#[test]
+fn current_file_settles_a_failed_download() {
+    let (mut p, audio, resolver, ids, _) = setup_mixed_repo(&[true, false]);
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.play_queue(ids.clone(), 0).unwrap();
+    resolver.answer(
+        "r0",
+        Resolved::Failed("r0 : lecture impossible (réseau)".into()),
+    );
+    // Skipped with its message: the file handed over is the next one's.
+    assert_eq!(p.current_file(), Some(PathBuf::from("/m/1.mp3")));
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert_eq!(played(&audio).last(), Some(&PathBuf::from("/m/1.mp3")));
+    assert_eq!(
+        p.take_error().as_deref(),
+        Some("r0 : lecture impossible (réseau)")
+    );
+
+    // Nothing after it: stopped, nothing to hand over.
+    let (mut p, _, resolver, ids, _) = setup_mixed_repo(&[true]);
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.play_queue(ids, 0).unwrap();
+    resolver.answer("r0", Resolved::Failed("r0 : écoute indisponible".into()));
+    assert_eq!(p.current_file(), None);
+    assert_eq!(p.get_state().status, PlaybackStatus::Stopped);
+    assert_eq!(p.take_error().as_deref(), Some("r0 : écoute indisponible"));
+}
+
+#[test]
+fn remote_track_ended_by_a_failed_download_is_skipped_with_its_message() {
+    let (mut p, audio, resolver, ids, _) = setup_mixed_repo(&[true, false]);
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.play_queue(ids.clone(), 0).unwrap();
+    // The output ends the track early: its download failed.
+    resolver.answer(
+        "r0",
+        Resolved::Failed("r0 : lecture impossible (réseau)".into()),
+    );
+    *audio.finished.lock().unwrap() = true;
+    p.tick();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert_eq!(
+        p.take_error().as_deref(),
+        Some("r0 : lecture impossible (réseau)")
+    );
+
+    // Downloaded whole: it simply ends, nothing to report.
+    let (mut p, audio, resolver, ids, _) = setup_mixed_repo(&[true, false]);
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.play_queue(ids.clone(), 0).unwrap();
+    *audio.finished.lock().unwrap() = true;
+    p.tick();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert_eq!(p.take_error(), None);
+}
+
+#[test]
+fn output_failure_of_a_remote_track_asks_its_source() {
+    // The source failed it: skipped with the source's message.
+    let (mut p, _, resolver, ids, _) = setup_mixed_repo(&[true, false]);
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.play_queue(ids.clone(), 0).unwrap();
+    resolver.answer(
+        "r0",
+        Resolved::Failed("r0 : lecture impossible (réseau)".into()),
+    );
+    assert!(p.output_failed(&ids[0]));
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert_eq!(
+        p.take_error().as_deref(),
+        Some("r0 : lecture impossible (réseau)")
+    );
+    // Asked again (skipped already): still the source's doing.
+    assert!(p.output_failed(&ids[0]));
+
+    // The file is whole: the output's own failure, nothing moves.
+    let (mut p, _, resolver, ids, _) = setup_mixed_repo(&[true, false]);
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.play_queue(ids.clone(), 0).unwrap();
+    assert!(!p.output_failed(&ids[0]));
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[0]));
+    assert_eq!(p.take_error(), None);
+
+    // A file here: never the source's.
+    let (mut p, _, resolver, ids, _) = setup_mixed_repo(&[false, false]);
+    p.play_queue(ids.clone(), 0).unwrap();
+    assert!(!p.output_failed(&ids[0]));
+    assert!(resolver.calls().is_empty());
 }
