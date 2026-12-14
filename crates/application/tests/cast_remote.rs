@@ -1182,3 +1182,34 @@ fn load_refused_without_refusals_or_transport_error_is_a_plain_error() {
     }
     assert!(events(&r).is_empty(), "transport errors are not refusals");
 }
+
+struct ShareOf;
+impl MediaPublisher for ShareOf {
+    fn publish(&self, _: &Path) -> Option<(String, Option<String>)> {
+        Some(("http://a/media/1".into(), None))
+    }
+    fn clear(&self) {}
+    fn received_share(&self, path: &Path) -> Option<f64> {
+        (path == Path::new("a.mp3")).then_some(0.25)
+    }
+}
+
+#[test]
+fn received_share_follows_the_published_file() {
+    let a = RemoteAudio::without_thread(
+        Arc::new(FakeClient::default()),
+        Arc::new(ShareOf),
+        Arc::new(FakeInfo),
+        Box::new(|_| {}),
+        Arc::new(Instant::now),
+    );
+    assert_eq!(a.received_share(), None);
+    a.play(Path::new("a.mp3"), Duration::ZERO).unwrap();
+    assert_eq!(a.received_share(), Some(0.25));
+    a.play(Path::new("b.mp3"), Duration::ZERO).unwrap();
+    assert_eq!(a.received_share(), None);
+    a.play(Path::new("a.mp3"), Duration::ZERO).unwrap();
+    assert_eq!(a.received_share(), Some(0.25));
+    a.stop().unwrap();
+    assert_eq!(a.received_share(), None);
+}

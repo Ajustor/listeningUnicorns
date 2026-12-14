@@ -49,6 +49,11 @@ pub trait MediaPublisher: Send + Sync {
     fn content_type(&self, path: &Path) -> Option<String> {
         Some(content_type_of(path).unwrap_or("audio/mpeg").into())
     }
+    /// Part de `path` déjà reçue (0 à 1) quand il est publié pendant son
+    /// téléchargement ; `None` : tout est là (ou inconnu).
+    fn received_share(&self, _path: &Path) -> Option<f64> {
+        None
+    }
 }
 
 /// Informations à afficher sur le morceau.
@@ -124,6 +129,8 @@ struct State {
     /// Suivant annoncé juste avant un `play` : gardé pour lui. Une LOAD
     /// l'emporte ; un `play` adopté le transmet.
     held_next: Option<PendingNext>,
+    /// Chemin du morceau en cours (dernier `play` accepté) ; `None` après un arrêt.
+    current: Option<PathBuf>,
 }
 
 /// Un suivant en attente d'envoi : `media` (`None` : plus de suivant),
@@ -238,6 +245,7 @@ impl RemoteAudio {
                 loads: 0,
                 pending_next: None,
                 held_next: None,
+                current: None,
             }),
             stop_flag: AtomicBool::new(false),
             refusals: AtomicBool::new(false),
@@ -442,6 +450,7 @@ impl RemoteAudio {
     /// Arrête le fil d'interrogation. Idempotent.
     pub fn shutdown(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        self.lock().current = None;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -711,6 +720,7 @@ impl AudioPort for RemoteAudio {
         if self.adopt(path) {
             let kick = {
                 let mut s = self.lock();
+                s.current = Some(path.to_path_buf());
                 match s.held_next.take() {
                     Some(h) if h.loads == s.loads && !s.dead => {
                         s.pending_next = Some(h);
@@ -749,6 +759,7 @@ impl AudioPort for RemoteAudio {
             s.loads += 1;
             s.pending_next = None;
             s.held_next = None;
+            s.current = Some(path.to_path_buf());
         }
         let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
         {
@@ -843,6 +854,7 @@ impl AudioPort for RemoteAudio {
         s.loads += 1;
         s.pending_next = None;
         s.held_next = None;
+        s.current = None;
         s.state = CastState::Stopped;
         s.position_ms = 0;
         s.last_url = None;
@@ -886,6 +898,11 @@ impl AudioPort for RemoteAudio {
     fn is_finished(&self) -> bool {
         let s = self.lock();
         !s.dead && s.state == CastState::Ended
+    }
+
+    fn received_share(&self) -> Option<f64> {
+        let path = self.lock().current.clone()?;
+        self.publisher.received_share(&path)
     }
 
     fn set_next(&self, next: Option<&Path>) {
