@@ -5,7 +5,7 @@ use domain::entities::player_state::RepeatMode;
 use rune::{Color, Cx, Drag, El, Phase, Transition, Tx, col, el, icon, row, text};
 
 use super::theme::{BOUNCY, Palette, SMOOTH, SNAPPY, font};
-use super::widgets::{artwork, icon_button, play_button, slider};
+use super::widgets::{icon_button, play_button, slider, track_art};
 use crate::icons;
 use crate::state::{App, fmt_time};
 
@@ -162,13 +162,13 @@ fn volume(s: &App, cx: &mut Cx<App>, p: &Palette, key: &str) -> El {
 
 /// Desktop: the bar along the bottom of the window.
 pub fn bar(s: &App, cx: &mut Cx<App>, p: &Palette) -> El {
-    let cur = s.current();
+    let cur = s.now_track();
     let seek_w = cx
         .layout_size("bar/seek-wrap")
         .map(|[w, _]| w)
         .unwrap_or(400.0);
     let (title, artist) = match (cur, &s.player.external) {
-        (Some(t), _) => (s.tracks[t].title.clone(), s.tracks[t].artist.clone()),
+        (Some(t), _) => (t.title.clone(), t.artist.clone()),
         (None, Some((title, artist))) => (title.clone(), artist.clone()),
         (None, None) => (
             "Rien en lecture".to_string(),
@@ -189,14 +189,7 @@ pub fn bar(s: &App, cx: &mut Cx<App>, p: &Palette) -> El {
         .role("button")
         .label("Ouvrir le lecteur")
         .on_press(|s: &mut App| s.now_playing = cur_some(s))
-        .child(artwork(
-            s,
-            "bar/art",
-            cur.map(|t| s.album_of[t]),
-            Some(56.0),
-            10.0,
-            p,
-        ))
+        .child(track_art(s, "bar/art", cur, Some(56.0), 10.0, p))
         .child(
             col()
                 .shrink()
@@ -276,10 +269,9 @@ fn cur_some(s: &App) -> bool {
 
 /// Mobile: floating card above the tab bar. Tap to expand, swipe up too.
 pub fn mini(s: &App, cx: &mut Cx<App>, p: &Palette) -> El {
-    let Some(t) = s.current() else {
+    let Some(tr) = s.now_track() else {
         return el().key("mini-none");
     };
-    let tr = &s.tracks[t];
     let w = cx.layout_size("mini").map(|[w, _]| w).unwrap_or(340.0);
     let prog = progress(s);
     row()
@@ -306,14 +298,7 @@ pub fn mini(s: &App, cx: &mut Cx<App>, p: &Palette) -> El {
                 s.now_playing = true;
             }
         })
-        .child(artwork(
-            s,
-            "mini/art",
-            Some(s.album_of[t]),
-            Some(48.0),
-            10.0,
-            p,
-        ))
+        .child(track_art(s, "mini/art", Some(tr), Some(48.0), 10.0, p))
         .child(
             col()
                 .grow(1.0)
@@ -379,14 +364,11 @@ pub fn mini(s: &App, cx: &mut Cx<App>, p: &Palette) -> El {
 /// Full-screen player that slides up over everything.
 pub fn now_playing(s: &App, cx: &mut Cx<App>, p: &Palette, w: f32, h: f32, safe: [f32; 4]) -> El {
     let [top, right, bottom, left] = safe;
-    let cur = s.current();
+    let cur = s.now_track();
+    let cur_key = cur.map(|t| t.id.to_string()).unwrap_or_default();
     let wide = w >= 820.0;
     let (title, artist, album) = match cur {
-        Some(t) => (
-            s.tracks[t].title.clone(),
-            s.tracks[t].artist.clone(),
-            s.tracks[t].album.clone(),
-        ),
+        Some(t) => (t.title.clone(), t.artist.clone(), t.album.clone()),
         None => ("Rien en lecture".into(), String::new(), String::new()),
     };
     let seek_w = cx
@@ -409,22 +391,15 @@ pub fn now_playing(s: &App, cx: &mut Cx<App>, p: &Palette, w: f32, h: f32, safe:
         .shadow(24.0, 60.0, Color::BLACK.alpha(0.55))
         .radius(22.0)
         .child(
-            artwork(
-                s,
-                "np/art",
-                cur.map(|t| s.album_of[t]),
-                Some(art_size),
-                22.0,
-                p,
-            )
-            // Changing track swaps the key: the new artwork slides in.
-            .key(format!("np/art-{}", cur.unwrap_or(usize::MAX)))
-            .transition(Transition::opacity().combined(Transition::scale(0.92)))
-            .transition_motion(SMOOTH, SNAPPY),
+            track_art(s, "np/art", cur, Some(art_size), 22.0, p)
+                // Changing track swaps the key: the new artwork slides in.
+                .key(format!("np/art-{cur_key}"))
+                .transition(Transition::opacity().combined(Transition::scale(0.92)))
+                .transition_motion(SMOOTH, SNAPPY),
         );
 
     let titles = col()
-        .key(format!("np/titles-{}", cur.unwrap_or(usize::MAX)))
+        .key(format!("np/titles-{cur_key}"))
         .w_full()
         .gap(4.0)
         .transition(Transition::opacity().combined(Transition::offset(0.0, 10.0)))
@@ -583,7 +558,7 @@ pub fn now_playing(s: &App, cx: &mut Cx<App>, p: &Palette, w: f32, h: f32, safe:
 }
 
 fn queue_panel(s: &App, p: &Palette) -> El {
-    let next = s.up_next();
+    let next = s.up_next_tracks();
     let mut list = col().key("queue-list").w_full().gap(2.0);
     if next.is_empty() {
         list = list.child(
@@ -593,8 +568,7 @@ fn queue_panel(s: &App, p: &Palette) -> El {
                 .py(12.0),
         );
     }
-    for (n, t) in next.into_iter().enumerate() {
-        let tr = &s.tracks[t];
+    for (n, tr) in next.into_iter().enumerate() {
         let offset = n + 1;
         list = list.child(
             row()
@@ -615,10 +589,10 @@ fn queue_panel(s: &App, p: &Palette) -> El {
                         s.next();
                     }
                 })
-                .child(artwork(
+                .child(track_art(
                     s,
-                    format!("q-art-{t}"),
-                    Some(s.album_of[t]),
+                    format!("q-art-{}", tr.id),
+                    Some(tr),
                     Some(38.0),
                     6.0,
                     p,

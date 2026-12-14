@@ -1044,18 +1044,21 @@ pub struct App {
     catalog_store: Option<CatalogStore>,
     /// The albums added to the library from each discovery source.
     pub saved_albums: HashMap<SourceId, Vec<RemoteAlbum>>,
+    /// Titles handed to the player that the library does not show (an album
+    /// explored, or taken out of the library while it plays).
+    explored: HashMap<TrackId, Track>,
     /// Where the added albums are saved (none without a configuration folder).
     saved_store: Option<SavedAlbumsStore>,
     /// Sources whose catalog is being synced.
     pub syncing: HashSet<SourceId>,
     /// Syncs asked for with « Actualiser »: their failure is told.
-    manual_sync: HashSet<SourceId>,
+    pub(crate) manual_sync: HashSet<SourceId>,
     /// Sources whose saved albums changed during a sync: its result is stale.
     resync: HashSet<SourceId>,
     /// When each source's last sync started.
     sync_started: HashMap<SourceId, std::time::Instant>,
     /// The saved catalogs are still being read (launch syncs wait for them).
-    catalogs_loading: bool,
+    pub(crate) catalogs_loading: bool,
     /// The last sync reached its server (false: titles of servers cannot play).
     pub online: bool,
     pub library_filter: LibraryFilter,
@@ -1192,6 +1195,7 @@ impl App {
             syncing: HashSet::new(),
             manual_sync: HashSet::new(),
             resync: HashSet::new(),
+            explored: HashMap::new(),
             sync_started: HashMap::new(),
             catalogs_loading: false,
             online: true,
@@ -1327,6 +1331,38 @@ impl App {
             .collect()
     }
 
+    /// The playing title: the library's, else one explored.
+    pub fn now_track(&self) -> Option<&Track> {
+        let id = self.player.current.as_ref()?;
+        match self.by_id.get(id) {
+            Some(&i) => self.tracks.get(i),
+            None => self.explored.get(id),
+        }
+    }
+
+    /// The titles after the playing one, library or not.
+    pub fn up_next_tracks(&self) -> Vec<&Track> {
+        let Some(i) = self.player.queue_index else {
+            return Vec::new();
+        };
+        self.player
+            .queue
+            .iter()
+            .skip(i + 1)
+            .filter_map(|id| match self.by_id.get(id) {
+                Some(&t) => self.tracks.get(t),
+                None => self.explored.get(id),
+            })
+            .take(30)
+            .collect()
+    }
+
+    /// The server cover of a title the library does not show.
+    pub fn explored_cover(&self, id: &TrackId) -> Option<(SourceId, String)> {
+        let covers = services().remote_covers.read().unwrap_or_else(|e| e.into_inner());
+        covers.get(id).cloned()
+    }
+
     pub fn shown_position(&self) -> f64 {
         self.scrub.unwrap_or(self.player.position)
     }
@@ -1335,8 +1371,8 @@ impl App {
         if self.player.duration > 0.0 {
             return self.player.duration;
         }
-        self.current()
-            .and_then(|i| self.tracks[i].duration)
+        self.now_track()
+            .and_then(|t| t.duration)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0)
     }
@@ -2465,6 +2501,11 @@ impl App {
                 }
             }
         } else {
+            // What the player still holds of it stays shown (see `explored`).
+            for t in catalog.tracks.iter().filter(|t| t.album_id.as_deref() == Some(item.as_str())) {
+                let track = catalog::to_track(t);
+                self.explored.insert(track.id.clone(), track);
+            }
             catalog.tracks.retain(|t| t.album_id.as_deref() != Some(item.as_str()));
         }
         // The copy on the device is written off the UI thread.
@@ -2486,8 +2527,23 @@ impl App {
         });
     }
 
+    /// Forgets the explored titles the player no longer holds.
+    fn prune_explored(&mut self) {
+        if self.explored.is_empty() {
+            return;
+        }
+        let p = services().player.lock().unwrap_or_else(|e| e.into_inner());
+        let held: HashSet<&TrackId> = p
+            .queue()
+            .tracks()
+            .iter()
+            .chain(p.get_state().current_track_id.as_ref())
+            .collect();
+        self.explored.retain(|id, _| held.contains(id));
+    }
+
     /// Lets the player find titles of a page that are not in the library.
-    fn publish_played(&self, tracks: &[RemoteTrack]) -> Vec<TrackId> {
+    fn publish_played(&mut self, tracks: &[RemoteTrack]) -> Vec<TrackId> {
         let mut map = services().remote_tracks.write().unwrap_or_else(|e| e.into_inner());
         let mut covers = services().remote_covers.write().unwrap_or_else(|e| e.into_inner());
         tracks
@@ -2500,6 +2556,7 @@ impl App {
                         .entry(id.clone())
                         .or_insert_with(|| (t.r#ref.source.clone(), c.clone()));
                 }
+                self.explored.insert(id.clone(), track.clone());
                 map.entry(id.clone()).or_insert(track);
                 id
             })
@@ -2617,9 +2674,17 @@ impl App {
         // The saved albums changed meanwhile: this answer is stale.
         if self.resync.remove(&id) {
             if self.streams_from(&id) {
+                // The new sync inherits the « Actualiser » (its failure is told).
                 self.sync_catalog(&id);
-            } else if let Some(store) = &self.catalog_store {
-                store.remove(&id);
+                if !self.syncing.contains(&id) {
+                    // It returned early: nothing is left to tell about.
+                    self.manual_sync.remove(&id);
+                }
+            } else {
+                self.manual_sync.remove(&id);
+                if let Some(store) = &self.catalog_store {
+                    store.remove(&id);
+                }
             }
             return;
         }
@@ -2727,7 +2792,7 @@ impl App {
 
     /// Rebuilds the library from its own local tracks, with the catalogs as
     /// they now are (no rescan).
-    fn rebuild_library(&mut self) {
+    pub(crate) fn rebuild_library(&mut self) {
         let local: Vec<Track> = self.tracks.iter().filter(|t| t.remote.is_none()).cloned().collect();
         self.set_library(local);
     }
@@ -3765,6 +3830,7 @@ impl App {
             .collect();
         album_artist.extend(remote_artist);
         self.publish_remote_tracks(&remote);
+        self.prune_explored();
         tracks.extend(remote);
         self.tracks = tracks;
         self.haystack = self
@@ -3982,6 +4048,11 @@ impl App {
     fn request_current_cover(&mut self) {
         if let Some(t) = self.current() {
             self.request_cover(self.album_of[t]);
+        } else if let Some(id) = self.player.current.clone()
+            && self.explored.contains_key(&id)
+            && let Some((source, cover)) = self.explored_cover(&id)
+        {
+            self.request_remote_cover(source, cover);
         }
     }
 }

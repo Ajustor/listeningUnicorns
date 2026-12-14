@@ -74,6 +74,35 @@ pub fn artwork(
     artwork_image(key, album, album.and_then(|a| s.cover(a)), size, radius, p)
 }
 
+/// The artwork of a track: its album's when the library shows it, else the
+/// server's cover (a title explored but not added).
+pub fn track_art(
+    s: &App,
+    key: impl Into<String>,
+    track: Option<&domain::entities::track::Track>,
+    size: Option<f32>,
+    radius: f32,
+    p: &Palette,
+) -> El {
+    let key = key.into();
+    let Some(t) = track else {
+        return artwork(s, key, None, size, radius, p);
+    };
+    if let Some(&i) = s.by_id.get(&t.id) {
+        return artwork(s, key, s.album_of.get(i).copied(), size, radius, p);
+    }
+    let cover = s.explored_cover(&t.id);
+    let image = cover.as_ref().and_then(|(src, c)| s.remote_cover(src, c));
+    artwork_image(
+        key,
+        cover.as_ref().map(|(_, c)| c.len()),
+        image,
+        size,
+        radius,
+        p,
+    )
+}
+
 /// [`artwork`] for an image that is already at hand (or not yet): `seed`
 /// picks the placeholder's hue.
 pub fn artwork_image(

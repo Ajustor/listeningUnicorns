@@ -3444,6 +3444,54 @@ mod remote {
     }
 
     #[test]
+    fn explored_album_is_shown_as_playing() {
+        let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
+        s.play_remote(&album_tracks_of(&id, "al1"), 0);
+        // (The fake has no audio: the player may already have moved on.)
+        let at = s.player.queue_index.unwrap();
+        let now = s.now_track().expect("the playing title resolves");
+        assert_eq!(Some(&now.id), s.player.current.as_ref());
+        assert!(["Premier", "Second"].contains(&now.title.as_str()));
+        assert_eq!(s.up_next_tracks().len(), s.player.queue.len() - at - 1);
+        assert!(s.current().is_none());
+        // The library rebuilds: the player still holds them.
+        s.rebuild_library();
+        assert!(s.now_track().is_some());
+    }
+
+    #[test]
+    fn removed_album_keeps_playing_shown() {
+        let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
+        let album = disc_album(&id, "al1");
+        let tracks = album_tracks_of(&id, "al1");
+        s.toggle_saved_album(id.clone(), album.clone(), &tracks);
+        s.play_remote(&tracks, 0);
+        assert!(s.current().is_some());
+        s.toggle_saved_album(id.clone(), album, &tracks);
+        assert!(s.current().is_none());
+        let at = s.player.queue_index.unwrap();
+        assert!(s.now_track().is_some());
+        assert_eq!(s.up_next_tracks().len(), s.player.queue.len() - at - 1);
+    }
+
+    #[test]
+    fn manual_sync_does_not_linger_after_stale_result() {
+        let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
+        s.manual_sync.insert(id.clone());
+        s.sync_catalog(&id);
+        s.catalogs_loading = true;
+        let album = disc_album(&id, "al1");
+        s.toggle_saved_album(id.clone(), album, &album_tracks_of(&id, "al1"));
+        // The re-sync waits for the launch reads: no entry is left behind.
+        for _ in 0..50 {
+            s.drain();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!s.syncing.contains(&id));
+        assert!(!s.manual_sync.contains(&id));
+    }
+
+    #[test]
     fn play_remote_offline_toasts() {
         let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
         s.play_remote(&album_tracks_of(&id, "al1"), 0);

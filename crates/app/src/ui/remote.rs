@@ -197,11 +197,7 @@ fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
         page = page
             .child(section_title(
                 "remote/albums-title",
-                if discovery && !searching {
-                    "Populaires"
-                } else {
-                    "Albums"
-                },
+                if discovery && !searching { "Populaires" } else { "Albums" },
                 p,
                 pad,
             ))
