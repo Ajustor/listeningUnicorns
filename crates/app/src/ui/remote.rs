@@ -523,8 +523,10 @@ fn album_page(s: &App, id: &SourceId, album: &RemoteRef, p: &Palette, pad: f32, 
                 move |s: &mut App| s.enqueue_remote(&queue),
             ));
     }
+    // (Absent while the saved albums are still being read at launch.)
     if let Some(first) = first
         && s.is_discovery(id)
+        && !s.catalogs_loading
     {
         let saved = s.is_saved_album(id, album);
         let (src, tracks) = (id.clone(), tracks.clone());

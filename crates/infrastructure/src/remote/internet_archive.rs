@@ -139,7 +139,7 @@ impl ArchiveClient {
             "{}/download/{}/{}",
             self.base,
             encode(id),
-            encode(file)
+            encode_path(file)
         ));
         if from > 0 {
             req = req.set("Range", &format!("bytes={from}-"));
@@ -341,6 +341,11 @@ fn encode(s: &str) -> String {
     out
 }
 
+/// Encodage d'un chemin : chaque segment séparément, les `/` sont conservés.
+fn encode_path(s: &str) -> String {
+    s.split('/').map(encode).collect::<Vec<_>>().join("/")
+}
+
 fn total_from_range(value: &str) -> Option<u64> {
     value.rsplit_once('/')?.1.trim().parse().ok()
 }
@@ -380,11 +385,16 @@ impl MusicSourcePort for ArchiveClient {
                         .is_some_and(|fm| AUDIO_FORMATS.contains(&fm.as_str()))
             })
             .map(|f| {
-                let served = meta
-                    .files
-                    .iter()
-                    .find(|d| is_mp3_of(d, &f.name))
-                    .unwrap_or(f);
+                // Le fichier que `download()` récupérera : l'original, sauf
+                // format « mp3 » avec un dérivé disponible.
+                let served = if self.format == "mp3" {
+                    meta.files
+                        .iter()
+                        .find(|d| is_mp3_of(d, &f.name))
+                        .unwrap_or(f)
+                } else {
+                    f
+                };
                 let number = f.track.first().and_then(|t| parse_number(&t));
                 let track = RemoteTrack {
                     r#ref: RemoteRef {
@@ -714,6 +724,34 @@ mod tests {
     }
 
     #[test]
+    fn subfolder_file_names_keep_slashes() {
+        let fake = Fake::start();
+        fake.route("GET", "/metadata/id1", |_| {
+            Reply::json(
+                r#"{"metadata":{},"files":[{"name":"disc 1/01.flac","format":"Flac","source":"original"}]}"#,
+            )
+        });
+        fake.route("GET", "/download/id1/disc%201/01.flac", |_| {
+            Reply::bytes("audio/flac", b"x".to_vec())
+        });
+        let c = client(&fake, None);
+        let s = c.open_stream(&rref(&c, "id1/disc 1/01.flac"), 0).unwrap();
+        assert_eq!(s.ext, "flac");
+    }
+
+    #[test]
+    fn suffix_follows_the_file_download_fetches() {
+        let fake = Fake::start();
+        fake.route("GET", "/metadata/id1", |_| Reply::json(MP3_META));
+        let c = client(&fake, None);
+        let t = c.album_tracks(&rref(&c, "id1")).unwrap();
+        assert_eq!(t[0].suffix, "flac");
+        let c = client(&fake, Some("mp3"));
+        let t = c.album_tracks(&rref(&c, "id1")).unwrap();
+        assert_eq!(t[0].suffix, "mp3");
+    }
+
+    #[test]
     fn artist_albums_search_by_creator() {
         let fake = Fake::start();
         fake.route("GET", "/advancedsearch.php", |_| docs("[]"));
@@ -750,9 +788,14 @@ mod tests {
                 {"name":"t.mp3","format":"VBR MP3","source":"derivative","original":"t.flac","size":"123"}]}"#,
             )
         });
+        // The default format downloads the original.
         let c = client(&fake, None);
         let t = c.album_tracks(&rref(&c, "id1")).unwrap();
         assert_eq!(t.len(), 1);
+        assert_eq!(t[0].suffix, "flac");
+        assert_eq!(t[0].size, Some(900));
+        let c = client(&fake, Some("mp3"));
+        let t = c.album_tracks(&rref(&c, "id1")).unwrap();
         assert_eq!(t[0].suffix, "mp3");
         assert_eq!(t[0].size, Some(123));
     }

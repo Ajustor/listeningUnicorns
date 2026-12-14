@@ -3397,9 +3397,13 @@ mod remote {
     #[test]
     fn discovery_sync_reads_saved_albums() {
         let (mut s, fake, id) = discovery_setup(SourceKind::Jamendo);
-        // Nothing added: no request, an empty catalog.
-        synced(&mut s, &id);
+        // Nothing added: no request, no thread, an empty catalog.
+        s.online = false;
+        s.sync_catalog(&id);
+        assert!(!s.syncing.contains(&id));
         assert!(s.catalogs[&id].tracks.is_empty());
+        // No network was used: `online` is left as it was.
+        assert!(!s.online);
         assert_eq!(fake.albums_asked.load(SeqCst), 0);
         s.saved_albums.insert(id.clone(), vec![disc_album(&id, "al1")]);
         synced(&mut s, &id);
@@ -3477,11 +3481,13 @@ mod remote {
     #[test]
     fn manual_sync_does_not_linger_after_stale_result() {
         let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
+        s.saved_albums.insert(id.clone(), vec![disc_album(&id, "al2")]);
         s.manual_sync.insert(id.clone());
         s.sync_catalog(&id);
-        s.catalogs_loading = true;
+        assert!(s.syncing.contains(&id));
         let album = disc_album(&id, "al1");
         s.toggle_saved_album(id.clone(), album, &album_tracks_of(&id, "al1"));
+        s.catalogs_loading = true;
         // The re-sync waits for the launch reads: no entry is left behind.
         for _ in 0..50 {
             s.drain();
@@ -3529,6 +3535,28 @@ mod remote {
     }
 
     #[test]
+    fn toggle_waits_for_saved_albums_to_load() {
+        let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
+        let dir = s.config_dir.clone().unwrap();
+        s.catalogs_loading = true;
+        s.toggle_saved_album(id.clone(), disc_album(&id, "al1"), &album_tracks_of(&id, "al1"));
+        assert!(s.saved_albums.is_empty());
+        assert!(!s.catalogs.contains_key(&id));
+        let store = infrastructure::persistence::saved_albums_store::SavedAlbumsStore::new(dir);
+        assert!(store.load(&id).is_empty());
+        assert_eq!(s.toasts.last().unwrap().text, "Bibliothèque en cours de chargement");
+    }
+
+    #[test]
+    fn remote_page_load_brings_back_online() {
+        let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
+        s.online = false;
+        s.go(View::Remote(id));
+        wait_for(&mut s, |s| !s.remote.loading);
+        assert!(s.online);
+    }
+
+    #[test]
     fn saved_album_survives_restart() {
         let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
         let dir = s.config_dir.clone().unwrap();
@@ -3551,16 +3579,23 @@ mod remote {
     #[test]
     fn add_during_sync_is_not_overwritten_by_it() {
         let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
-        // The sync starts with no saved album; its result waits in the channel.
+        // The sync starts from one saved album; its result waits in the channel.
+        s.saved_albums.insert(id.clone(), vec![disc_album(&id, "al0")]);
         s.sync_catalog(&id);
         assert!(s.syncing.contains(&id));
         let album = disc_album(&id, "al1");
         s.toggle_saved_album(id.clone(), album.clone(), &album_tracks_of(&id, "al1"));
-        // The stale (empty) result arrives: dropped, and a new sync follows.
+        // The stale result arrives: dropped, and a new sync follows.
         wait_for(&mut s, |s| !s.syncing.contains(&id));
         assert!(s.is_saved_album(&id, &album.r#ref));
-        assert_eq!(s.catalogs[&id].tracks.len(), 2);
-        assert_eq!(album_titles(&s, "Aurore"), ["Premier", "Second"]);
+        let of_al1 = |s: &App| {
+            s.catalogs[&id]
+                .tracks
+                .iter()
+                .filter(|t| t.album_id.as_deref() == Some("al1"))
+                .count()
+        };
+        assert_eq!(of_al1(&s), 2);
     }
 
     #[test]

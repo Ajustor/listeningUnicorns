@@ -99,7 +99,7 @@ pub fn saved_catalog(
     let mut out: Vec<RemoteTrack> = Vec::new();
     for album in saved {
         match client.album_tracks(&album.r#ref) {
-            Ok(tracks) => {
+            Ok(tracks) if !tracks.is_empty() => {
                 for mut t in tracks {
                     if t.album_id.is_none() {
                         t.album_id = Some(album.r#ref.item.clone());
@@ -107,7 +107,8 @@ pub fn saved_catalog(
                     out.push(t);
                 }
             }
-            Err(SourceError::NotFound) => {
+            // Un album vide équivaut à un album disparu (Jamendo répond `results: []`).
+            Ok(_) | Err(SourceError::NotFound) => {
                 out.extend(
                     previous
                         .iter()
@@ -239,6 +240,16 @@ mod tests {
         .unwrap();
         let ids: Vec<_> = out.iter().map(|t| t.r#ref.item.as_str()).collect();
         assert_eq!(ids, ["t1", "old2", "old3"]);
+    }
+
+    #[test]
+    fn saved_catalog_keeps_album_answered_empty() {
+        let s = SourceId::new();
+        let fake = Fake(HashMap::from([("2".into(), Ok(vec![]))]));
+        let previous = vec![track(&s, "old2", Some("2"))];
+        let out = saved_catalog(&fake, &[album(&s, "2")], &previous, &mut |_| {}).unwrap();
+        let ids: Vec<_> = out.iter().map(|t| t.r#ref.item.as_str()).collect();
+        assert_eq!(ids, ["old2"]);
     }
 
     #[test]

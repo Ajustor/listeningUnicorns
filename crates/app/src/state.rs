@@ -2170,12 +2170,6 @@ impl App {
         }
         let secret = secret.unwrap_or_default();
         let id = source.id.clone();
-        let format_changed = self
-            .sources
-            .sources()
-            .iter()
-            .find(|s| s.id == id)
-            .is_some_and(|old| old.format != source.format);
         let stored = if editing {
             self.sources.update(source, (!keep).then_some(secret.as_str()))
         } else {
@@ -2184,10 +2178,8 @@ impl App {
         let ok = stored.is_ok();
         self.stored(stored);
         if ok {
-            if format_changed {
-                // The cached files are in the old format.
-                services().stream_cache.forget_source(&id);
-            }
+            // Jamendo and Internet Archive stream whatever the download format:
+            // a format change leaves the stream cache (and the playing stream) alone.
             self.connect_source(&id);
             self.sync_catalog(&id);
         }
@@ -2471,6 +2463,11 @@ impl App {
         if !self.is_discovery(&source) {
             return;
         }
+        // The saved albums are not read yet: writing now would erase them.
+        if self.catalogs_loading {
+            self.toast("Bibliothèque en cours de chargement");
+            return;
+        }
         let item = album.r#ref.item.clone();
         let list = self.saved_albums.entry(source.clone()).or_default();
         let added = match list.iter().position(|a| a.r#ref == album.r#ref) {
@@ -2619,6 +2616,24 @@ impl App {
         }
         // The saved albums are not read yet: an empty list would wipe the catalog.
         if self.catalogs_loading && self.is_discovery(id) {
+            return;
+        }
+        // A discovery source with no saved album has nothing to ask: no request,
+        // so `online` says nothing new.
+        if self.is_discovery(id) && self.saved_albums.get(id).is_none_or(Vec::is_empty) {
+            self.manual_sync.remove(id);
+            let catalog = Catalog {
+                synced_at: unix_now(),
+                tracks: Vec::new(),
+            };
+            if let Some(store) = self.catalog_store.clone() {
+                let (id, copy) = (id.clone(), catalog.clone());
+                std::thread::spawn(move || {
+                    let _ = store.save(&id, &copy);
+                });
+            }
+            self.catalogs.insert(id.clone(), catalog);
+            self.rebuild_library();
             return;
         }
         let Some(client) = self.client(id) else {
@@ -2902,8 +2917,13 @@ impl App {
                 self.remote.albums = r.albums;
                 self.remote.tracks = r.tracks;
             }
-            Err(e) => self.remote.error = Some(format!("Chargement impossible : {e}")),
+            Err(e) => {
+                self.remote.error = Some(format!("Chargement impossible : {e}"));
+                return;
+            }
         }
+        // The server answered: titles can be played and queued again.
+        self.online = true;
     }
 
     /// Searches the server with the page's search box (Entrée).

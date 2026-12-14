@@ -103,7 +103,7 @@ impl JamendoClient {
             .send(req)?
             .into_string()
             .map_err(|_| SourceError::Server("réponse illisible".into()))?;
-        parse_results(&text)
+        parse_results(&text, &self.client_id)
     }
 
     /// Titre d'après son id, avec les adresses de flux et de téléchargement.
@@ -130,7 +130,7 @@ impl JamendoClient {
         Ok(self
             .api_call::<TrackItem>("tracks", &all)?
             .into_iter()
-            .map(|t| to_track(&self.source, t))
+            .map(|t| to_track(&self.source, &self.format, t))
             .collect())
     }
 
@@ -190,17 +190,29 @@ struct Envelope<T> {
     results: Vec<T>,
 }
 
-fn parse_results<T: for<'de> Deserialize<'de>>(json: &str) -> Result<Vec<T>, SourceError> {
+fn parse_results<T: for<'de> Deserialize<'de>>(
+    json: &str,
+    client_id: &str,
+) -> Result<Vec<T>, SourceError> {
     let env: Envelope<T> =
         serde_json::from_str(json).map_err(|_| SourceError::Server("réponse invalide".into()))?;
     if env.headers.status == "failed" {
         return Err(if env.headers.code.and_then(|c| c.number()) == Some(5) {
             SourceError::Plain(REFUSED.into())
         } else {
-            SourceError::Server(env.headers.error_message)
+            SourceError::Server(redact(&env.headers.error_message, client_id))
         });
     }
     Ok(env.results)
+}
+
+/// Ôte l'identifiant client d'un message du serveur.
+fn redact(message: &str, client_id: &str) -> String {
+    if client_id.is_empty() {
+        message.to_string()
+    } else {
+        message.replace(client_id, "…")
+    }
 }
 
 #[derive(Deserialize)]
@@ -271,7 +283,7 @@ fn to_album(source: &SourceId, a: AlbumItem) -> RemoteAlbum {
     }
 }
 
-fn to_track(source: &SourceId, t: TrackItem) -> RemoteTrack {
+fn to_track(source: &SourceId, format: &str, t: TrackItem) -> RemoteTrack {
     let album_id = t.album_id.map(|a| a.text()).filter(|a| !a.is_empty());
     RemoteTrack {
         r#ref: RemoteRef {
@@ -284,7 +296,7 @@ fn to_track(source: &SourceId, t: TrackItem) -> RemoteTrack {
         track_number: t.position.and_then(|p| p.number()).map(|p| p as u32),
         duration: t.duration.and_then(|d| d.number()).map(Duration::from_secs),
         size: None,
-        suffix: "mp3".into(),
+        suffix: format_ext(format).into(),
         cover: album_id.clone(),
         album_id,
     }
@@ -486,6 +498,30 @@ mod tests {
         assert_eq!(t.duration, Some(Duration::from_secs(215)));
         assert_eq!(t.suffix, "mp3");
         assert_eq!(t.cover.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn flac_format_gives_flac_suffix() {
+        let fake = Fake::start();
+        fake.route("GET", "/tracks/", |_| {
+            ok(r#"[{"id":"77","name":"T","album_id":"1","audiodownload_allowed":true}]"#)
+        });
+        let c = client(&fake, Some("flac"));
+        let t = &c.album_tracks(&rref(&c, "1")).unwrap()[0];
+        assert_eq!(t.suffix, "flac");
+    }
+
+    #[test]
+    fn failed_status_message_never_holds_client_id() {
+        let fake = Fake::start();
+        fake.route("GET", "/albums/", |_| {
+            Reply::json(format!(
+                r#"{{"headers":{{"status":"failed","code":7,"error_message":"bad {ID} here"}},"results":[]}}"#
+            ))
+        });
+        let err = client(&fake, None).ping().unwrap_err();
+        assert!(!err.to_string().contains(ID), "{err}");
+        assert!(!format!("{err:?}").contains(ID));
     }
 
     #[test]
