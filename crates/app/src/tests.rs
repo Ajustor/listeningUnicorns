@@ -3254,6 +3254,169 @@ mod remote {
         (s, fake, id)
     }
 
+    /// A Jamendo-like source: featured albums and, per album, its titles.
+    struct DiscoveryFake {
+        id: SourceId,
+        artists_asked: AtomicBool,
+        albums_asked: AtomicUsize,
+    }
+
+    impl MusicSourcePort for DiscoveryFake {
+        fn ping(&self) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn artists(&self) -> Result<Vec<RemoteArtist>, SourceError> {
+            self.artists_asked.store(true, SeqCst);
+            Ok(Vec::new())
+        }
+
+        fn artist_albums(&self, _: &RemoteRef) -> Result<Vec<RemoteAlbum>, SourceError> {
+            Ok(Vec::new())
+        }
+
+        fn album_tracks(&self, album: &RemoteRef) -> Result<Vec<RemoteTrack>, SourceError> {
+            self.albums_asked.fetch_add(1, SeqCst);
+            Ok(vec![
+                bc_track(&self.id, &album.item, 1, "Premier", "Aurore"),
+                bc_track(&self.id, &album.item, 2, "Second", "Aurore"),
+            ])
+        }
+
+        fn search(&self, _: &str) -> Result<SearchResults, SourceError> {
+            Ok(SearchResults {
+                artists: Vec::new(),
+                albums: Vec::new(),
+                tracks: Vec::new(),
+            })
+        }
+
+        fn cover(&self, _: &str, _: u32) -> Result<Vec<u8>, SourceError> {
+            Err(SourceError::NotFound)
+        }
+
+        fn download(
+            &self,
+            _: &RemoteRef,
+            _: &mut dyn Write,
+            _: &mut dyn FnMut(u64, Option<u64>) -> bool,
+        ) -> Result<(), SourceError> {
+            Err(SourceError::NotFound)
+        }
+
+        fn featured(&self) -> Result<Vec<RemoteAlbum>, SourceError> {
+            Ok((1..=2).map(|n| disc_album(&self.id, &format!("al{n}"))).collect())
+        }
+    }
+
+    fn disc_album(id: &SourceId, item: &str) -> RemoteAlbum {
+        RemoteAlbum {
+            r#ref: fake_ref(id, item),
+            title: "Aurore".into(),
+            artist: "Lune Rousse".into(),
+            year: None,
+            cover: None,
+            track_count: 0,
+        }
+    }
+
+    fn discovery_setup(kind: SourceKind) -> (App, Arc<DiscoveryFake>, SourceId) {
+        let mut s = app();
+        let id = SourceId::new();
+        s.sources
+            .add(
+                Source {
+                    id: id.clone(),
+                    kind,
+                    name: "Jamendo".into(),
+                    base_url: "https://api.jamendo.com".into(),
+                    user: String::new(),
+                    format: Some("mp32".into()),
+                },
+                "cid",
+            )
+            .unwrap();
+        let fake = Arc::new(DiscoveryFake {
+            id: id.clone(),
+            artists_asked: AtomicBool::new(false),
+            albums_asked: AtomicUsize::new(0),
+        });
+        s.set_client_override(fake.clone());
+        (s, fake, id)
+    }
+
+    #[test]
+    fn jamendo_form_requires_client_id() {
+        let mut s = app();
+        s.open_source_form_kind(SourceKind::Jamendo);
+        let f = s.source_form.as_ref().unwrap();
+        assert_eq!(f.name.text, "Jamendo");
+        assert_eq!(f.format, "mp32");
+        s.save_source();
+        assert!(s.source_form.is_some());
+        assert!(s.sources.sources().is_empty());
+        s.source_form.as_mut().unwrap().password = rune::TextEdit::new(" cid ").secure();
+        s.set_form_format("flac");
+        s.save_source();
+        assert!(s.source_form.is_none());
+        let src = s.sources.sources()[0].clone();
+        assert_eq!(src.kind, SourceKind::Jamendo);
+        assert_eq!(src.base_url, "https://api.jamendo.com");
+        assert_eq!(src.format.as_deref(), Some("flac"));
+        assert_eq!(s.sources.secret(&src.id).as_deref(), Some("cid"));
+        // Editing with an empty field keeps the stored client id.
+        s.open_source_form(Some(&src.id));
+        s.save_source();
+        assert!(s.source_form.is_none());
+        assert_eq!(s.sources.secret(&src.id).as_deref(), Some("cid"));
+    }
+
+    #[test]
+    fn archive_form_needs_no_secret() {
+        let mut s = app();
+        s.open_source_form_kind(SourceKind::InternetArchive);
+        assert_eq!(s.source_form.as_ref().unwrap().format, "original");
+        s.save_source();
+        assert!(s.source_form.is_none(), "{:?}", s.source_form);
+        let src = s.sources.sources()[0].clone();
+        assert_eq!(src.kind, SourceKind::InternetArchive);
+        assert_eq!(src.base_url, "https://archive.org");
+        assert_eq!(src.format.as_deref(), Some("original"));
+    }
+
+    #[test]
+    fn discovery_source_page_loads_featured() {
+        let (mut s, fake, id) = discovery_setup(SourceKind::Jamendo);
+        s.go(View::Remote(id));
+        wait_for(&mut s, |s| !s.remote.loading);
+        assert_eq!(s.remote.albums.len(), 2);
+        assert!(s.remote.artists.is_empty());
+        assert!(!fake.artists_asked.load(SeqCst));
+    }
+
+    #[test]
+    fn discovery_sync_reads_saved_albums() {
+        let (mut s, fake, id) = discovery_setup(SourceKind::Jamendo);
+        // Nothing added: no request, an empty catalog.
+        synced(&mut s, &id);
+        assert!(s.catalogs[&id].tracks.is_empty());
+        assert_eq!(fake.albums_asked.load(SeqCst), 0);
+        s.saved_albums.insert(id.clone(), vec![disc_album(&id, "al1")]);
+        synced(&mut s, &id);
+        assert_eq!(fake.albums_asked.load(SeqCst), 1);
+        assert_eq!(s.catalogs[&id].tracks.len(), 2);
+        assert!(s.is_remote(index_of(&s, "Premier")));
+    }
+
+    #[test]
+    fn deleting_discovery_source_forgets_saved_albums() {
+        let (mut s, _fake, id) = discovery_setup(SourceKind::Jamendo);
+        s.saved_albums.insert(id.clone(), vec![disc_album(&id, "al1")]);
+        s.ask_delete_source(&id);
+        assert!(s.sources.sources().is_empty());
+        assert!(!s.saved_albums.contains_key(&id));
+    }
+
     #[test]
     fn bandcamp_catalog_appears_in_albums() {
         let (mut s, _fake, id) = bandcamp_setup();

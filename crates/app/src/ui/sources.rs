@@ -44,6 +44,22 @@ pub fn card(s: &App, p: &Palette) -> El {
                     false,
                     p,
                     |s: &mut App| s.open_source_form_kind(SourceKind::Bandcamp),
+                ))
+                .child(pill(
+                    "sources/add-jamendo",
+                    Some(&icons::DOWNLOAD),
+                    "Ajouter Jamendo",
+                    false,
+                    p,
+                    |s: &mut App| s.open_source_form_kind(SourceKind::Jamendo),
+                ))
+                .child(pill(
+                    "sources/add-archive",
+                    Some(&icons::DOWNLOAD),
+                    "Ajouter Internet Archive",
+                    false,
+                    p,
+                    |s: &mut App| s.open_source_form_kind(SourceKind::InternetArchive),
                 )),
         ),
     };
@@ -251,7 +267,62 @@ fn bandcamp_fields(f: &SourceForm, p: &Palette) -> El {
         )
 }
 
+/// The Jamendo and Internet Archive fields: the client id (Jamendo only) and the format.
+fn discovery_fields(f: &SourceForm, p: &Palette) -> El {
+    let mut formats = row().key("sources/form/formats").gap(8.0).flex_wrap();
+    for (key, label) in crate::state::formats_of(&f.kind) {
+        formats = formats.child(pill(
+            &format!("sources/form/format/{key}"),
+            None,
+            label,
+            f.format == key,
+            p,
+            move |s: &mut App| s.set_form_format(key),
+        ));
+    }
+    let mut fields = col().w_full().gap(10.0);
+    if f.kind == SourceKind::Jamendo {
+        fields = fields
+            .child(field(
+                "password",
+                "Identifiant client",
+                if f.editing.is_some() {
+                    "Laisser vide pour le garder"
+                } else {
+                    "Identifiant client"
+                },
+                &f.password,
+                |f| &mut f.password,
+                p,
+            ))
+            .child(
+                text("Gratuit à créer sur devportal.jamendo.com")
+                    .key("sources/form/client-id-help")
+                    .font(font::SMALL)
+                    .color(p.dim)
+                    .wrap(),
+            );
+    }
+    fields
+        .child(text("Format").font(font::TINY).color(p.dim))
+        .child(formats)
+}
+
 fn form_view(f: &SourceForm, p: &Palette) -> El {
+    if crate::state::discovery(&f.kind) {
+        let default = if f.kind == SourceKind::Jamendo {
+            "Jamendo"
+        } else {
+            "Internet Archive"
+        };
+        let form = col()
+            .key("sources/form")
+            .w_full()
+            .gap(10.0)
+            .child(field("name", "Nom", default, &f.name, |f| &mut f.name, p))
+            .child(discovery_fields(f, p));
+        return form_end(form, f, p);
+    }
     if f.kind == SourceKind::Bandcamp {
         let form = col()
             .key("sources/form")

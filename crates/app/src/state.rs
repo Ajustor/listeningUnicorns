@@ -17,6 +17,7 @@ use application::layered_repository::RemoteTracks;
 use application::offline_path;
 use application::ports::library_port::LibraryIndexPort;
 use application::ports::music_source_port::MusicSourcePort;
+use application::catalog::saved_catalog;
 use application::usecases::download_usecase::{DownloadEvent, DownloadUseCase, JobId};
 use application::usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase};
 use domain::entities::cast::{CastDevice, DeviceKind};
@@ -32,7 +33,10 @@ use infrastructure::persistence::catalog_store::{Catalog, CatalogStore};
 use infrastructure::persistence::download_index::DownloadIndex;
 use infrastructure::persistence::library_index::JsonLibraryIndex;
 use infrastructure::persistence::source_store::SourceStore;
+use infrastructure::persistence::saved_albums_store::SavedAlbumsStore;
 use infrastructure::remote::bandcamp::{self, BandcampClient};
+use infrastructure::remote::internet_archive::{self, ArchiveClient};
+use infrastructure::remote::jamendo::{self, JamendoClient};
 use infrastructure::remote::stream_cache::StreamCache;
 use infrastructure::remote::subsonic::SubsonicClient;
 use rune::{Image, ImageCache, TextEdit, Tx, Waker};
@@ -611,6 +615,18 @@ pub const STREAM_QUALITIES: [(&str, &str); 3] = [
 
 /// Where Bandcamp sources point (there is no address to type).
 const BANDCAMP_URL: &str = "https://bandcamp.com";
+/// Where Jamendo and Internet Archive sources point.
+const JAMENDO_URL: &str = "https://api.jamendo.com";
+const ARCHIVE_URL: &str = "https://archive.org";
+
+/// The download formats (key, label) a kind of source offers.
+pub fn formats_of(kind: &SourceKind) -> Vec<(&'static str, &'static str)> {
+    match kind {
+        SourceKind::Jamendo => jamendo::FORMATS.iter().map(|(k, l, _)| (*k, *l)).collect(),
+        SourceKind::InternetArchive => internet_archive::FORMATS.to_vec(),
+        _ => bandcamp::FORMATS.iter().map(|(k, l, _)| (*k, *l)).collect(),
+    }
+}
 
 impl SourceForm {
     fn new(editing: Option<&Source>, generation: u64) -> Self {
@@ -629,7 +645,7 @@ impl SourceForm {
         };
         let format = editing
             .and_then(|s| s.format.clone())
-            .unwrap_or_else(|| bandcamp::FORMATS[0].0.to_string());
+            .unwrap_or_else(|| formats_of(&kind)[0].0.to_string());
         Self {
             editing: editing.map(|s| s.id.clone()),
             quality: editing
@@ -651,8 +667,10 @@ impl SourceForm {
     /// The stored password may only be reused for the server it was saved for:
     /// a new host needs the password typed again.
     fn password_required(&self) -> bool {
-        if self.kind == SourceKind::Bandcamp {
-            return self.editing.is_none();
+        match self.kind {
+            SourceKind::Bandcamp | SourceKind::Jamendo => return self.editing.is_none(),
+            SourceKind::InternetArchive => return false,
+            _ => {}
         }
         match &self.stored_origin {
             None => true,
@@ -747,6 +765,8 @@ pub(crate) enum RemoteData {
     Albums(Vec<RemoteAlbum>),
     Tracks(Vec<RemoteTrack>),
     Search(SearchResults),
+    /// A discovery source's « Populaires ».
+    Featured(Vec<RemoteAlbum>),
 }
 
 /// Where a fetched server cover goes.
@@ -883,6 +903,8 @@ pub(crate) enum Msg {
     CatalogLoaded(SourceId, Catalog),
     /// Every saved catalog was read: the launch syncs may start.
     CatalogsReady,
+    /// The albums added from a discovery source, read at launch.
+    SavedAlbumsLoaded(SourceId, Vec<RemoteAlbum>),
     /// The answer of a sync of a server's catalog, and why it could not be
     /// saved on the device, if so.
     CatalogSynced(SourceId, Result<Catalog, SourceError>, Option<String>),
@@ -1020,6 +1042,10 @@ pub struct App {
     pub catalogs: HashMap<SourceId, Catalog>,
     /// Where the catalogs are saved (none without a configuration folder).
     catalog_store: Option<CatalogStore>,
+    /// The albums added to the library from each discovery source.
+    pub saved_albums: HashMap<SourceId, Vec<RemoteAlbum>>,
+    /// Where the added albums are saved (none without a configuration folder).
+    saved_store: Option<SavedAlbumsStore>,
     /// Sources whose catalog is being synced.
     pub syncing: HashSet<SourceId>,
     /// Syncs asked for with « Actualiser »: their failure is told.
@@ -1066,6 +1092,7 @@ impl App {
         let album_artists_path = config.as_ref().map(|dir| dir.join(ALBUM_ARTISTS_FILE));
         let library_index = config.as_ref().map(|dir| dir.join(LIBRARY_INDEX_FILE));
         let catalog_store = config.as_ref().map(|dir| CatalogStore::new(dir.clone()));
+        let saved_store = config.as_ref().map(|dir| SavedAlbumsStore::new(dir.clone()));
         let library_filter = config
             .as_ref()
             .and_then(|dir| std::fs::read_to_string(dir.join(LIBRARY_FILTER_FILE)).ok())
@@ -1158,6 +1185,8 @@ impl App {
             config_dir,
             catalogs: HashMap::new(),
             catalog_store,
+            saved_albums: HashMap::new(),
+            saved_store,
             syncing: HashSet::new(),
             manual_sync: HashSet::new(),
             sync_started: HashMap::new(),
@@ -1814,8 +1843,11 @@ impl App {
                 clients.insert(id.clone(), client.clone());
                 Some(client)
             }
-            // Tâche 5
-            SourceKind::Jamendo | SourceKind::InternetArchive => None,
+            SourceKind::Jamendo => {
+                let secret = self.sources.secret(id)?;
+                Some(Arc::new(JamendoClient::new(source, secret)))
+            }
+            SourceKind::InternetArchive => Some(Arc::new(ArchiveClient::new(source))),
         }
     }
 
@@ -1884,7 +1916,7 @@ impl App {
     /// Picks the download format of the open Bandcamp form.
     pub fn set_form_format(&mut self, key: &str) {
         if let Some(form) = &mut self.source_form
-            && bandcamp::FORMATS.iter().any(|(k, _, _)| *k == key)
+            && formats_of(&form.kind).iter().any(|(k, _)| *k == key)
         {
             form.format = key.to_string();
         }
@@ -1914,6 +1946,10 @@ impl App {
         };
         if form.kind == SourceKind::Bandcamp {
             self.save_bandcamp();
+            return;
+        }
+        if discovery(&form.kind) {
+            self.save_discovery();
             return;
         }
         // The quality before the edit, to tell when it changes.
@@ -2046,12 +2082,129 @@ impl App {
         }
     }
 
+    /// The source a Jamendo or Internet Archive form describes.
+    fn discovery_source(form: &SourceForm) -> Source {
+        let jamendo = form.kind == SourceKind::Jamendo;
+        Source {
+            id: form.editing.clone().unwrap_or_default(),
+            kind: form.kind.clone(),
+            name: form.name.text.trim().to_string(),
+            base_url: if jamendo { JAMENDO_URL } else { ARCHIVE_URL }.to_string(),
+            user: String::new(),
+            format: Some(form.format.clone()),
+        }
+    }
+
+    /// The client id typed in a Jamendo form, or the stored one when the field
+    /// is left empty while editing. Internet Archive has no secret (empty).
+    fn discovery_secret(&self, form: &SourceForm) -> Option<String> {
+        if form.kind != SourceKind::Jamendo {
+            return Some(String::new());
+        }
+        let typed = form.password.text.trim();
+        if typed.is_empty() {
+            return form.editing.as_ref().and_then(|id| self.sources.secret(id));
+        }
+        Some(typed.to_string())
+    }
+
+    fn save_discovery(&mut self) {
+        let Some(form) = &self.source_form else {
+            return;
+        };
+        let source = Self::discovery_source(form);
+        let editing = form.editing.is_some();
+        let keep = editing && form.password.text.trim().is_empty();
+        let secret = self.discovery_secret(form);
+        let error = if source.name.is_empty() {
+            Some("Nom requis")
+        } else if secret.as_deref().is_none_or(str::is_empty) && form.kind == SourceKind::Jamendo {
+            Some("Identifiant client requis")
+        } else {
+            None
+        };
+        if let Some(e) = error {
+            if let Some(f) = &mut self.source_form {
+                f.result = Some(Err(e.to_string()));
+            }
+            return;
+        }
+        let secret = secret.unwrap_or_default();
+        let id = source.id.clone();
+        let format_changed = self
+            .sources
+            .sources()
+            .iter()
+            .find(|s| s.id == id)
+            .is_some_and(|old| old.format != source.format);
+        let stored = if editing {
+            self.sources.update(source, (!keep).then_some(secret.as_str()))
+        } else {
+            self.sources.add(source, &secret)
+        };
+        let ok = stored.is_ok();
+        self.stored(stored);
+        if ok {
+            if format_changed {
+                // The cached files are in the old format.
+                services().stream_cache.forget_source(&id);
+            }
+            self.connect_source(&id);
+            self.sync_catalog(&id);
+        }
+    }
+
+    /// Pings Jamendo or Internet Archive with the form's values, off the UI thread.
+    fn test_discovery(&mut self) {
+        let Some(form) = &self.source_form else {
+            return;
+        };
+        if form.testing {
+            return;
+        }
+        let source = Self::discovery_source(form);
+        let secret = self.discovery_secret(form);
+        let generation = form.generation;
+        let Some(form) = &mut self.source_form else {
+            return;
+        };
+        let Some(secret) = secret.filter(|s| !s.is_empty() || form.kind != SourceKind::Jamendo)
+        else {
+            form.result = Some(Err("Identifiant client requis".into()));
+            return;
+        };
+        form.testing = true;
+        form.result = None;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        // Tests answer with their fake: no unit test reaches the network.
+        let fake = self.client_override.clone();
+        std::thread::spawn(move || {
+            let result = match fake {
+                Some(fake) => fake.ping(),
+                None if source.kind == SourceKind::Jamendo => {
+                    JamendoClient::new(&source, secret).ping()
+                }
+                None => ArchiveClient::new(&source).ping(),
+            }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(Msg::SourceTested(generation, result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
     /// Pings the server with the form's values, off the UI thread.
     pub fn test_source(&mut self) {
         if let Some(form) = &self.source_form
             && form.kind == SourceKind::Bandcamp
         {
             self.test_bandcamp();
+            return;
+        }
+        if self.source_form.as_ref().is_some_and(|f| discovery(&f.kind)) {
+            self.test_discovery();
             return;
         }
         let Some(form) = &mut self.source_form else {
@@ -2195,6 +2348,10 @@ impl App {
         if let Some(store) = &self.catalog_store {
             store.remove(id);
         }
+        if let Some(store) = &self.saved_store {
+            store.remove(id);
+        }
+        self.saved_albums.remove(id);
         self.catalogs.remove(id);
         self.syncing.remove(id);
         self.manual_sync.remove(id);
@@ -2281,8 +2438,25 @@ impl App {
         let waker = self.waker.clone();
         let id = id.clone();
         let store = self.catalog_store.clone();
+        // A discovery source's catalog is the titles of its added albums.
+        let saved = self
+            .sources
+            .sources()
+            .iter()
+            .any(|s| s.id == id && discovery(&s.kind))
+            .then(|| {
+                (
+                    self.saved_albums.get(&id).cloned().unwrap_or_default(),
+                    self.catalogs.get(&id).map(|c| c.tracks.clone()).unwrap_or_default(),
+                )
+            });
         std::thread::spawn(move || {
-            let result = client.catalog(&mut |_| {}).map(|tracks| Catalog {
+            let tracks = match saved {
+                Some((albums, _)) if albums.is_empty() => Ok(Vec::new()),
+                Some((albums, previous)) => saved_catalog(&*client, &albums, &previous, &mut |_| {}),
+                None => client.catalog(&mut |_| {}),
+            };
+            let result = tracks.map(|tracks| Catalog {
                 synced_at: unix_now(),
                 tracks,
             });
@@ -2362,8 +2536,13 @@ impl App {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            let store = CatalogStore::new(dir);
+            let store = CatalogStore::new(dir.clone());
+            let saved = SavedAlbumsStore::new(dir);
             for id in ids {
+                let albums = saved.load(&id);
+                if !albums.is_empty() {
+                    let _ = tx.send(Msg::SavedAlbumsLoaded(id.clone(), albums));
+                }
                 if let Some(catalog) = store.load(&id) {
                     let _ = tx.send(Msg::CatalogLoaded(id, catalog));
                 }
@@ -2450,6 +2629,7 @@ impl App {
     pub fn load_remote(&mut self) {
         enum Req {
             Artists,
+            Featured,
             Search(String),
             Albums(RemoteRef),
             Tracks(RemoteRef),
@@ -2461,7 +2641,11 @@ impl App {
             View::Remote(id) => {
                 let q = self.remote.query.text.trim().to_string();
                 let req = if q.is_empty() {
-                    Req::Artists
+                    if self.sources.sources().iter().any(|s| &s.id == id && discovery(&s.kind)) {
+                        Req::Featured
+                    } else {
+                        Req::Artists
+                    }
                 } else {
                     Req::Search(q)
                 };
@@ -2485,6 +2669,7 @@ impl App {
         std::thread::spawn(move || {
             let result = match req {
                 Req::Artists => client.artists().map(RemoteData::Artists),
+                Req::Featured => client.featured().map(RemoteData::Featured),
                 Req::Search(q) => client.search(&q).map(RemoteData::Search),
                 Req::Albums(r) => client.artist_albums(&r).map(RemoteData::Albums),
                 Req::Tracks(r) => client.album_tracks(&r).map(RemoteData::Tracks),
@@ -2501,7 +2686,7 @@ impl App {
         self.remote.loading = false;
         match result {
             Ok(RemoteData::Artists(a)) => self.remote.artists = a,
-            Ok(RemoteData::Albums(a)) => self.remote.albums = a,
+            Ok(RemoteData::Albums(a) | RemoteData::Featured(a)) => self.remote.albums = a,
             Ok(RemoteData::Tracks(t)) => self.remote.tracks = t,
             Ok(RemoteData::Search(r)) => {
                 self.remote.artists = r.artists;
@@ -3873,6 +4058,11 @@ fn drain_messages(s: &mut App) -> bool {
                 s.refresh();
             }
             Msg::CatalogLoaded(id, catalog) => s.on_catalog_loaded(id, catalog),
+            Msg::SavedAlbumsLoaded(id, albums) => {
+                if s.streams_from(&id) {
+                    s.saved_albums.entry(id).or_insert(albums);
+                }
+            }
             Msg::CatalogsReady => {
                 // Launch: every server is synced once its saved catalog shows.
                 s.catalogs_loading = false;

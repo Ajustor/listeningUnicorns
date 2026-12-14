@@ -127,6 +127,11 @@ fn search_box(s: &App, p: &Palette) -> El {
 }
 
 fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
+    let discovery = s
+        .sources
+        .sources()
+        .iter()
+        .any(|src| &src.id == id && crate::state::discovery(&src.kind));
     let header = col()
         .key("page-header")
         .w_full()
@@ -143,7 +148,11 @@ fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
                         .color(p.text)
                         .truncate(),
                 )
-                .child(text("Serveur").font(font::SMALL).color(p.dim)),
+                .child(
+                    text(if discovery { "Catalogue" } else { "Serveur" })
+                        .font(font::SMALL)
+                        .color(p.dim),
+                ),
         )
         .child(search_box(s, p));
     let mut page = col()
@@ -185,7 +194,12 @@ fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
     }
     if !r.albums.is_empty() {
         page = page
-            .child(section_title("remote/albums-title", "Albums", p, pad))
+            .child(section_title(
+                "remote/albums-title",
+                if discovery && !searching { "Populaires" } else { "Albums" },
+                p,
+                pad,
+            ))
             .child(album_rows(s, id, &r.albums, pad, p));
     }
     if !r.tracks.is_empty() {
@@ -222,7 +236,12 @@ fn artist_row(id: &SourceId, a: &RemoteArtist, p: &Palette) -> El {
     let item = a.r#ref.item.clone();
     let (open_id, open_ref) = (id.clone(), a.r#ref.clone());
     let (all_id, all_ref) = (id.clone(), a.r#ref.clone());
-    let info = plural(a.album_count as usize, "album", "albums");
+    // Jamendo gives no count: nothing is shown rather than « 0 albums ».
+    let info = if a.album_count > 0 {
+        plural(a.album_count as usize, "album", "albums")
+    } else {
+        String::new()
+    };
     // The press areas are siblings: a pressable parent would swallow its buttons' taps.
     row()
         .key(format!("remote/row/artist/{item}"))
