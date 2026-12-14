@@ -642,6 +642,8 @@ impl RemoteAudio {
                     s.superseded.remove(i)
                 }
             };
+            // Le récepteur joue déjà ce suivant : c'est lui, le morceau en cours.
+            s.current = Some(next.path.clone());
             s.adopted = Some(Adopted {
                 path: next.path,
                 url: next.media.url,

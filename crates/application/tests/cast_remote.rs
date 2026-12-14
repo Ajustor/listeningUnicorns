@@ -1213,3 +1213,42 @@ fn received_share_follows_the_published_file() {
     a.stop().unwrap();
     assert_eq!(a.received_share(), None);
 }
+
+struct SharePerPath;
+impl MediaPublisher for SharePerPath {
+    fn publish(&self, p: &Path) -> Option<(String, Option<String>)> {
+        Some((url_of(&p.display().to_string()), None))
+    }
+    fn clear(&self) {}
+    fn received_share(&self, path: &Path) -> Option<f64> {
+        match path.to_str() {
+            Some("/m/a.mp3") => Some(0.25),
+            Some("/m/b.mp3") => Some(0.5),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn received_share_follows_the_chained_next_before_its_play() {
+    let client = Arc::new(FakeClient::default());
+    let a = RemoteAudio::without_thread(
+        client.clone(),
+        Arc::new(SharePerPath),
+        Arc::new(FakeInfo),
+        Box::new(|_| {}),
+        Arc::new(Instant::now),
+    );
+    a.set_next(Some(Path::new("/m/b.mp3")));
+    a.play(Path::new("/m/a.mp3"), Duration::ZERO).unwrap();
+    assert_eq!(a.received_share(), Some(0.25));
+    client
+        .statuses
+        .lock()
+        .unwrap()
+        .push_back(Ok(status(CastState::Playing, 1_000, &url_of("/m/b.mp3"))));
+    a.poll_once();
+    assert_eq!(a.received_share(), Some(0.5));
+    a.play(Path::new("/m/b.mp3"), Duration::ZERO).unwrap();
+    assert_eq!(a.received_share(), Some(0.5));
+}
