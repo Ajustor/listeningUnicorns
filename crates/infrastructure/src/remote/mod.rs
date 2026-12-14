@@ -1,3 +1,6 @@
 pub mod bandcamp;
+#[cfg(test)]
+pub(crate) mod fake_http;
+pub mod jamendo;
 pub mod stream_cache;
 pub mod subsonic;

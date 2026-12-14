@@ -1,4 +1,4 @@
-use super::fake::{Fake, Reply};
+use crate::remote::fake_http::{Fake, Reply};
 use super::parse::decode_entities;
 use super::*;
 use domain::entities::source::SourceKind;
@@ -1184,7 +1184,7 @@ fn audio(len: usize) -> Vec<u8> {
 }
 
 /// Fichier servi avec la gestion de `Range: bytes=N-` (206 et `Content-Range`).
-fn serve_ranged(data: Vec<u8>) -> impl Fn(&super::fake::Req) -> Reply + Send + Sync {
+fn serve_ranged(data: Vec<u8>) -> impl Fn(&crate::remote::fake_http::Req) -> Reply + Send + Sync {
     move |req| match req.range.as_deref().and_then(|r| r.strip_prefix("bytes=")) {
         Some(r) => {
             let from: usize = r.trim_end_matches('-').parse().unwrap();

@@ -1,4 +1,4 @@
-//! Faux Bandcamp pour les tests : serveur tiny_http sur `127.0.0.1:0`, table de routes
+//! Faux serveur HTTP pour les tests (Bandcamp, Jamendo…) : serveur tiny_http sur `127.0.0.1:0`, table de routes
 //! `(méthode, chemin)` → réponse, et journal des requêtes reçues.
 
 use std::collections::HashMap;
@@ -10,6 +10,8 @@ use tiny_http::{Header, Response, Server};
 pub struct Req {
     pub method: String,
     pub path: String,
+    /// Chaîne de requête brute (sans le `?`), vide s'il n'y en a pas.
+    pub query: String,
     pub body: String,
     pub cookie: Option<String>,
     /// En-tête `Range`, s'il y en a un.
@@ -115,6 +117,11 @@ impl Fake {
                 let req = Req {
                     method: request.method().to_string(),
                     path: request.url().split('?').next().unwrap_or("").to_string(),
+                    query: request
+                        .url()
+                        .split_once('?')
+                        .map_or("", |(_, q)| q)
+                        .to_string(),
                     body,
                     cookie: request
                         .headers()

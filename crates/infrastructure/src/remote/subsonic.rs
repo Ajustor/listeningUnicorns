@@ -50,7 +50,7 @@ impl std::fmt::Debug for SubsonicClient {
 }
 
 /// Cause courte, en français, d'une erreur de transport (jamais l'URL).
-fn transport_detail(kind: ureq::ErrorKind) -> &'static str {
+pub(crate) fn transport_detail(kind: ureq::ErrorKind) -> &'static str {
     match kind {
         ureq::ErrorKind::Dns => "hôte introuvable",
         ureq::ErrorKind::ConnectionFailed => "connexion refusée",
@@ -61,14 +61,14 @@ fn transport_detail(kind: ureq::ErrorKind) -> &'static str {
 }
 
 /// Cause courte, en français, d'une lecture interrompue.
-fn read_detail(kind: std::io::ErrorKind) -> &'static str {
+pub(crate) fn read_detail(kind: std::io::ErrorKind) -> &'static str {
     match kind {
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => "délai dépassé",
         _ => "lecture interrompue",
     }
 }
 
-fn host_of(base: &str) -> String {
+pub(crate) fn host_of(base: &str) -> String {
     let rest = base.split_once("://").map_or(base, |(_, r)| r);
     let authority = rest.split('/').next().unwrap_or("");
     // retire d'éventuels identifiants intégrés à l'URL

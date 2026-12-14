@@ -5,9 +5,6 @@
 mod parse;
 mod unzip;
 
-#[cfg(test)]
-mod fake;
-
 use application::ports::music_source_port::{MusicSourcePort, StreamBody};
 use domain::entities::source::{
     RemoteAlbum, RemoteArtist, RemoteRef, RemoteTrack, SearchResults, Source, SourceId,
