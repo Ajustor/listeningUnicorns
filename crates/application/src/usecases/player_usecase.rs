@@ -53,6 +53,9 @@ pub struct PlayerUseCase {
     /// Tracks skipped in a row because they failed: stops a queue where
     /// nothing plays from looping.
     failures: usize,
+    /// Where the loading track goes once started (`resume_here` while it
+    /// loaded); only ever for the current track.
+    resume_at: Option<Duration>,
 }
 
 impl PlayerUseCase {
@@ -69,6 +72,7 @@ impl PlayerUseCase {
             streamed: false,
             error: None,
             failures: 0,
+            resume_at: None,
         }
     }
 
@@ -88,6 +92,7 @@ impl PlayerUseCase {
             .unwrap()
             .find_by_id(id)?
             .ok_or_else(|| DomainError::NotFound(id.to_string()))?;
+        self.resume_at = None;
 
         // The resolver hears of the new current track before of its next:
         // else it would cancel the download of the track being moved to.
@@ -171,7 +176,10 @@ impl PlayerUseCase {
             return self.skip_failed(message);
         }
         self.failures = 0;
-        Ok(())
+        match self.resume_at.take() {
+            Some(at) => self.seek(at),
+            None => Ok(()),
+        }
     }
 
     /// The current track cannot be played: the error is kept for the UI and
@@ -179,6 +187,7 @@ impl PlayerUseCase {
     /// plays (or it repeats this very track), playback stops.
     fn skip_failed(&mut self, message: String) -> Result<(), DomainError> {
         self.error = Some(message);
+        self.resume_at = None;
         self.state.loading = false;
         self.failures += 1;
         if self.state.repeat == RepeatMode::One || self.failures >= self.queue.len().max(1) {
@@ -223,6 +232,7 @@ impl PlayerUseCase {
         self.external = None;
         self.before_external = None;
         self.failures = 0;
+        self.resume_at = None;
         self.state.loading = false;
         self.state.status = PlaybackStatus::Stopped;
         self.state.current_track_id = None;
@@ -479,6 +489,7 @@ impl PlayerUseCase {
         self.audio.set_next_before_play(None);
         self.audio.play(&track.path, start)?;
         self.state.loading = false;
+        self.resume_at = None;
         if !playing {
             self.audio.pause()?;
         }
@@ -516,6 +527,75 @@ impl PlayerUseCase {
             }
             _ => {}
         }
+    }
+
+    /// The file of the current track, to hand to another output: a local
+    /// track's path, a remote one's file once the resolver has it. None when
+    /// stopped or still loading (a `tick` then starts it on the new output).
+    pub fn current_file(&mut self) -> Option<PathBuf> {
+        if self.state.status == PlaybackStatus::Stopped || self.state.loading {
+            return None;
+        }
+        let track = self.current_track()?;
+        if track.remote.is_none() {
+            return Some(track.path);
+        }
+        // The current track is already the resolver's: asking does not
+        // cancel anything.
+        match self.resolve(&track) {
+            Resolved::Ready(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Plays the current track again on the output now in use (back from a
+    /// cast), at `position`, paused if `paused`. Nothing when stopped. A
+    /// remote file still downloading is opened at the start then sought
+    /// within what is received; one not ready yet loads, and goes to
+    /// `position` once started.
+    pub fn resume_here(&mut self, position: Duration, paused: bool) -> Result<(), DomainError> {
+        if self.state.status == PlaybackStatus::Stopped {
+            return Ok(());
+        }
+        let Some(track) = self.current_track() else {
+            return Ok(());
+        };
+        self.resume_at = None;
+        let status = if paused {
+            PlaybackStatus::Paused
+        } else {
+            PlaybackStatus::Playing
+        };
+        if track.remote.is_none() {
+            self.announce_next(Some(&track.id), true);
+            self.audio.play(&track.path, position)?;
+            self.state.loading = false;
+            self.state.position = position;
+        } else {
+            match self.resolve(&track) {
+                Resolved::Ready(path) => {
+                    self.announce_next(Some(&track.id), true);
+                    self.audio.play(&path, Duration::ZERO)?;
+                    self.state.loading = false;
+                    self.state.position = Duration::ZERO;
+                    self.seek(position)?;
+                }
+                Resolved::Pending => {
+                    self.audio.stop()?;
+                    self.state.loading = true;
+                    self.state.position = position;
+                    self.state.status = status;
+                    self.resume_at = Some(position);
+                    return Ok(());
+                }
+                Resolved::Failed(m) => return self.skip_failed(m),
+            }
+        }
+        if paused {
+            self.audio.pause()?;
+        }
+        self.state.status = status;
+        Ok(())
     }
 
     pub fn external(&self) -> Option<&Track> {

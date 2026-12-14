@@ -881,3 +881,121 @@ fn end_external_seeks_a_downloading_remote_track_within_what_is_received() {
     );
     assert_eq!(p.get_state().position, Duration::from_secs(95));
 }
+
+// --- Current file and resuming here (back from a cast) ---
+
+#[test]
+fn current_file_of_a_ready_remote_track_is_its_cache_file() {
+    let (mut p, _, resolver, ids, _) = setup_mixed_repo(&[true]);
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.play_queue(ids, 0).unwrap();
+    assert_eq!(p.current_file(), Some(PathBuf::from("/cache/r0.mp3")));
+}
+
+#[test]
+fn current_file_of_a_loading_remote_track_is_none() {
+    let (mut p, _, _, ids, _) = setup_mixed_repo(&[true]);
+    p.play_queue(ids, 0).unwrap();
+    assert!(p.get_state().loading);
+    assert_eq!(p.current_file(), None);
+}
+
+#[test]
+fn current_file_of_a_local_track_is_its_path() {
+    let (mut p, _, ids) = setup(2);
+    assert_eq!(p.current_file(), None, "nothing current");
+    p.play_queue(ids, 1).unwrap();
+    assert_eq!(p.current_file(), Some(PathBuf::from("/m/1.mp3")));
+    p.stop().unwrap();
+    assert_eq!(p.current_file(), None, "stopped");
+}
+
+#[test]
+fn resume_here_replays_a_local_track_at_position_paused() {
+    let (mut p, audio, ids) = setup(2);
+    p.play_queue(ids, 0).unwrap();
+    p.resume_here(Duration::from_secs(42), true).unwrap();
+    assert_eq!(played(&audio).last(), Some(&PathBuf::from("/m/0.mp3")));
+    assert_eq!(
+        audio.starts.lock().unwrap().last(),
+        Some(&Duration::from_secs(42))
+    );
+    assert!(*audio.paused.lock().unwrap(), "paused after the play");
+    assert_eq!(p.get_state().status, PlaybackStatus::Paused);
+    assert_eq!(p.get_state().position, Duration::from_secs(42));
+}
+
+#[test]
+fn resume_here_on_a_ready_remote_track_seeks_within_received() {
+    let (mut p, audio, resolver, ids, _) = setup_mixed_repo(&[true]);
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.play_queue(ids, 0).unwrap();
+    *audio.share.lock().unwrap() = Some(0.5);
+    p.resume_here(Duration::from_secs(150), false).unwrap();
+    assert_eq!(played(&audio).last(), Some(&PathBuf::from("/cache/r0.mp3")));
+    assert_eq!(audio.starts.lock().unwrap().last(), Some(&Duration::ZERO));
+    let s = Duration::from_secs;
+    let clamped = seek_target(s(150), s(200), Some(0.5), Duration::ZERO);
+    assert_eq!(audio.seeks.lock().unwrap().last(), Some(&clamped));
+    assert_eq!(p.get_state().position, clamped);
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert!(!*audio.paused.lock().unwrap());
+}
+
+#[test]
+fn resume_here_on_a_loading_remote_track_seeks_once_ready() {
+    let (mut p, audio, resolver, ids, _) = setup_mixed_repo(&[true]);
+    p.play_queue(ids, 0).unwrap();
+    p.resume_here(Duration::from_secs(30), false).unwrap();
+    assert!(p.get_state().loading);
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert!(played(&audio).is_empty());
+
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.tick();
+    assert!(!p.get_state().loading);
+    assert_eq!(played(&audio), [PathBuf::from("/cache/r0.mp3")]);
+    assert_eq!(audio.starts.lock().unwrap().last(), Some(&Duration::ZERO));
+    assert_eq!(*audio.seeks.lock().unwrap(), [Duration::from_secs(30)]);
+    assert_eq!(p.get_state().position, Duration::from_secs(30));
+
+    // Applied once: a later load of the track starts at 0.
+    p.play_queue_at(0).unwrap();
+    assert_eq!(audio.seeks.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn resume_here_paused_while_loading_waits_for_play() {
+    let (mut p, audio, resolver, ids, _) = setup_mixed_repo(&[true]);
+    p.play_queue(ids, 0).unwrap();
+    p.resume_here(Duration::from_secs(30), true).unwrap();
+    assert!(p.get_state().loading);
+    assert_eq!(p.get_state().status, PlaybackStatus::Paused);
+
+    resolver.answer("r0", Resolved::Ready(PathBuf::from("/cache/r0.mp3")));
+    p.tick();
+    assert!(
+        played(&audio).is_empty(),
+        "paused: the tick does not start it"
+    );
+
+    p.toggle_play_pause().unwrap();
+    p.tick();
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert_eq!(played(&audio), [PathBuf::from("/cache/r0.mp3")]);
+    assert_eq!(*audio.seeks.lock().unwrap(), [Duration::from_secs(30)]);
+    assert_eq!(p.get_state().position, Duration::from_secs(30));
+}
+
+#[test]
+fn resume_at_is_forgotten_when_another_track_becomes_current() {
+    let (mut p, audio, resolver, ids, _) = setup_mixed_repo(&[true, true]);
+    p.play_queue(ids, 0).unwrap();
+    p.resume_here(Duration::from_secs(30), false).unwrap();
+    p.skip_to_next().unwrap();
+    resolver.answer("r1", Resolved::Ready(PathBuf::from("/cache/r1.mp3")));
+    p.tick();
+    assert_eq!(played(&audio), [PathBuf::from("/cache/r1.mp3")]);
+    assert!(audio.seeks.lock().unwrap().is_empty());
+    assert_eq!(p.get_state().position, Duration::ZERO);
+}
