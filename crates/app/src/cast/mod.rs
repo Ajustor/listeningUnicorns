@@ -34,8 +34,10 @@ use domain::repositories::track_repository::TrackRepository;
 use infrastructure::cast::chromecast::client::ChromecastClient;
 use infrastructure::cast::client::{self, HttpCastClient};
 use infrastructure::cast::discovery::Discovery;
-use infrastructure::cast::server::{CastServer, MediaShare, SharedCover};
+use infrastructure::cast::growing::GrowingMedia;
+use infrastructure::cast::server::{CastServer, CoverFetch, MediaShare, SharedCover};
 use infrastructure::persistence::cast_store::{DeviceIdentity, TrustStore, TrustedDevice};
+use infrastructure::remote::stream_cache::cache_key;
 
 use crate::platform;
 use crate::state::{Msg, services};
@@ -82,10 +84,23 @@ pub struct CastContext {
     pub tracks: Arc<RwLock<dyn TrackRepository>>,
     /// The embedded picture of a file, if it has one (shared with the receiver).
     pub cover: CoverSource,
+    /// The streaming cache, whose files the server shares while they still
+    /// download (`None`: plain files only).
+    pub growing: Option<Arc<dyn GrowingMedia>>,
+    /// The server's title a streaming cache file belongs to.
+    pub streamed: StreamedLookup,
+    /// The cover of a server's title, fetched when the receiver asks for it.
+    pub remote_cover: RemoteCoverSource,
 }
 
 /// Looks up the embedded picture of an audio file.
 pub type CoverSource = Arc<dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync>;
+
+/// Finds the server's title whose streaming cache file is `path`.
+pub type StreamedLookup = Arc<dyn Fn(&Path) -> Option<Track> + Send + Sync>;
+
+/// Fetches the cover of a server's title.
+pub type RemoteCoverSource = Arc<dyn Fn(&Track) -> Option<Vec<u8>> + Send + Sync>;
 
 pub struct CastOptions {
     /// Announce and browse with mDNS (off in tests).
@@ -192,6 +207,9 @@ impl CastHub {
                     .flatten()
                     .map(|a| a.data)
             }),
+            growing: Some(s.stream_cache.clone()),
+            streamed: Arc::new(streamed_track),
+            remote_cover: Arc::new(remote_cover),
         };
         // Android: multicast (mDNS) reaches the app only under a lock.
         platform::set_multicast(true);
@@ -221,8 +239,14 @@ impl CastHub {
         let cache = config_dir.join(CACHE_DIR);
         // Downloads left by a crash.
         let _ = fs::remove_dir_all(&cache);
-        let media = MediaShare::new();
-        let info = Arc::new(LibraryInfo(ctx.tracks.clone()));
+        let media = match &ctx.growing {
+            Some(g) => MediaShare::with_growing(g.clone()),
+            None => MediaShare::new(),
+        };
+        let info = Arc::new(LibraryInfo {
+            tracks: ctx.tracks.clone(),
+            streamed: ctx.streamed.clone(),
+        });
         let inner = Arc::new_cyclic(|this| Inner {
             this: this.clone(),
             me,
@@ -501,6 +525,8 @@ impl Inner {
             next_file: AtomicU64::new(0),
             shared: Mutex::new(Vec::new()),
             strict: chromecast,
+            streamed: self.ctx.streamed.clone(),
+            remote_cover: self.ctx.remote_cover.clone(),
         });
         let weak: Weak<Inner> = Arc::downgrade(self);
         let remote = RemoteAudio::new(
@@ -542,16 +568,11 @@ impl Inner {
         // A cast already on: whoever ends it puts the player right.
         let had_cast = lock(&self.casting).is_some();
         let (path, position, playing) = {
-            let p = lock(self.ctx.player);
+            let mut p = lock(self.ctx.player);
             let status = p.get_state().status;
-            // A server's title has no file to cast (the app refuses such a queue).
-            let path = (status != PlaybackStatus::Stopped)
-                .then(|| {
-                    p.current_track()
-                        .filter(|t| t.remote.is_none())
-                        .map(|t| t.path)
-                })
-                .flatten();
+            // A server's title still loading has no file yet: once the
+            // remote is the output, the player's tick starts it there.
+            let path = p.current_file();
             (path, audio.position(), status == PlaybackStatus::Playing)
         };
         let _ = audio.pause();
@@ -813,32 +834,47 @@ impl Inner {
     /// from `position`, paused if asked or if the player was.
     fn back_to_local(&self, position: Duration, paused: bool) {
         let audio = &self.ctx.audio;
-        let local = audio.local();
         let mut p = lock(self.ctx.player);
-        audio.set_output(local.clone());
+        audio.set_output(audio.local());
         restore_local_volume(&mut p);
         let status = p.get_state().status;
-        if status == PlaybackStatus::Stopped {
-            return;
-        }
-        // A server's title is never cast (see `App::cast_to`): nothing to resume.
-        let Some(track) = p.current_track().filter(|t| t.remote.is_none()) else {
-            return;
-        };
-        if let Err(e) = local.play(&track.path, position) {
+        if let Err(e) = p.resume_here(position, paused || status == PlaybackStatus::Paused) {
             eprintln!("Reprise locale impossible : {e}");
-            return;
         }
-        if paused && status == PlaybackStatus::Playing {
-            let _ = p.toggle_play_pause();
-        } else if paused || status == PlaybackStatus::Paused {
-            let _ = local.pause();
-        }
-        p.tick();
     }
 }
 
 // ── Sender helpers ───────────────────────────────────────────────────────────
+
+/// The server's title whose streaming cache file is `path` (named after its
+/// `cache_key`).
+fn streamed_track(path: &Path) -> Option<Track> {
+    let stem = path.file_stem()?.to_str()?;
+    services()
+        .remote_tracks
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .find(|t| t.remote.as_ref().is_some_and(|r| cache_key(r) == stem))
+        .cloned()
+}
+
+/// The cover of a server's title: the one the session already holds for it,
+/// else asked of its server. The client's errors are dropped: they may carry
+/// the URL, which holds the credentials.
+fn remote_cover(track: &Track) -> Option<Vec<u8>> {
+    if let Some(Some(cover)) = crate::session::cached_cover(&track.id) {
+        return Some(cover);
+    }
+    let (source, cover) = services()
+        .remote_covers
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&track.id)
+        .cloned()?;
+    let client = services().stream_cache.client(&source)?;
+    client.cover(&cover, 320).ok()
+}
 
 /// The local output's gain once back here: full on Android (the system
 /// volume attenuates there), else the player's volume, maybe changed on
@@ -968,6 +1004,9 @@ impl AudioPort for CastOutput {
     fn is_finished(&self) -> bool {
         self.skipped.load(Ordering::SeqCst) || self.remote.is_finished()
     }
+    fn received_share(&self) -> Option<f64> {
+        self.remote.received_share()
+    }
     fn set_next(&self, next: Option<&Path>) {
         self.remote.set_next(next)
     }
@@ -999,6 +1038,10 @@ pub(crate) struct SharePublisher {
     shared: Mutex<Vec<(String, Option<PathBuf>)>>,
     /// Only the formats a Chromecast plays are sent.
     strict: bool,
+    /// The server's title of a streaming cache file.
+    streamed: StreamedLookup,
+    /// Its cover, fetched when the receiver asks for it.
+    remote_cover: RemoteCoverSource,
 }
 
 impl SharePublisher {
@@ -1020,7 +1063,22 @@ impl SharePublisher {
             next_file: AtomicU64::new(0),
             shared: Mutex::new(Vec::new()),
             strict: false,
+            streamed: Arc::new(|_| None),
+            remote_cover: Arc::new(|_| None),
         }
+    }
+
+    /// Shares the streaming cache's files of the servers' titles found by
+    /// `streamed`, with the cover `remote_cover` gives.
+    #[cfg(test)]
+    pub(crate) fn streaming(
+        mut self,
+        streamed: StreamedLookup,
+        remote_cover: RemoteCoverSource,
+    ) -> Self {
+        self.streamed = streamed;
+        self.remote_cover = remote_cover;
+        self
     }
 
     fn base(&self) -> String {
@@ -1050,13 +1108,30 @@ impl MediaPublisher for SharePublisher {
         if !path.is_file() {
             return None;
         }
-        let cover = self.write_cover(path);
-        let token = self.media.share(path.to_path_buf(), cover.clone().map(SharedCover::File));
+        // A server's title: its cover comes from the server, only if the
+        // receiver asks for it (nothing is written).
+        let (shared, cover) = match (self.streamed)(path) {
+            Some(track) => {
+                let fetch = self.remote_cover.clone();
+                let cover: CoverFetch = Arc::new(move || fetch(&track));
+                (Some(SharedCover::Fetch(cover)), None)
+            }
+            None => {
+                let cover = self.write_cover(path);
+                (cover.clone().map(SharedCover::File), cover)
+            }
+        };
+        let has_cover = shared.is_some();
+        let token = self.media.share(path.to_path_buf(), shared);
         let base = self.base();
         let url = format!("{base}/media/{token}");
-        let cover_url = cover.is_some().then(|| format!("{base}/cover/{token}"));
+        let cover_url = has_cover.then(|| format!("{base}/cover/{token}"));
         lock(&self.shared).push((token, cover));
         Some((url, cover_url))
+    }
+
+    fn received_share(&self, path: &Path) -> Option<f64> {
+        self.media.received_share(path)
     }
 
     fn content_type(&self, path: &Path) -> Option<String> {
@@ -1090,17 +1165,22 @@ fn image_extension(data: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Title, artist… of a file, from the library.
-struct LibraryInfo(Arc<RwLock<dyn TrackRepository>>);
+/// Title, artist… of a file, from the library, else of the server's title
+/// whose streaming cache file it is.
+struct LibraryInfo {
+    tracks: Arc<RwLock<dyn TrackRepository>>,
+    streamed: StreamedLookup,
+}
 
 impl TrackInfo for LibraryInfo {
     fn info(&self, path: &Path) -> Option<Track> {
-        self.0
+        self.tracks
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .find_by_id(&TrackId::from_path(path))
             .ok()
             .flatten()
+            .or_else(|| (self.streamed)(path))
     }
 }
 
@@ -1124,6 +1204,33 @@ fn local_ip_towards(host: &str, port: u16) -> IpAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_info_finds_a_streamed_track_by_its_cache_file() {
+        use infrastructure::persistence::in_memory_repository::InMemoryTrackRepository;
+
+        let sel = Track::new("Sel", "Nova Lune", "Marées", PathBuf::from("/m/sel.wav"));
+        let repo: Arc<RwLock<dyn TrackRepository>> =
+            Arc::new(RwLock::new(InMemoryTrackRepository::new()));
+        repo.write().unwrap().save_many(vec![sel]).unwrap();
+        let houle = Track::new("Houle", "Nova Lune", "Marées", PathBuf::from("/s/houle"));
+        let cached = PathBuf::from("/cache/0123456789abcdef.mp3");
+        let streamed: StreamedLookup = {
+            let (houle, cached) = (houle.clone(), cached.clone());
+            // Answers for every path: the library comes first.
+            Arc::new(move |p| (p == cached || p == Path::new("/m/sel.wav")).then(|| houle.clone()))
+        };
+        let info = LibraryInfo {
+            tracks: repo,
+            streamed,
+        };
+        assert_eq!(info.info(&cached).map(|t| t.title), Some("Houle".into()));
+        assert_eq!(
+            info.info(Path::new("/m/sel.wav")).map(|t| t.title),
+            Some("Sel".into())
+        );
+        assert!(info.info(Path::new("/m/rien.wav")).is_none());
+    }
 
     #[test]
     fn media_host_is_the_address_the_receiver_is_reached_from() {

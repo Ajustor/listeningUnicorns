@@ -401,7 +401,6 @@ pub fn set_cover(id: TrackId, cover: Option<Vec<u8>>) {
 }
 
 /// What is kept for `id`: `Some(cover)` once looked up.
-#[cfg(test)]
 pub fn cached_cover(id: &TrackId) -> Option<Option<Vec<u8>>> {
     match COVER.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         Some((cached, cover)) if cached == id => Some(cover.clone()),

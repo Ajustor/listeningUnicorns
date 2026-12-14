@@ -2552,40 +2552,57 @@ mod remote {
         assert_eq!(after, before, "nothing starts");
     }
 
+    /// The streaming toast once given while casting (now gone).
+    const NOT_YET: &str = "Cast des titres en streaming : bientôt";
+
     #[test]
-    fn cast_refuses_a_queue_with_remote_tracks() {
+    fn cast_to_accepts_a_queue_with_streamed_tracks() {
         let (mut s, _fake, id, _root) = setup();
         synced(&mut s, &id);
+        let services = crate::state::services();
+        let ctx = crate::cast::CastContext {
+            player: &services.player,
+            audio: services.audio.clone(),
+            tracks: services.repository.clone(),
+            cover: Arc::new(|_| None),
+            growing: None,
+            streamed: Arc::new(|_| None),
+            remote_cover: Arc::new(|_| None),
+        };
+        let opts = crate::cast::CastOptions {
+            discovery: false,
+            host: Some("127.0.0.1".into()),
+            ..crate::cast::CastOptions::default()
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        s.cast = crate::cast::CastHub::start_with(&temp("hub"), "Pixel 8", tx, ctx, opts);
+        assert!(s.cast.is_some());
+        // Nothing listens there: the cast fails once started, on its thread.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let ids = vec![
             s.tracks[index_of(&s, "Sel")].id.clone(),
             s.tracks[index_of(&s, "Houle")].id.clone(),
         ];
-        crate::state::services()
-            .player
-            .lock()
-            .unwrap()
-            .set_queue(ids);
+        services.player.lock().unwrap().set_queue(ids);
         s.cast_to(domain::entities::cast::CastDevice {
             id: "salon".into(),
             name: "Salon".into(),
-            host: "192.168.1.20".into(),
-            port: 4242,
+            host: "127.0.0.1".into(),
+            port: closed,
             proto: domain::entities::cast::CAST_PROTO,
             kind: domain::entities::cast::DeviceKind::Chromecast,
         });
-        crate::state::services()
-            .player
-            .lock()
-            .unwrap()
-            .set_queue(Vec::new());
+        services.player.lock().unwrap().set_queue(Vec::new());
         assert!(
-            s.toasts
-                .iter()
-                .any(|t| t.text == "Cast des titres en streaming : bientôt"),
+            !s.toasts.iter().any(|t| t.text == NOT_YET),
             "{:?}",
             s.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
         );
-        assert!(s.cast_waiting.is_none());
+        assert_eq!(s.cast_waiting.as_deref(), Some("salon"), "the cast starts");
     }
 
     /// Puts the player's output on a silent stand-in for a cast device until
@@ -2617,27 +2634,32 @@ mod remote {
     }
 
     #[test]
-    fn remote_tracks_are_refused_while_casting() {
-        let (mut s, _fake, id, _root) = setup();
+    fn enqueue_streamed_while_casting_is_accepted() {
+        let (mut s, fake, id, _root) = setup();
         synced(&mut s, &id);
-        let (sel, houle) = (index_of(&s, "Sel"), index_of(&s, "Houle"));
+        s.connect_source(&id);
+        // The titles stay loading: nothing reaches the output.
+        fake.hold_stream.store(true, SeqCst);
+        let (houle, ressac) = (index_of(&s, "Houle"), index_of(&s, "Ressac"));
         let _cast = FakeCast::start();
-        let before = player_state();
-        let refused = |s: &App| {
+
+        s.play_list(&[houle, ressac], 0);
+        s.enqueue(&[houle, ressac]);
+        let (current, queued) = player_state();
+        {
+            let mut p = crate::state::services().player.lock().unwrap();
+            let _ = p.stop();
+            p.set_queue(Vec::new());
+        }
+        fake.hold_stream.store(false, SeqCst);
+        assert!(!s.toasts.iter().any(|t| t.text == NOT_YET));
+        assert_eq!(current, Some(s.tracks[houle].id.clone()), "it plays");
+        assert_eq!(queued, 4, "both are added");
+        assert!(
             s.toasts
                 .iter()
-                .filter(|t| t.text == "Cast des titres en streaming : bientôt")
-                .count()
-        };
-
-        s.play_list(&[sel, houle], 0);
-        assert_eq!(refused(&s), 1);
-        assert_eq!(player_state(), before, "nothing starts");
-
-        s.enqueue(&[sel, houle]);
-        assert_eq!(refused(&s), 2);
-        assert_eq!(player_state(), before, "nothing is added");
-        assert!(!s.toasts.iter().any(|t| t.text.contains("ajouté")));
+                .any(|t| t.text == "2 titres ajoutés à la file")
+        );
     }
 
     /// Waits until the session keeps `cover` for `id`.
@@ -3572,23 +3594,28 @@ mod album_artist {
 
 mod cast {
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, channel};
     use std::sync::{Arc, Mutex, RwLock};
     use std::time::{Duration, Instant};
 
     use application::cast::SwitchableAudio;
     use application::ports::audio_port::AudioPort;
+    use application::ports::media_resolver_port::{MediaResolver, Resolved};
     use application::usecases::player_usecase::PlayerUseCase;
     use domain::entities::cast::{CAST_PROTO, CastDevice, DeviceKind};
     use domain::entities::player_state::PlaybackStatus;
+    use domain::entities::source::{RemoteRef, SourceId};
     use domain::entities::track::Track;
     use domain::errors::DomainError;
     use domain::repositories::track_repository::TrackRepository;
     use infrastructure::cast::chromecast::fake::FakeChromecast;
     use infrastructure::persistence::in_memory_repository::InMemoryTrackRepository;
+    use infrastructure::remote::stream_cache::cache_key;
 
-    use crate::cast::{CastContext, CastHub, CastOptions, skipped_message};
+    use crate::cast::{
+        CastContext, CastHub, CastOptions, RemoteCoverSource, StreamedLookup, skipped_message,
+    };
     use crate::state::Msg;
 
     /// An output that plays nothing and remembers what it was asked.
@@ -3694,6 +3721,19 @@ mod cast {
             Device::build(config, name, tracks, Duration::from_secs(30), paused_limit)
         }
 
+        /// A device whose player streams the servers' titles of `tracks`
+        /// through `stream`.
+        fn streaming(name: &str, tracks: Vec<Track>, stream: Arc<FakeStream>) -> Device {
+            Device::build_with(
+                super::config_dir(),
+                name,
+                tracks,
+                Duration::from_secs(30),
+                CastOptions::default().paused_limit,
+                Some(stream),
+            )
+        }
+
         fn build(
             config: PathBuf,
             name: &str,
@@ -3701,21 +3741,47 @@ mod cast {
             idle: Duration,
             paused_limit: Duration,
         ) -> Device {
+            Device::build_with(config, name, tracks, idle, paused_limit, None)
+        }
+
+        fn build_with(
+            config: PathBuf,
+            name: &str,
+            tracks: Vec<Track>,
+            idle: Duration,
+            paused_limit: Duration,
+            stream: Option<Arc<FakeStream>>,
+        ) -> Device {
             std::fs::create_dir_all(&config).unwrap();
             let repo: Arc<RwLock<dyn TrackRepository>> =
                 Arc::new(RwLock::new(InMemoryTrackRepository::new()));
             repo.write().unwrap().save_many(tracks).unwrap();
             let local = Arc::new(FakeAudio::default());
             let audio = Arc::new(SwitchableAudio::new(local.clone()));
-            let player: &'static Mutex<PlayerUseCase> = Box::leak(Box::new(Mutex::new(
-                PlayerUseCase::new(audio.clone(), repo.clone()),
-            )));
+            let mut use_case = PlayerUseCase::new(audio.clone(), repo.clone());
+            if let Some(stream) = &stream {
+                use_case.set_resolver(stream.clone());
+            }
+            let player: &'static Mutex<PlayerUseCase> = Box::leak(Box::new(Mutex::new(use_case)));
             let (tx, rx) = channel();
+            let (streamed, remote_cover): (StreamedLookup, RemoteCoverSource) = match stream {
+                Some(stream) => {
+                    let covers = stream.clone();
+                    (
+                        Arc::new(move |path: &Path| stream.track_of(path)),
+                        Arc::new(move |track: &Track| covers.cover(track)),
+                    )
+                }
+                None => (Arc::new(|_: &Path| None), Arc::new(|_: &Track| None)),
+            };
             let ctx = CastContext {
                 player,
                 audio: audio.clone(),
                 tracks: repo,
                 cover: Arc::new(|_| None),
+                growing: None,
+                streamed,
+                remote_cover,
             };
             let opts = CastOptions {
                 discovery: false,
@@ -3948,6 +4014,154 @@ mod cast {
 
         a.hub.cast_back();
         assert!(!a.audio.is_remote());
+        assert!(a.local.is_paused());
+        assert_eq!(
+            a.player.lock().unwrap().get_state().status,
+            PlaybackStatus::Paused
+        );
+    }
+
+    /// The streaming cache as the player and the cast see it: a server's
+    /// title loads until `ready`, then its file is `<dir>/<cache key>.mp3`.
+    struct FakeStream {
+        dir: PathBuf,
+        tracks: Vec<Track>,
+        ready: AtomicBool,
+        /// Covers asked for.
+        covers: AtomicUsize,
+    }
+
+    impl FakeStream {
+        fn new(dir: PathBuf, tracks: Vec<Track>) -> Arc<FakeStream> {
+            Arc::new(FakeStream {
+                dir,
+                tracks,
+                ready: AtomicBool::new(false),
+                covers: AtomicUsize::new(0),
+            })
+        }
+
+        fn file_of(&self, track: &Track) -> PathBuf {
+            let key = cache_key(track.remote.as_ref().expect("a server's title"));
+            self.dir.join(format!("{key}.mp3"))
+        }
+
+        /// The files are there: the titles play.
+        fn set_ready(&self) {
+            std::fs::create_dir_all(&self.dir).unwrap();
+            for t in &self.tracks {
+                std::fs::write(self.file_of(t), b"RIFF0000WAVEfake audio").unwrap();
+            }
+            self.ready.store(true, Ordering::SeqCst);
+        }
+
+        fn track_of(&self, path: &Path) -> Option<Track> {
+            self.tracks
+                .iter()
+                .find(|t| self.file_of(t) == path)
+                .cloned()
+        }
+
+        fn cover(&self, _: &Track) -> Option<Vec<u8>> {
+            self.covers.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+    }
+
+    impl MediaResolver for FakeStream {
+        fn resolve(&self, track: &Track) -> Resolved {
+            if track.remote.is_none() {
+                return Resolved::Ready(track.path.clone());
+            }
+            if self.ready.load(Ordering::SeqCst) {
+                Resolved::Ready(self.file_of(track))
+            } else {
+                Resolved::Pending
+            }
+        }
+        fn prefetch(&self, _: Option<&Track>) {}
+    }
+
+    /// A server's title (its path is not a file here).
+    fn streamed_song(title: &str) -> Track {
+        let mut t = Track::new(
+            title,
+            "Nova Lune",
+            "Marées",
+            PathBuf::from(format!("/serveur/{title}.mp3")),
+        );
+        t.remote = Some(RemoteRef {
+            source: SourceId::new(),
+            item: title.to_lowercase(),
+        });
+        t.duration = Some(Duration::from_secs(180));
+        t
+    }
+
+    #[test]
+    fn cast_while_a_streamed_track_loads_plays_it_on_the_device() {
+        let houle = streamed_song("Houle");
+        let stream = FakeStream::new(super::config_dir().join("stream"), vec![houle.clone()]);
+        let a = Device::streaming("Pixel 8", vec![houle.clone()], stream.clone());
+        let b = Device::new("Salon", Vec::new());
+        a.player
+            .lock()
+            .unwrap()
+            .play_queue(vec![houle.id.clone()], 0)
+            .unwrap();
+        assert!(a.player.lock().unwrap().get_state().loading);
+
+        a.hub.cast_to(b.device());
+        assert_eq!(b.answer_pair(true), "Pixel 8");
+        assert_eq!(a.started(), "Salon");
+        assert!(a.audio.is_remote());
+        a.player.lock().unwrap().tick();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(b.local.plays().is_empty(), "nothing is sent while it loads");
+        assert!(a.local.plays().is_empty(), "nor played here");
+
+        stream.set_ready();
+        a.player.lock().unwrap().tick();
+        until("the receiver plays", || !b.local.plays().is_empty());
+        let (path, _) = b.local.plays()[0].clone();
+        assert_eq!(std::fs::read(&path).unwrap(), b"RIFF0000WAVEfake audio");
+        assert_eq!(
+            b.player.lock().unwrap().external().map(|t| t.title.clone()),
+            Some("Houle".to_string())
+        );
+        assert!(a.local.plays().is_empty(), "never played here");
+    }
+
+    #[test]
+    fn cast_back_resumes_a_streamed_track_here() {
+        let houle = streamed_song("Houle");
+        let stream = FakeStream::new(super::config_dir().join("stream"), vec![houle.clone()]);
+        stream.set_ready();
+        let a = Device::streaming("Pixel 8", vec![houle.clone()], stream.clone());
+        let b = Device::new("Salon", Vec::new());
+        {
+            let mut p = a.player.lock().unwrap();
+            p.play_queue(vec![houle.id.clone()], 0).unwrap();
+            p.seek(Duration::from_secs(42)).unwrap();
+        }
+        a.hub.cast_to(b.device());
+        assert_eq!(b.answer_pair(true), "Pixel 8");
+        assert_eq!(a.started(), "Salon");
+        until("the receiver plays", || !b.local.plays().is_empty());
+        let (_, start) = b.local.plays()[0].clone();
+        assert!(start.abs_diff(Duration::from_secs(42)) <= Duration::from_secs(1));
+        a.player.lock().unwrap().toggle_play_pause().unwrap();
+        until("the receiver pauses", || b.local.is_paused());
+        let before = a.local.plays().len();
+
+        a.hub.cast_back();
+        assert!(!a.audio.is_remote());
+        let plays = a.local.plays();
+        assert_eq!(plays.len(), before + 1, "played again here");
+        assert_eq!(plays[before].0, stream.file_of(&houle));
+        assert!(
+            a.local.position().abs_diff(Duration::from_secs(42)) <= Duration::from_millis(2500)
+        );
         assert!(a.local.is_paused());
         assert_eq!(
             a.player.lock().unwrap().get_state().status,
@@ -4502,6 +4716,49 @@ mod cast {
             dir.path().join("junk"),
         );
         assert_eq!(junk.publish(&audio).expect("published").1, None);
+    }
+
+    #[test]
+    fn streamed_track_is_published_with_a_lazy_cover() {
+        use application::cast::MediaPublisher;
+        use infrastructure::cast::server::{CastServer, MediaShare};
+
+        let media = MediaShare::new();
+        let server = CastServer::start(Arc::new(NoReceiver), media.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("0123456789abcdef.mp3");
+        std::fs::write(&file, b"AUDIO").unwrap();
+        let covers = dir.path().join("covers");
+        let houle = streamed_song("Houle");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let publisher = crate::cast::SharePublisher::new(
+            media,
+            "127.0.0.1".into(),
+            server.port(),
+            Arc::new(|_| panic!("a server's title has no embedded picture here")),
+            covers.clone(),
+        )
+        .streaming(
+            {
+                let (file, houle) = (file.clone(), houle.clone());
+                Arc::new(move |p: &Path| (p == file).then(|| houle.clone()))
+            },
+            {
+                let asked = asked.clone();
+                Arc::new(move |t: &Track| {
+                    assert_eq!(t.title, "Houle");
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    Some(b"\x89PNG\r\n\x1a\nIMG".to_vec())
+                })
+            },
+        );
+        let (_, cover) = publisher.publish(&file).expect("published");
+        let cover = cover.expect("cover url");
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "fetched only when asked");
+        let r = ureq::get(&cover).call().unwrap();
+        assert_eq!(r.header("Content-Type"), Some("image/png"));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(!covers.exists(), "no cover file written");
     }
 
     // ── Chromecast ──────────────────────────────────────────────────────────

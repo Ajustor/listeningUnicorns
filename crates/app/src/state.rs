@@ -1360,9 +1360,6 @@ impl App {
             self.toast("Hors connexion");
             return;
         }
-        if self.refused_while_casting(list) {
-            return;
-        }
         let ids: Vec<TrackId> = list.iter().map(|&i| self.tracks[i].id.clone()).collect();
         let res = services().player.lock().unwrap().play_queue(ids, index);
         self.after(res);
@@ -1378,9 +1375,6 @@ impl App {
             self.toast("Hors connexion");
             return;
         }
-        if self.refused_while_casting(list) {
-            return;
-        }
         let ids: Vec<TrackId> = list.iter().map(|&i| self.tracks[i].id.clone()).collect();
         let n = ids.len();
         let res = services().player.lock().unwrap().enqueue(ids);
@@ -1392,16 +1386,6 @@ impl App {
             });
         }
         self.after(res);
-    }
-
-    /// Titles of servers cannot be cast yet: while casting, a list holding
-    /// one is refused, with a toast.
-    fn refused_while_casting(&mut self, list: &[usize]) -> bool {
-        let refused = services().audio.is_remote() && list.iter().any(|&i| self.is_remote(i));
-        if refused {
-            self.toast("Cast des titres en streaming : bientôt");
-        }
-        refused
     }
 
     /// What the player could not play, shown once. A title of a server that
@@ -1544,21 +1528,6 @@ impl App {
 
     /// Moves playback onto `device` (the answer comes as a message).
     pub fn cast_to(&mut self, device: CastDevice) {
-        // Titles of servers cannot be cast yet.
-        let streamed = {
-            // Player, then the remote titles: the order the player takes them in.
-            let p = services().player.lock().unwrap();
-            let remote = services().remote_tracks.read().unwrap_or_else(|e| e.into_inner());
-            p.queue()
-                .tracks()
-                .iter()
-                .chain(p.get_state().current_track_id.as_ref())
-                .any(|id| remote.contains_key(id))
-        };
-        if streamed {
-            self.toast("Cast des titres en streaming : bientôt");
-            return;
-        }
         if let Some(hub) = &self.cast {
             // A Chromecast takes a while to start its receiver: its row
             // says so until the cast starts or fails.
