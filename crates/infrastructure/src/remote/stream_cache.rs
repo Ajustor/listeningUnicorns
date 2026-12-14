@@ -9,6 +9,7 @@
 //! Ordre des verrous : `state`, puis celui d'un téléchargement (`Download::progress`),
 //! puis `clients`. Aucun verrou n'est tenu pendant un accès réseau.
 
+use crate::cast::growing::{CAST_IDLE_LIMIT, GrowingMedia, ReadSeek};
 use application::ports::media_resolver_port::{MediaResolver, Resolved};
 use application::ports::music_source_port::{MusicSourcePort, StreamBody};
 use domain::entities::source::{RemoteRef, SourceId};
@@ -21,7 +22,7 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// La lecture peut commencer dès que ce début du fichier est arrivé.
 const READY_BYTES: u64 = 512 * 1024;
@@ -192,6 +193,8 @@ struct State {
     downloads: HashMap<String, Arc<Download>>,
     current: Option<RemoteRef>,
     next: Option<RemoteRef>,
+    /// Clés des fichiers partagés (cast) : jamais effacées par `evict`.
+    shared: HashSet<String>,
 }
 
 impl State {
@@ -331,7 +334,17 @@ impl StreamCache {
             file,
             pos: 0,
             download,
+            idle: None,
         })
+    }
+
+    /// Remplace les fichiers partagés : ils ne sont pas effacés tant qu'ils le restent.
+    pub fn set_shared(&self, paths: Vec<PathBuf>) {
+        let keys = paths
+            .iter()
+            .filter_map(|p| Some(p.file_stem()?.to_str()?.to_string()))
+            .collect();
+        self.state.lock().unwrap().shared = keys;
     }
 
     /// Vrai tant que le fichier `path` se télécharge : sa lecture peut attendre des octets.
@@ -383,6 +396,7 @@ impl StreamCache {
             file,
             pos: 0,
             download: d.clone(),
+            idle: None,
         };
         let download = d.clone();
         let spawned = std::thread::Builder::new()
@@ -645,7 +659,7 @@ impl StreamCache {
     }
 
     /// Ramène le dossier sous le plafond en effaçant les fichiers lus il y a le plus
-    /// longtemps, sauf le titre en cours, le suivant et ceux qui se téléchargent.
+    /// longtemps, sauf le titre en cours, le suivant, les fichiers partagés et ceux qui se téléchargent.
     fn evict(&self, st: &State) {
         let files = files_by_key(&self.dir);
         let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
@@ -656,7 +670,7 @@ impl StreamCache {
         let keep: HashSet<&String> = st.downloads.keys().collect();
         let mut old: Vec<(SystemTime, &Vec<(String, PathBuf)>)> = files
             .iter()
-            .filter(|(k, _)| !keep.contains(k) && !st.wanted(k))
+            .filter(|(k, _)| !keep.contains(k) && !st.wanted(k) && !st.shared.contains(*k))
             .filter_map(|(_, f)| {
                 let media = complete_media(f)?;
                 let read = std::fs::metadata(media).and_then(|m| m.modified()).ok()?;
@@ -792,11 +806,29 @@ impl MediaResolver for StreamCache {
     }
 }
 
+impl GrowingMedia for StreamCache {
+    fn open_growing(&self, path: &Path) -> Option<(Box<dyn ReadSeek>, Option<u64>)> {
+        let reader = self.open_reader(path)?.with_idle_limit(CAST_IDLE_LIMIT);
+        let total = reader.byte_len();
+        Some((Box::new(reader), total))
+    }
+
+    fn received_share(&self, path: &Path) -> Option<f64> {
+        StreamCache::received_share(self, path)
+    }
+
+    fn keep_shared(&self, paths: Vec<PathBuf>) {
+        self.set_shared(paths);
+    }
+}
+
 /// Lecture d'un fichier qui grossit : attend les octets qui manquent au lieu de finir.
 pub struct GrowingReader {
     file: File,
     pos: u64,
     download: Arc<Download>,
+    /// Délai sans octet nouveau au bout duquel une attente échoue ; `None` : sans limite.
+    idle: Option<Duration>,
 }
 
 /// Textes fixes : jamais l'erreur du flux, qui peut porter l'URL.
@@ -804,11 +836,42 @@ fn stopped() -> std::io::Error {
     std::io::Error::other("téléchargement arrêté")
 }
 
+fn idle() -> std::io::Error {
+    std::io::Error::new(ErrorKind::TimedOut, "aucun octet reçu")
+}
+
 fn network() -> std::io::Error {
     std::io::Error::other("lecture impossible (réseau)")
 }
 
 impl GrowingReader {
+    /// Les attentes échouent (`TimedOut`) après `limit` sans octet nouveau.
+    pub fn with_idle_limit(mut self, limit: Duration) -> Self {
+        self.idle = Some(limit);
+        self
+    }
+
+    /// Attend un changement du téléchargement. Avec une limite, le délai repart à chaque
+    /// progrès de `received` (`seen`) ; sans progrès avant son terme, l'attente échoue.
+    fn wait_change<'a>(
+        &self,
+        p: MutexGuard<'a, Progress>,
+        seen: &mut (u64, Instant),
+    ) -> std::io::Result<MutexGuard<'a, Progress>> {
+        let d = &self.download;
+        let Some(limit) = self.idle else {
+            return Ok(d.changed.wait(p).unwrap());
+        };
+        if p.received != seen.0 {
+            *seen = (p.received, Instant::now());
+        }
+        let left = limit.saturating_sub(seen.1.elapsed());
+        if left.is_zero() {
+            return Err(idle());
+        }
+        Ok(d.changed.wait_timeout(p, left).unwrap().0)
+    }
+
     /// Taille du fichier entier, si le serveur l'a donnée.
     pub fn byte_len(&self) -> Option<u64> {
         self.download.lock().total
@@ -819,13 +882,14 @@ impl GrowingReader {
     fn wait_until(&self, target: u64) -> std::io::Result<u64> {
         let d = &self.download;
         let mut p = d.lock();
+        let mut seen = (p.received, Instant::now());
         loop {
             match p.status {
                 Status::Cancelled => return Err(stopped()),
                 _ if p.received >= target => return Ok(p.received),
                 Status::Complete => return Ok(p.received),
                 Status::Failed | Status::Unavailable => return Err(p.read_error()),
-                Status::Running => p = d.changed.wait(p).unwrap(),
+                Status::Running => p = self.wait_change(p, &mut seen)?,
             }
         }
     }
@@ -834,13 +898,14 @@ impl GrowingReader {
     fn wait_total(&self) -> std::io::Result<u64> {
         let d = &self.download;
         let mut p = d.lock();
+        let mut seen = (p.received, Instant::now());
         loop {
             match (p.status, p.total) {
                 (Status::Cancelled, _) => return Err(stopped()),
                 (_, Some(t)) => return Ok(t),
                 (Status::Complete, None) => return Ok(p.received),
                 (Status::Failed | Status::Unavailable, None) => return Err(p.read_error()),
-                (Status::Running, None) => p = d.changed.wait(p).unwrap(),
+                (Status::Running, None) => p = self.wait_change(p, &mut seen)?,
             }
         }
     }
@@ -1800,5 +1865,100 @@ mod tests {
         drop(ctl);
         cache.wait_idle();
         assert_eq!(files(dir.path()), left);
+    }
+
+    /// Lecteur sur `a`, servi à la main, avec 512 Kio déjà reçus.
+    fn manual_reader(dir: &Path, len: usize) -> (Arc<StreamCache>, GrowingReader, Sender<Cmd>) {
+        let src = SourceId::new();
+        let (fake, opens) = Fake::new(&[("a", bytes(len, 21))], &["a"]);
+        let cache = fast(dir, u64::MAX);
+        cache.set_client(src.clone(), fake);
+        let a = track(&src, "a");
+        cache.resolve(&a);
+        let ctl = opens.recv_timeout(WAIT).unwrap().2.unwrap();
+        ctl.send(Cmd::Bytes(512 * KIB)).unwrap();
+        cache.wait_received(&rref(&a), (512 * KIB) as u64);
+        let reader = cache.open_reader(&media_path(dir, &a)).unwrap();
+        (cache, reader, ctl)
+    }
+
+    #[test]
+    fn idle_limit_times_out_without_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_cache, reader, _ctl) = manual_reader(dir.path(), 900 * KIB);
+        let mut reader = reader.with_idle_limit(Duration::from_millis(200));
+        let mut head = vec![0u8; 512 * KIB];
+        reader.read_exact(&mut head).unwrap();
+        let t = std::time::Instant::now();
+        let err = reader.read(&mut [0u8; 16]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert_eq!(err.to_string(), "aucun octet reçu");
+    }
+
+    #[test]
+    fn idle_limit_resets_on_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_cache, reader, ctl) = manual_reader(dir.path(), 700 * KIB);
+        let mut reader = reader.with_idle_limit(Duration::from_millis(300));
+        let mut head = vec![0u8; 512 * KIB];
+        reader.read_exact(&mut head).unwrap();
+        let sender = std::thread::spawn(move || {
+            for _ in 0..7 {
+                std::thread::sleep(Duration::from_millis(150));
+                ctl.send(Cmd::Bytes(27 * KIB)).unwrap();
+            }
+            ctl.send(Cmd::Bytes(KIB * KIB)).unwrap();
+        });
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest.len(), 188 * KIB);
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn no_idle_limit_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_cache, mut reader, ctl) = manual_reader(dir.path(), 900 * KIB);
+        let mut head = vec![0u8; 512 * KIB];
+        reader.read_exact(&mut head).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            ctl.send(Cmd::Bytes(10 * KIB)).unwrap();
+        });
+        let mut b = [0u8; 8];
+        assert_eq!(reader.read(&mut b).unwrap(), 8);
+    }
+
+    #[test]
+    fn shared_files_are_not_evicted() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = SourceId::new();
+        let size = 100 * KIB;
+        let (fake, _opens) = Fake::new(
+            &[
+                ("x", bytes(size, 1)),
+                ("y", bytes(size, 2)),
+                ("z", bytes(size, 3)),
+            ],
+            &[],
+        );
+        let cache = fast(dir.path(), (150 * KIB) as u64);
+        cache.set_client(src.clone(), fake);
+        let (x, y, z) = (track(&src, "x"), track(&src, "y"), track(&src, "z"));
+        cache.resolve(&x);
+        cache.wait_idle();
+        cache.set_shared(vec![media_path(dir.path(), &x)]);
+        cache.resolve(&y);
+        cache.wait_idle();
+        assert!(media_path(dir.path(), &x).exists(), "fichier partagé gardé");
+
+        cache.set_shared(vec![]);
+        cache.resolve(&z);
+        cache.wait_idle();
+        assert!(
+            !media_path(dir.path(), &x).exists(),
+            "plus partagé : effacé"
+        );
     }
 }
