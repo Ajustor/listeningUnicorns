@@ -463,6 +463,9 @@ pub fn start(waker: Waker) {
                         }
                         failed || p.key() != before
                     });
+                    // The queue is kept even while the UI sleeps (Android, in
+                    // the background), where `poll` does not run.
+                    crate::resume::save_in_background();
                     if changed {
                         waker();
                     }

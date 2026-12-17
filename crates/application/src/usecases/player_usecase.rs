@@ -596,6 +596,9 @@ impl PlayerUseCase {
             }
             PlaybackStatus::Paused if self.audio.is_playing() => {
                 self.state.status = PlaybackStatus::Playing;
+                // Started from the output itself (a cast device): it holds
+                // the track now.
+                self.cold = false;
             }
             _ => {}
         }
@@ -760,6 +763,12 @@ impl PlayerUseCase {
         &self.queue
     }
 
+    /// Restored and not played yet: nothing is on the output, the position is
+    /// the state's (see `restore`).
+    pub fn is_cold(&self) -> bool {
+        self.cold
+    }
+
     /// What to keep for the next launch (`explored` is the app's to fill).
     pub fn snapshot(&self) -> SavedPlayback {
         SavedPlayback {
@@ -777,19 +786,25 @@ impl PlayerUseCase {
     /// The current track, if kept, shows paused at its position without
     /// anything sent to the output: play loads it there (see `cold`).
     pub fn restore(&mut self, saved: &SavedPlayback, keep: &dyn Fn(&TrackId) -> bool) {
-        let current = saved
-            .index
-            .and_then(|i| saved.tracks.get(i))
-            .filter(|id| keep(id))
-            .cloned();
         let tracks: Vec<TrackId> = saved.tracks.iter().filter(|id| keep(id)).cloned().collect();
         let original: Vec<TrackId> = saved.original.iter().filter(|id| keep(id)).cloned().collect();
-        // Where the current track lands once the dropped ones are gone.
-        let index = saved
-            .index
-            .filter(|_| current.is_some())
-            .map(|i| saved.tracks[..i].iter().filter(|id| keep(id)).count())
-            .filter(|&i| tracks.get(i) == current.as_ref());
+        // The current track, where it lands once the dropped ones are gone,
+        // and whether it is the saved one. Gone: the next kept one, else the
+        // one before, from its start.
+        let (index, same) = match saved.index.filter(|&i| i < saved.tracks.len()) {
+            None => (None, false),
+            Some(i) => {
+                let before = saved.tracks[..i].iter().filter(|id| keep(id)).count();
+                if keep(&saved.tracks[i]) {
+                    (Some(before), true)
+                } else if before < tracks.len() {
+                    (Some(before), false)
+                } else {
+                    (before.checked_sub(1), false)
+                }
+            }
+        };
+        let current = index.and_then(|i| tracks.get(i)).cloned();
         self.queue = Queue::restore(original, tracks, index, saved.shuffle);
         self.state.shuffle = saved.shuffle;
         self.state.repeat = saved.repeat;
@@ -797,7 +812,7 @@ impl PlayerUseCase {
         self.resume_at = None;
         self.external = None;
         self.before_external = None;
-        match current.filter(|_| index.is_some()) {
+        match current {
             Some(id) => {
                 let duration = self
                     .repository
@@ -808,8 +823,12 @@ impl PlayerUseCase {
                     .flatten()
                     .and_then(|t| t.duration)
                     .unwrap_or(Duration::ZERO);
-                let position = Duration::try_from_secs_f64(saved.position_secs.max(0.0))
-                    .unwrap_or(Duration::ZERO);
+                let position = if same {
+                    Duration::try_from_secs_f64(saved.position_secs.max(0.0))
+                        .unwrap_or(Duration::ZERO)
+                } else {
+                    Duration::ZERO
+                };
                 self.state.current_track_id = Some(id);
                 self.state.duration = duration;
                 self.state.position = position;

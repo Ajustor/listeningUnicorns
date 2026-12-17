@@ -1234,16 +1234,54 @@ fn resume_here_after_restore_loads_the_track_paused() {
 }
 
 #[test]
-fn restore_drops_missing_tracks_and_a_missing_current() {
+fn restore_moves_on_to_the_next_track_when_the_current_is_gone() {
     let (mut p, audio, ids) = setup(3);
     let gone = ids[1].clone();
     p.restore(&saved(&ids, 1, 42.0), &|id| *id != gone);
     assert_eq!(p.queue().tracks(), &[ids[0].clone(), ids[2].clone()][..]);
-    assert_eq!(p.queue().current_index(), None);
+    assert_eq!(p.queue().current_index(), Some(1));
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[2]));
+    assert_eq!(p.get_state().status, PlaybackStatus::Paused);
+    // Not where the gone one was: the next one from its start.
+    assert_eq!(p.get_state().position, Duration::ZERO);
+    assert!(audio.played.lock().unwrap().is_empty());
+    p.toggle_play_pause().unwrap();
+    assert_eq!(*audio.played.lock().unwrap(), vec![PathBuf::from("/m/2.mp3")]);
+    assert_eq!(*audio.starts.lock().unwrap(), vec![Duration::ZERO]);
+}
+
+#[test]
+fn restore_falls_back_to_the_previous_track_when_the_last_is_gone() {
+    let (mut p, _, ids) = setup(3);
+    let gone = ids[2].clone();
+    p.restore(&saved(&ids, 2, 42.0), &|id| *id != gone);
+    assert_eq!(p.queue().current_index(), Some(1));
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    assert_eq!(p.get_state().position, Duration::ZERO);
+}
+
+#[test]
+fn restore_with_nothing_left_is_stopped() {
+    let (mut p, audio, ids) = setup(2);
+    p.restore(&saved(&ids, 1, 42.0), &|_| false);
+    assert!(p.queue().is_empty());
     assert_eq!(p.get_state().current_track_id, None);
     assert_eq!(p.get_state().status, PlaybackStatus::Stopped);
     p.toggle_play_pause().unwrap();
     assert!(audio.played.lock().unwrap().is_empty());
+}
+
+#[test]
+fn output_playing_after_restore_ends_the_cold_state() {
+    // A cast device started from its own remote: the output plays.
+    let (mut p, audio, ids) = setup(3);
+    p.restore(&saved(&ids, 1, 42.0), &|_| true);
+    assert!(p.is_cold());
+    p.follow_output();
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert!(!p.is_cold());
+    p.seek(Duration::from_secs(10)).unwrap();
+    assert_eq!(*audio.seeks.lock().unwrap(), vec![Duration::from_secs(10)]);
 }
 
 #[test]

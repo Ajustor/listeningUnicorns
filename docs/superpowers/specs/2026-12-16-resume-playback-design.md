@@ -15,8 +15,8 @@ bon titre et au bon moment, comme s'il ne l'avait jamais fermée.
 - À la réouverture : titre en cours chargé **en pause** à la position gardée ;
   lecture le relance. Rien ne démarre seul.
 - Un titre introuvable au retour (fichier supprimé, album retiré) est retiré de
-  la file sans bloquer le reste. Si le titre en cours a disparu, rien n'est en
-  cours, la file reste.
+  la file sans bloquer le reste. Si le titre en cours a disparu, le suivant
+  (sinon le précédent) devient le titre en cours, depuis son début.
 
 ## Non-objectifs
 
@@ -70,7 +70,9 @@ bon titre et au bon moment, comme s'il ne l'avait jamais fermée.
   chargée et que les catalogues des sources sont lus, et seulement si le
   lecteur n'a encore rien en file. Les titres explorés gardés sont republiés
   (comme `publish_played`) avant de restaurer.
-- **Enregistrement** : dans la boucle `poll`, l'app compare l'état du lecteur au
+- **Enregistrement** : dans la boucle `poll` et dans le fil de lecture
+  (`session`, qui tourne aussi quand l'interface dort en arrière-plan sur
+  Android), l'app compare l'état du lecteur au
   dernier enregistré ; elle écrit (sur un fil à part) quand la file, l'index,
   l'aléatoire, la répétition ou l'état lecture/pause change, quand l'app passe
   en arrière-plan, ou quand la position a bougé d'au moins 5 s pendant la

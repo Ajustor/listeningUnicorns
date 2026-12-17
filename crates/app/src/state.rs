@@ -21,7 +21,6 @@ use application::catalog::saved_catalog;
 use application::usecases::download_usecase::{DownloadEvent, DownloadUseCase, JobId};
 use application::usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase};
 use domain::entities::cast::{CastDevice, DeviceKind};
-use domain::entities::playback::SavedPlayback;
 use domain::entities::player_state::{PlaybackStatus, RepeatMode};
 use domain::entities::source::{
     RemoteAlbum, RemoteArtist, RemoteRef, RemoteTrack, SearchResults, Source, SourceId, SourceKind,
@@ -35,6 +34,7 @@ use infrastructure::persistence::download_index::DownloadIndex;
 use infrastructure::persistence::library_index::JsonLibraryIndex;
 use infrastructure::persistence::source_store::SourceStore;
 use infrastructure::persistence::playback_store::PlaybackStore;
+use crate::resume::{self, Saver};
 use infrastructure::persistence::saved_albums_store::SavedAlbumsStore;
 use infrastructure::remote::bandcamp::{self, BandcampClient};
 use infrastructure::remote::internet_archive::{self, ArchiveClient};
@@ -509,23 +509,6 @@ impl View {
             View::Remote(_) | View::RemoteArtist(..) | View::RemoteAlbum(..)
         )
     }
-}
-
-/// What `playback.json` is compared on: a change is written at once.
-#[derive(Clone, PartialEq)]
-pub(crate) struct PlaybackKey {
-    tracks: Vec<TrackId>,
-    original: Vec<TrackId>,
-    index: Option<usize>,
-    shuffle: bool,
-    repeat: RepeatMode,
-    status: PlaybackStatus,
-    foreground: bool,
-}
-
-/// While playing, the position is written again once it moved 5 s.
-pub(crate) fn position_due(saved: f64, now: f64) -> bool {
-    (now - saved).abs() >= 5.0
 }
 
 /// What the UI shows of the player, refreshed on every poll.
@@ -1068,16 +1051,11 @@ pub struct App {
     explored: HashMap<TrackId, Track>,
     /// What the source gave for each explored title: kept with the queue.
     explored_refs: HashMap<TrackId, RemoteTrack>,
-    /// Where the queue is kept between launches (none without a configuration
-    /// folder).
-    playback_store: Option<PlaybackStore>,
-    /// The kept queue was given back to the player (or one already played):
-    /// saving starts only then, else an empty queue would overwrite it.
+    /// Keeps the queue between launches (none without a configuration
+    /// folder); shared with the playback thread (see `resume`).
+    saver: Option<Arc<Mutex<Saver>>>,
+    /// `restore_playback` ran (once per launch).
     pub(crate) restored: bool,
-    /// What was last written, and at which position.
-    playback_saved: Option<(PlaybackKey, f64)>,
-    /// The writer thread (started on the first write).
-    playback_tx: Option<Sender<Option<SavedPlayback>>>,
     /// Where the added albums are saved (none without a configuration folder).
     saved_store: Option<SavedAlbumsStore>,
     /// Sources whose catalog is being synced.
@@ -1228,10 +1206,10 @@ impl App {
             resync: HashSet::new(),
             explored: HashMap::new(),
             explored_refs: HashMap::new(),
-            playback_store: config.as_ref().map(|dir| PlaybackStore::new(dir.clone())),
+            saver: config
+                .as_ref()
+                .map(|dir| Arc::new(Mutex::new(Saver::new(PlaybackStore::new(dir.clone()))))),
             restored: false,
-            playback_saved: None,
-            playback_tx: None,
             sync_started: HashMap::new(),
             catalogs_loading: false,
             online: true,
@@ -2585,13 +2563,19 @@ impl App {
             return;
         }
         self.restored = true;
-        let Some(store) = self.playback_store.clone() else {
+        let Some(saver) = self.saver.clone() else {
             return;
         };
-        if !services().player.lock().unwrap_or_else(|e| e.into_inner()).queue().is_empty() {
-            return;
-        }
-        let Some(saved) = store.load() else {
+        let saved = {
+            let p = services().player.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sv = saver.lock().unwrap_or_else(|e| e.into_inner());
+            sv.restored = true;
+            if !p.queue().is_empty() || p.external().is_some() {
+                return;
+            }
+            sv.load()
+        };
+        let Some(saved) = saved else {
             return;
         };
         self.publish_played(&saved.explored);
@@ -2604,90 +2588,32 @@ impl App {
         {
             let mut p = services().player.lock().unwrap_or_else(|e| e.into_inner());
             p.restore(&saved, &|id| known.contains(id));
+            // What is on disk already says this: no write until something changes.
+            saver.lock().unwrap_or_else(|e| e.into_inner()).mark_saved(&p);
         }
         self.prune_explored();
-        // What is on disk already says this: no write until something changes.
-        let (key, position) = self.playback_state();
-        self.playback_saved = Some((key, position));
         self.refresh();
     }
 
-    /// What the player holds now, as compared and as written.
-    fn playback_state(&self) -> (PlaybackKey, f64) {
-        let p = services().player.lock().unwrap_or_else(|e| e.into_inner());
-        let snap = p.snapshot();
-        let position = snap.position_secs;
-        let key = PlaybackKey {
-            tracks: snap.tracks,
-            original: snap.original,
-            index: snap.index,
-            shuffle: snap.shuffle,
-            repeat: snap.repeat,
-            status: p.get_state().status,
-            foreground: platform::is_foreground(),
-        };
-        (key, position)
-    }
-
-    /// Writes the queue when it changed (tracks, order, current, shuffle,
-    /// repeat, play / pause, on screen or not) or when playback moved 5 s.
-    /// Nothing before `restore_playback`. An empty queue removes the file.
+    /// Writes the queue when it changed (see `Saver::save_if_changed`); the
+    /// playback thread does the same while the UI sleeps.
     pub(crate) fn save_playback_if_changed(&mut self) {
-        if !self.restored || self.playback_store.is_none() {
+        let Some(saver) = &self.saver else {
             return;
-        }
-        let (key, position) = self.playback_state();
-        let due = match &self.playback_saved {
-            None => true,
-            Some((last, at)) => {
-                *last != key
-                    || (key.status == PlaybackStatus::Playing && position_due(*at, position))
-            }
         };
-        if !due {
-            return;
+        let p = services().player.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sv = saver.lock().unwrap_or_else(|e| e.into_inner());
+        if sv.explored != self.explored_refs {
+            sv.explored = self.explored_refs.clone();
         }
-        let write = (!key.tracks.is_empty()).then(|| SavedPlayback {
-            explored: key
-                .tracks
-                .iter()
-                .filter_map(|id| self.explored_refs.get(id).cloned())
-                .collect(),
-            tracks: key.tracks.clone(),
-            original: key.original.clone(),
-            index: key.index,
-            shuffle: key.shuffle,
-            repeat: key.repeat,
-            position_secs: position,
-        });
-        self.playback_saved = Some((key, position));
-        self.send_playback(write);
+        sv.save_if_changed(&p);
     }
 
-    /// Hands a write (`None`: remove the file) to the writer thread, which
-    /// only ever writes the latest one, in order.
-    fn send_playback(&mut self, write: Option<SavedPlayback>) {
-        let Some(store) = self.playback_store.clone() else {
-            return;
-        };
-        let tx = self.playback_tx.get_or_insert_with(|| {
-            let (tx, rx) = channel::<Option<SavedPlayback>>();
-            std::thread::spawn(move || {
-                while let Ok(mut next) = rx.recv() {
-                    while let Ok(newer) = rx.try_recv() {
-                        next = newer;
-                    }
-                    match next {
-                        Some(p) => {
-                            let _ = store.save(&p);
-                        }
-                        None => store.clear(),
-                    }
-                }
-            });
-            tx
-        });
-        let _ = tx.send(write);
+    /// Hands the saver to the playback thread (launch, not in tests).
+    pub(crate) fn share_saver(&self) {
+        if let Some(saver) = &self.saver {
+            resume::share(saver.clone());
+        }
     }
 
     /// Lets the player find titles of a page that are not in the library.
@@ -4485,6 +4411,7 @@ pub fn setup(s: &mut App, waker: Waker) {
     let _ = DOWNLOAD_WAKER.set(waker.clone());
     *DOWNLOAD_SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some((s.tx.clone(), s.book.clone()));
     if !s.demo {
+        s.share_saver();
         session::start(waker.clone());
     }
     s.waker = Some(waker);

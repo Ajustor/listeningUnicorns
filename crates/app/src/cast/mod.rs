@@ -576,7 +576,14 @@ impl Inner {
             // its source failed is skipped first.
             let path = p.current_file();
             let status = p.get_state().status;
-            (path, audio.position(), status == PlaybackStatus::Playing)
+            // Restored at launch and not played yet: nothing is on the
+            // output, the position is the player's.
+            let position = if p.is_cold() {
+                p.get_state().position
+            } else {
+                audio.position()
+            };
+            (path, position, status == PlaybackStatus::Playing)
         };
         let _ = audio.pause();
         if let Some(path) = &path {

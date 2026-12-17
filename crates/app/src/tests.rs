@@ -4345,6 +4345,36 @@ mod cast {
     }
 
     #[test]
+    fn cast_right_after_restore_starts_at_the_restored_position() {
+        let dir = super::config_dir().join("music");
+        let tracks = vec![song(&dir, "Sel", true), song(&dir, "Phare", true)];
+        let a = Device::new("Pixel 8", tracks.clone());
+        let b = Device::new("Salon", Vec::new());
+        {
+            let ids: Vec<_> = tracks.iter().map(|t| t.id.clone()).collect();
+            let saved = domain::entities::playback::SavedPlayback {
+                tracks: ids.clone(),
+                original: ids,
+                index: Some(1),
+                shuffle: false,
+                repeat: domain::entities::player_state::RepeatMode::None,
+                position_secs: 42.0,
+                explored: Vec::new(),
+            };
+            a.player.lock().unwrap().restore(&saved, &|_| true);
+        }
+        a.hub.cast_to(b.device());
+        assert_eq!(b.answer_pair(true), "Pixel 8");
+        assert_eq!(a.started(), "Salon");
+        until("the receiver loads it", || !b.local.plays().is_empty());
+        let (_, start) = b.local.plays()[0].clone();
+        assert!(
+            start.abs_diff(Duration::from_secs(42)) <= Duration::from_secs(1),
+            "starts at the restored position, not {start:?}"
+        );
+    }
+
+    #[test]
     fn cast_back_resumes_locally() {
         let dir = super::config_dir().join("music");
         let tracks = vec![song(&dir, "Sel", true)];
@@ -6081,9 +6111,7 @@ mod resume {
         wait_disk(&dir, |d| d.is_some_and(|d| d.index == Some(1)));
 
         // Position moves while playing: under 5 s nothing, at 5 s written.
-        assert!(!crate::state::position_due(10.0, 13.0));
-        assert!(crate::state::position_due(10.0, 15.0));
-        assert!(crate::state::position_due(15.0, 10.0));
+        // (The 5 s / 1 s rule itself: `resume::tests`.)
     }
 
     #[test]
@@ -6101,6 +6129,31 @@ mod resume {
         let _ = services().player.lock().unwrap().stop();
         s.save_playback_if_changed();
         wait_disk(&dir, |d| d.is_some_and(|d| d.tracks == ids));
+    }
+
+    #[test]
+    fn the_playback_thread_saves_while_the_ui_sleeps() {
+        let (mut s, dir) = app_with(None);
+        let ids = library_ids(&s);
+        PlaybackStore::new(dir.clone()).save(&saved(ids.clone(), 0, 0.0)).unwrap();
+        s.restore_playback();
+        s.share_saver();
+        // Changed without the UI's poll: only the playback thread's call.
+        services().player.lock().unwrap().set_queue(vec![ids[2].clone()]);
+        crate::resume::save_in_background();
+        let want = ids[2].clone();
+        wait_disk(&dir, |d| d.is_some_and(|d| d.tracks == vec![want.clone()]));
+    }
+
+    #[test]
+    fn a_seek_while_paused_is_saved() {
+        let (mut s, dir) = app_with(None);
+        let ids = library_ids(&s);
+        PlaybackStore::new(dir.clone()).save(&saved(ids.clone(), 1, 30.0)).unwrap();
+        s.restore_playback();
+        let _ = services().player.lock().unwrap().seek(Duration::from_secs(90));
+        s.save_playback_if_changed();
+        wait_disk(&dir, |d| d.is_some_and(|d| d.position_secs == 90.0));
     }
 
     #[test]
