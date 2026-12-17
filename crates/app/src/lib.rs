@@ -180,6 +180,19 @@ pub fn spec() -> AppSpec<state::App> {
                 s.go(state::View::Album(0));
                 s.open_album_artist_sheet(0);
             }),
+            ("playlists", |s| {
+                state::demo_scene(s);
+                s.demo_playlists();
+                s.go(state::View::Playlists);
+            }),
+            ("playlist", |s| {
+                state::demo_scene(s);
+                if let Some(id) = s.demo_playlists() {
+                    s.go(state::View::Playlists);
+                    s.go(state::View::Playlist(id));
+                    s.open_track_menu(vec![0], Some((s.playlists.all()[0].id.clone(), 1)));
+                }
+            }),
             ("cast", |s| {
                 state::demo_scene(s);
                 s.demo_cast();

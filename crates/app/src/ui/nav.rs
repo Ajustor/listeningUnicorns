@@ -6,10 +6,11 @@ use super::theme::{Palette, SNAPPY, font};
 use crate::icons;
 use crate::state::{App, View};
 
-const ITEMS: [(&str, &Icon, View); 4] = [
+const ITEMS: [(&str, &Icon, View); 5] = [
     ("Titres", &icons::MUSIC, View::Tracks),
     ("Albums", &icons::DISC, View::Albums),
     ("Artistes", &icons::ARTIST, View::Artists),
+    ("Playlists", &icons::QUEUE, View::Playlists),
     ("Réglages", &icons::SETTINGS, View::Settings),
 ];
 
@@ -25,6 +26,7 @@ fn section_of(v: &View, history: &[View]) -> View {
             .cloned()
             .filter(View::is_root)
             .unwrap_or(View::Albums),
+        View::Playlist(_) => View::Playlists,
         other => other.clone(),
     }
 }

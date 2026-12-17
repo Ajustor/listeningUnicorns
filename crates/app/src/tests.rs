@@ -2908,6 +2908,10 @@ mod remote {
         for _ in 0..10 {
             rt.frame(1.0 / 60.0);
         }
+        // The title's menu: « Ajouter à la file ».
+        assert!(rt.state.track_menu.is_some());
+        tap(&mut rt, "track-menu/enqueue");
+        assert!(rt.state.track_menu.is_none());
         let toasts: Vec<_> = rt.state.toasts.iter().map(|t| t.text.clone()).collect();
         clear_player(&fake);
         assert!(
@@ -6380,5 +6384,128 @@ mod playlists {
         assert!(!m.picking);
         s.close_track_menu();
         assert!(s.track_menu.is_none());
+    }
+}
+
+mod playlists_ui {
+    use super::*;
+
+    fn titles(rt: &Runtime<App>, at: usize) -> Vec<String> {
+        rt.state.playlists.all()[at]
+            .entries
+            .iter()
+            .map(|e| e.title.clone())
+            .collect()
+    }
+
+    fn settle(rt: &mut Runtime<App>) {
+        rt.invalidate();
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn right_click(rt: &mut Runtime<App>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} is on screen"));
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    /// The row of a title on an album page.
+    fn album_row(rt: &Runtime<App>, title: &str) -> String {
+        let id = &rt.state.tracks.iter().find(|t| t.title == title).unwrap().id;
+        format!("album-rows/{id}")
+    }
+
+    fn open_album(rt: &mut Runtime<App>, title: &str) {
+        let a = rt.state.albums.iter().position(|a| a.title == title).unwrap();
+        rt.state.go(View::Album(a));
+        settle(rt);
+    }
+
+    fn type_name(rt: &mut Runtime<App>, name: &str) {
+        rt.state.name_sheet.as_mut().expect("the name sheet is open").name =
+            rune::TextEdit::new(name);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn playlists_tab_creates_a_playlist() {
+        let mut rt = runtime((390.0, 844.0));
+        tap(&mut rt, "tab/3");
+        assert_eq!(rt.state.view, View::Playlists);
+        tap(&mut rt, "playlists/new");
+        type_name(&mut rt, "Route");
+        tap(&mut rt, "name-sheet/ok");
+        assert!(rt.state.name_sheet.is_none());
+        assert_eq!(rt.state.playlists.all()[0].name, "Route");
+        tap(&mut rt, "playlists/item/0");
+        assert!(matches!(rt.state.view, View::Playlist(_)));
+        // The tab stays on Playlists while a playlist is open.
+        assert!(rt.find("tab/3").is_some());
+    }
+
+    #[test]
+    fn long_press_adds_a_track_to_a_playlist() {
+        let mut rt = runtime((1200.0, 800.0));
+        rt.state.create_playlist("Route");
+        open_album(&mut rt, "Marées");
+        let row = album_row(&rt, "Sel");
+        right_click(&mut rt, &row);
+        tap(&mut rt, "track-menu/add");
+        tap(&mut rt, "track-menu/pick/0");
+        assert!(rt.state.track_menu.is_none());
+        assert_eq!(titles(&rt, 0), ["Sel"]);
+
+        // « Nouvelle playlist… » from the menu creates it with the title.
+        right_click(&mut rt, &row);
+        tap(&mut rt, "track-menu/add");
+        tap(&mut rt, "track-menu/new");
+        type_name(&mut rt, "Matin");
+        tap(&mut rt, "name-sheet/ok");
+        assert_eq!(rt.state.playlists.all()[1].name, "Matin");
+        assert_eq!(titles(&rt, 1), ["Sel"]);
+    }
+
+    #[test]
+    fn playlist_page_moves_and_removes() {
+        let mut rt = runtime((1200.0, 800.0));
+        let id = rt.state.create_playlist("Route").unwrap();
+        let list: Vec<usize> = ["Sel", "Phare", "Oasis"]
+            .iter()
+            .map(|t| rt.state.tracks.iter().position(|x| x.title == *t).unwrap())
+            .collect();
+        rt.state.add_to_playlist(&id, &list);
+        rt.state.go(View::Playlists);
+        rt.state.go(View::Playlist(id.clone()));
+        settle(&mut rt);
+        let open_menu =
+            |rt: &mut Runtime<App>, row: usize| right_click(rt, &format!("playlist/row/{row}"));
+        open_menu(&mut rt, 2);
+        assert!(rt.find("track-menu/down").is_none(), "last: no « Descendre »");
+        tap(&mut rt, "track-menu/up");
+        assert_eq!(titles(&rt, 0), ["Sel", "Oasis", "Phare"]);
+        open_menu(&mut rt, 0);
+        assert!(rt.find("track-menu/up").is_none(), "first: no « Monter »");
+        tap(&mut rt, "track-menu/remove");
+        assert_eq!(titles(&rt, 0), ["Oasis", "Phare"]);
+
+        tap(&mut rt, "playlist/delete");
+        tap(&mut rt, "playlist/delete/yes");
+        assert!(rt.state.playlists.all().is_empty());
+        assert_eq!(rt.state.view, View::Playlists);
+    }
+
+    #[test]
+    fn album_page_adds_the_whole_album() {
+        let mut rt = runtime((1200.0, 800.0));
+        rt.state.create_playlist("Route");
+        open_album(&mut rt, "Marées");
+        tap(&mut rt, "album/playlist");
+        tap(&mut rt, "track-menu/pick/0");
+        assert_eq!(titles(&rt, 0), ["Sel", "Phare", "Écume"]);
     }
 }

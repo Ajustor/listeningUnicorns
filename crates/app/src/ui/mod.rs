@@ -9,6 +9,7 @@ pub mod folders;
 pub mod library;
 pub mod nav;
 pub mod player;
+pub mod playlists;
 pub mod remote;
 pub mod settings;
 pub mod sources;
@@ -90,6 +91,15 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     {
         root = root.child(sheet);
     }
+    if let Some(m) = playlists::track_menu(s, &p, w, h, safe) {
+        root = root.child(m);
+    }
+    if let Some(n) = playlists::name_sheet(s, &p, w, h, safe) {
+        root = root.child(n);
+    }
+    if let Some(d) = playlists::delete_dialog(s, &p, w, h) {
+        root = root.child(d);
+    }
     if let Some(d) = cast::pair_dialog(s, &p, w, h) {
         root = root.child(d);
     }
@@ -141,6 +151,20 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.pending_delete_count().is_some() && ev.key == Key::Escape {
         s.cancel_delete_remote();
         return true;
+    }
+    if ev.key == Key::Escape {
+        if s.playlist_delete_ask.is_some() {
+            s.confirm_delete_playlist(false);
+            return true;
+        }
+        if s.name_sheet.is_some() {
+            s.close_name_sheet();
+            return true;
+        }
+        if s.track_menu.is_some() {
+            s.close_track_menu();
+            return true;
+        }
     }
     if s.album_artist_sheet.is_some() && ev.key == Key::Escape {
         s.close_album_artist_sheet();

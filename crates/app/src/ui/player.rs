@@ -628,7 +628,21 @@ fn queue_panel(s: &App, p: &Palette) -> El {
         .radius(18.0)
         .fill(Color::BLACK.alpha(0.25))
         .transition(Transition::opacity().combined(Transition::offset(0.0, 20.0)))
-        .child(text("À suivre").font(font::H2).color(p.text))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text("À suivre").font(font::H2).color(p.text).grow(1.0))
+                .child(super::widgets::pill(
+                    "queue/save",
+                    None,
+                    "Enregistrer comme playlist",
+                    false,
+                    p,
+                    |s: &mut App| s.open_name_sheet(crate::state::NamePurpose::SaveQueue),
+                )),
+        )
         .child(
             col()
                 .w_full()

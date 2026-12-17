@@ -198,6 +198,19 @@ impl App {
         Some(id)
     }
 
+    /// Preview scenes: two playlists from the demo library, the first one's
+    /// id.
+    pub fn demo_playlists(&mut self) -> Option<PlaylistId> {
+        let n = self.tracks.len();
+        let first = self.playlists.create("Route du dimanche")?;
+        let picks: Vec<usize> = (0..n.min(6)).collect();
+        self.playlists.add(&first, self.entries_of(&picks));
+        let second = self.playlists.create("Concentration")?;
+        let picks: Vec<usize> = (0..n.min(3)).rev().collect();
+        self.playlists.add(&second, self.entries_of(&picks));
+        Some(first)
+    }
+
     // ── Menus ───────────────────────────────────────────────────────────────
 
     pub fn open_track_menu(&mut self, tracks: Vec<usize>, from: Option<(PlaylistId, usize)>) {

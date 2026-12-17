@@ -32,8 +32,8 @@ pub fn content(s: &App, cx: &mut Cx<App>, p: &Palette, wide: bool) -> El {
         View::Remote(_) | View::RemoteArtist(..) | View::RemoteAlbum(..) => {
             super::remote::page(s, p, pad, wide)
         }
-        // Task 3 draws them.
-        View::Playlists | View::Playlist(_) => el(),
+        View::Playlists => super::playlists::page(s, p, pad),
+        View::Playlist(id) => super::playlists::playlist_page(s, id, p, pad),
     };
 
     // Soft halo of the current artwork's colour behind the header.
@@ -527,9 +527,9 @@ pub fn track_row(s: &App, list: &Rc<Vec<usize>>, pos: usize, with_art: bool, p: 
         .motion(SNAPPY)
         .opacity(if remote && !s.online { 0.5 } else { 1.0 })
         .on_press(move |s: &mut App| s.play_list(&list, pos))
-        // The only entry of a menu: long press (phone) or right click (desktop).
-        .on_long_press(move |s: &mut App, _, _| s.enqueue(&[ti]))
-        .on_secondary_press(move |s: &mut App, _, _| s.enqueue(&[ti]))
+        // The title's menu: long press (phone) or right click (desktop).
+        .on_long_press(move |s: &mut App, _, _| s.open_track_menu(vec![ti], None))
+        .on_secondary_press(move |s: &mut App, _, _| s.open_track_menu(vec![ti], None))
         .child(lead)
         .child(
             col()
@@ -1056,6 +1056,17 @@ fn album_page(s: &App, a: usize, p: &Palette, pad: f32, wide: bool) -> El {
                     {
                         let list = list.clone();
                         move |s: &mut App| s.enqueue(&list)
+                    },
+                ))
+                .child(pill(
+                    "album/playlist",
+                    None,
+                    "Ajouter à une playlist",
+                    false,
+                    p,
+                    {
+                        let list = list.clone();
+                        move |s: &mut App| s.open_playlist_picker(list.to_vec())
                     },
                 ))
                 .children(download.map(|(source, item)| {
