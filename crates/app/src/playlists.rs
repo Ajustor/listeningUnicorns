@@ -13,8 +13,9 @@ use crate::state::{App, Msg, View, services};
 /// Le menu d'un titre (appui long / clic droit).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrackMenu {
-    /// Les titres concernés (indices de bibliothèque) : un titre, ou un album.
-    pub tracks: Vec<usize>,
+    /// Les titres concernés : un titre, ou un album. Par identifiant : la
+    /// bibliothèque peut être reconstruite pendant que le menu est ouvert.
+    pub tracks: Vec<TrackId>,
     /// Ouvert depuis une playlist : laquelle et quelle position.
     pub from: Option<(PlaylistId, usize)>,
     /// Le choix d'une playlist où ajouter est affiché.
@@ -26,7 +27,7 @@ pub struct TrackMenu {
 pub enum NamePurpose {
     /// Une nouvelle playlist, qui reçoit ensuite ces titres.
     Create {
-        then_add: Vec<usize>,
+        then_add: Vec<TrackId>,
     },
     Rename(PlaylistId),
     /// La file de lecture devient une playlist.
@@ -55,12 +56,32 @@ impl App {
 
     /// Les titres trouvés, et où tombe l'entrée `from` parmi eux (la première
     /// trouvée à partir d'elle).
+    /// Hors connexion, seuls les titres de l'appareil sont jouables.
     fn found(&self, id: &PlaylistId, from: usize) -> (Vec<usize>, usize) {
-        let all = self.playlist_tracks(id);
+        let all: Vec<Option<usize>> = self
+            .playlist_tracks(id)
+            .into_iter()
+            .map(|t| t.filter(|&i| self.online || !self.is_remote(i)))
+            .collect();
         let start = all.iter().take(from).filter(|t| t.is_some()).count();
         (all.into_iter().flatten().collect(), start)
     }
 
+    /// A title of the page tapped: the playlist from it. One that is gone
+    /// plays nothing.
+    pub fn play_playlist_entry(&mut self, id: &PlaylistId, at: usize) {
+        if self
+            .playlist_tracks(id)
+            .get(at)
+            .is_some_and(Option::is_none)
+        {
+            self.toast("Titre introuvable");
+            return;
+        }
+        self.play_playlist(id, at);
+    }
+
+    /// « Lire » (from 0) or a title: from the first playable one at `from`.
     pub fn play_playlist(&mut self, id: &PlaylistId, from: usize) {
         let (list, start) = self.found(id, from);
         if list.is_empty() {
@@ -128,6 +149,22 @@ impl App {
         }
     }
 
+    /// Les titres de la bibliothèque qui portent ces identifiants, dans
+    /// l'ordre (les absents sont ignorés).
+    fn indices_of(&self, ids: &[TrackId]) -> Vec<usize> {
+        ids.iter()
+            .filter_map(|t| self.by_id.get(t).copied())
+            .collect()
+    }
+
+    fn ids_of(&self, tracks: &[usize]) -> Vec<TrackId> {
+        tracks
+            .iter()
+            .filter_map(|&i| self.tracks.get(i))
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
     fn entries_of(&self, tracks: &[usize]) -> Vec<PlaylistEntry> {
         tracks
             .iter()
@@ -186,15 +223,25 @@ impl App {
             .queue()
             .tracks()
             .to_vec();
-        let list: Vec<usize> = queue
-            .iter()
-            .filter_map(|t| self.by_id.get(t).copied())
-            .collect();
+        let list = self.indices_of(&queue);
+        if list.is_empty() {
+            self.toast("La file ne contient aucun titre de la bibliothèque");
+            return None;
+        }
         let id = self.playlists.create(name)?;
         let entries = self.entries_of(&list);
         self.playlists.add(&id, entries);
         self.save_playlists();
-        self.toast("File enregistrée comme playlist");
+        let skipped = queue.len() - list.len();
+        self.toast(if skipped == 0 {
+            format!("Playlist « {} » enregistrée", name.trim())
+        } else {
+            format!(
+                "Playlist « {} » enregistrée ({skipped} hors bibliothèque ignoré{})",
+                name.trim(),
+                if skipped > 1 { "s" } else { "" }
+            )
+        });
         Some(id)
     }
 
@@ -215,7 +262,7 @@ impl App {
 
     pub fn open_track_menu(&mut self, tracks: Vec<usize>, from: Option<(PlaylistId, usize)>) {
         self.track_menu = Some(TrackMenu {
-            tracks,
+            tracks: self.ids_of(&tracks),
             from,
             picking: false,
         });
@@ -224,10 +271,53 @@ impl App {
     /// Directement sur le choix d'une playlist (bouton d'un album).
     pub fn open_playlist_picker(&mut self, tracks: Vec<usize>) {
         self.track_menu = Some(TrackMenu {
-            tracks,
+            tracks: self.ids_of(&tracks),
             from: None,
             picking: true,
         });
+    }
+
+    /// « Ajouter à la file » du menu : ses titres encore là.
+    pub fn menu_enqueue(&mut self) {
+        let Some(menu) = self.track_menu.take() else {
+            return;
+        };
+        let list = self.indices_of(&menu.tracks);
+        if list.is_empty() {
+            self.toast("Titre introuvable");
+        } else {
+            self.enqueue(&list);
+        }
+    }
+
+    /// Le choix d'une playlist dans le menu.
+    pub fn menu_add_to(&mut self, id: &PlaylistId) {
+        let Some(menu) = self.track_menu.take() else {
+            return;
+        };
+        let list = self.indices_of(&menu.tracks);
+        self.add_to_playlist(id, &list);
+    }
+
+    /// The title shown at the top of the menu.
+    pub fn menu_title(&self) -> String {
+        let Some(menu) = &self.track_menu else {
+            return String::new();
+        };
+        match menu.tracks.as_slice() {
+            [one] => self
+                .by_id
+                .get(one)
+                .map(|&i| self.tracks[i].title.clone())
+                .unwrap_or_default(),
+            [] => menu
+                .from
+                .as_ref()
+                .and_then(|(id, at)| self.playlists.get(id)?.entries.get(*at))
+                .map(|e| e.title.clone())
+                .unwrap_or_default(),
+            many => format!("{} titres", many.len()),
+        }
     }
 
     pub fn close_track_menu(&mut self) {
@@ -269,10 +359,11 @@ impl App {
         match purpose {
             NamePurpose::Create { then_add } => {
                 if let Some(id) = self.create_playlist(&name) {
-                    if then_add.is_empty() {
+                    let list = self.indices_of(&then_add);
+                    if list.is_empty() {
                         self.toast(format!("Playlist « {name} » créée"));
                     } else {
-                        self.add_to_playlist(&id, &then_add);
+                        self.add_to_playlist(&id, &list);
                     }
                 }
             }

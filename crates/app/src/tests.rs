@@ -6262,6 +6262,20 @@ mod playlists {
         assert_eq!(s.playlists.get(&id).unwrap().entries.len(), 3);
         s.play_playlist(&id, 0);
         assert_eq!(queued(), vec![id_of(&s, "Sel"), id_of(&s, "Oasis")]);
+        // « Lire » with the first title gone still plays the others.
+        reset_player();
+        let first_gone = s.create_playlist("Disparu d'abord").unwrap();
+        s.playlists.add(
+            &first_gone,
+            vec![domain::entities::playlist::PlaylistEntry {
+                track: TrackId::new(),
+                title: "Disparu".into(),
+                artist: "?".into(),
+            }],
+        );
+        s.add_to_playlist(&first_gone, &[idx(&s, "Oasis")]);
+        s.play_playlist(&first_gone, 0);
+        assert_eq!(queued(), vec![id_of(&s, "Oasis")]);
 
         // Nothing left: a toast, the queue is left as it was.
         let gone = with_tracks(&mut s, &["Sel"]);
@@ -6322,7 +6336,7 @@ mod playlists {
     #[test]
     fn name_sheet_creates_then_adds() {
         let mut s = app();
-        let sel = idx(&s, "Sel");
+        let sel = id_of(&s, "Sel");
         s.open_name_sheet(NamePurpose::Create { then_add: vec![sel] });
         s.name_sheet.as_mut().unwrap().name = rune::TextEdit::new("Matin");
         s.submit_name_sheet();
@@ -6375,12 +6389,109 @@ mod playlists {
     }
 
     #[test]
+    fn the_menu_acts_on_its_title_after_a_library_rebuild() {
+        let mut s = app();
+        reset_player();
+        let id = s.create_playlist("Route").unwrap();
+        s.open_track_menu(vec![idx(&s, "Sel")], None);
+        // A download lands: the library is rebuilt, indices move.
+        let mut tracks: Vec<Track> = s.tracks.clone();
+        tracks.reverse();
+        s.set_library(tracks);
+        s.menu_add_to(&id);
+        let titles: Vec<_> = s.playlists.get(&id).unwrap().entries.iter().map(|e| e.title.clone()).collect();
+        assert_eq!(titles, ["Sel"]);
+        s.open_track_menu(vec![idx(&s, "Oasis")], None);
+        s.set_library(s.tracks.iter().filter(|t| t.title != "Sel").cloned().collect());
+        s.menu_enqueue();
+        assert_eq!(queued(), vec![id_of(&s, "Oasis")]);
+    }
+
+    #[test]
+    fn the_menu_does_not_panic_when_the_library_shrank() {
+        let mut s = app();
+        reset_player();
+        s.open_track_menu(vec![idx(&s, "Oasis")], None);
+        s.set_library(Vec::new());
+        s.menu_enqueue();
+        assert!(queued().is_empty());
+    }
+
+    #[test]
+    fn a_new_playlist_from_the_menu_gets_its_title_after_a_rebuild() {
+        let mut s = app();
+        s.open_name_sheet(NamePurpose::Create { then_add: vec![id_of(&s, "Sel")] });
+        let mut tracks: Vec<Track> = s.tracks.clone();
+        tracks.reverse();
+        s.set_library(tracks);
+        s.name_sheet.as_mut().unwrap().name = rune::TextEdit::new("Matin");
+        s.submit_name_sheet();
+        assert_eq!(s.playlists.all()[0].entries[0].title, "Sel");
+    }
+
+    #[test]
+    fn offline_play_skips_streamed_titles() {
+        let mut s = app();
+        reset_player();
+        let id = with_tracks(&mut s, &["Sel", "Oasis"]);
+        // « Sel » becomes a server's title.
+        let sel = idx(&s, "Sel");
+        let mut tracks = s.tracks.clone();
+        tracks[sel].remote = Some(domain::entities::source::RemoteRef {
+            source: domain::entities::source::SourceId::new(),
+            item: "x".into(),
+        });
+        s.set_library(tracks);
+        s.online = false;
+        s.play_playlist(&id, 0);
+        assert_eq!(queued(), vec![id_of(&s, "Oasis")]);
+    }
+
+    #[test]
+    fn tapping_a_missing_title_plays_nothing() {
+        let mut s = app();
+        reset_player();
+        let id = with_tracks(&mut s, &["Sel", "Oasis"]);
+        s.set_library(s.tracks.iter().filter(|t| t.title != "Oasis").cloned().collect());
+        s.toasts.clear();
+        s.play_playlist_entry(&id, 1);
+        assert!(queued().is_empty());
+        assert!(s.toasts.iter().any(|t| t.text == "Titre introuvable"));
+    }
+
+    #[test]
+    fn saving_an_empty_queue_creates_nothing() {
+        let mut s = app();
+        reset_player();
+        assert_eq!(s.save_queue_as_playlist("Vide"), None);
+        assert!(s.playlists.all().is_empty());
+    }
+
+    #[test]
+    fn a_corrupt_playlists_file_is_set_aside_not_overwritten() {
+        let dir = config_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("playlists.json"), "[{oups").unwrap();
+        let mut s = app_in(dir.clone());
+        assert!(s.playlists.all().is_empty());
+        assert!(s.startup_notice.as_ref().is_some_and(|t| t.contains("illisible")));
+        assert_eq!(std::fs::read_to_string(dir.join("playlists.json.bad")).unwrap(), "[{oups");
+        s.create_playlist("Nouvelle");
+        let end = Instant::now() + Duration::from_secs(3);
+        while !dir.join("playlists.json").exists() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dir.join("playlists.json.bad").exists(), "the old one is kept");
+    }
+
+    #[test]
     fn track_menu_opens_and_closes() {
         let mut s = app();
         let sel = idx(&s, "Sel");
         s.open_track_menu(vec![sel], None);
         let m = s.track_menu.as_ref().unwrap();
-        assert_eq!(m.tracks, vec![sel]);
+        assert_eq!(m.tracks, vec![s.tracks[sel].id.clone()]);
         assert!(!m.picking);
         s.close_track_menu();
         assert!(s.track_menu.is_none());

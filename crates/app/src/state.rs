@@ -996,6 +996,8 @@ pub struct App {
     pub(crate) playlist_tx: Option<Sender<Playlists>>,
     /// The failure to write them was told once.
     pub(crate) playlists_unsaved_told: bool,
+    /// Told on the first poll (the clock is not known before).
+    pub(crate) startup_notice: Option<String>,
     /// The menu of a title (long press / right click).
     pub track_menu: Option<TrackMenu>,
     /// Naming a playlist (create, rename, save the queue).
@@ -1131,7 +1133,8 @@ impl App {
         let catalog_store = config.as_ref().map(|dir| CatalogStore::new(dir.clone()));
         let saved_store = config.as_ref().map(|dir| SavedAlbumsStore::new(dir.clone()));
         let playlist_store = config.as_ref().map(|dir| PlaylistStore::new(dir.clone()));
-        let playlists = playlist_store.as_ref().map(PlaylistStore::load).unwrap_or_default();
+        let (playlists, playlists_set_aside) =
+            playlist_store.as_ref().map(PlaylistStore::load).unwrap_or_default();
         let library_filter = config
             .as_ref()
             .and_then(|dir| std::fs::read_to_string(dir.join(LIBRARY_FILTER_FILE)).ok())
@@ -1191,6 +1194,9 @@ impl App {
             playlist_store,
             playlist_tx: None,
             playlists_unsaved_told: false,
+            startup_notice: playlists_set_aside.then(|| {
+                "Fichier des playlists illisible : mis de côté (playlists.json.bad)".to_string()
+            }),
             track_menu: None,
             name_sheet: None,
             playlist_delete_ask: None,
@@ -4491,6 +4497,9 @@ pub fn setup(s: &mut App, waker: Waker) {
 /// playback and asks for the next wake-up while something is moving.
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     s.now = now;
+    if let Some(notice) = s.startup_notice.take() {
+        s.toast(notice);
+    }
     let mut changed = false;
 
     let access = platform::storage_access();

@@ -4,7 +4,7 @@
 use domain::entities::playlist::PlaylistId;
 use rune::{Color, Drag, El, Phase, ScrollSpec, Transition, Tx, col, el, row, text, text_input};
 
-use super::library::plural;
+use super::library::{back_bar, plural};
 use super::theme::{Palette, SMOOTH, SNAPPY, WIDE, font};
 use super::widgets::{icon_button, pill};
 use crate::icons;
@@ -139,13 +139,17 @@ pub fn page(s: &App, p: &Palette, pad: f32) -> El {
 /// One playlist: actions, then its titles (missing ones greyed).
 pub fn playlist_page(s: &App, id: &PlaylistId, p: &Palette, pad: f32) -> El {
     let Some(pl) = s.playlists.get(id) else {
-        return col().key("playlist-gone").w_full().child(page_header(
-            "Playlist".into(),
-            "Cette playlist n'existe plus.".into(),
-            None,
-            p,
-            pad,
-        ));
+        return col()
+            .key("playlist-gone")
+            .w_full()
+            .child(back_bar(p, pad))
+            .child(page_header(
+                "Playlist".into(),
+                "Cette playlist n'existe plus.".into(),
+                None,
+                p,
+                pad,
+            ));
     };
     let found = s.playlist_tracks(id);
     let actions = {
@@ -255,7 +259,7 @@ pub fn playlist_page(s: &App, id: &PlaylistId, p: &Palette, pad: f32) -> El {
                 } else {
                     1.0
                 })
-                .on_press(move |s: &mut App| s.play_playlist(&play_id, i))
+                .on_press(move |s: &mut App| s.play_playlist_entry(&play_id, i))
                 .on_long_press(move |s: &mut App, _, _| menu(s))
                 .on_secondary_press(move |s: &mut App, _, _| menu2(s))
                 .child(
@@ -284,6 +288,7 @@ pub fn playlist_page(s: &App, id: &PlaylistId, p: &Palette, pad: f32) -> El {
         .key("playlist-page")
         .w_full()
         .pb(24.0)
+        .child(back_bar(p, pad))
         .child(page_header(
             pl.name.clone(),
             summary(s, id, pl.entries.len()),
@@ -414,20 +419,7 @@ fn menu_item(key: String, label: &str, p: &Palette, on: impl Fn(&mut App) + 'sta
 pub fn track_menu(s: &App, p: &Palette, w: f32, h: f32, safe: [f32; 4]) -> Option<El> {
     let menu = s.track_menu.as_ref()?;
     let tracks = menu.tracks.clone();
-    let title = match tracks.as_slice() {
-        [one] => s
-            .tracks
-            .get(*one)
-            .map(|t| t.title.clone())
-            .unwrap_or_default(),
-        [] => menu
-            .from
-            .as_ref()
-            .and_then(|(id, at)| s.playlists.get(id)?.entries.get(*at))
-            .map(|e| e.title.clone())
-            .unwrap_or_default(),
-        many => plural(many.len(), "titre", "titres"),
-    };
+    let title = s.menu_title();
     let mut list = col().key("track-menu/list").w_full().gap(2.0);
     if menu.picking {
         let title = "Ajouter à une playlist".to_string();
@@ -443,15 +435,12 @@ pub fn track_menu(s: &App, p: &Palette, w: f32, h: f32, safe: [f32; 4]) -> Optio
             },
         ));
         for (i, pl) in s.playlists.all().iter().enumerate() {
-            let (id, tracks) = (pl.id.clone(), tracks.clone());
+            let id = pl.id.clone();
             list = list.child(menu_item(
                 format!("track-menu/pick/{i}"),
                 &pl.name,
                 p,
-                move |s: &mut App| {
-                    s.close_track_menu();
-                    s.add_to_playlist(&id, &tracks);
-                },
+                move |s: &mut App| s.menu_add_to(&id),
             ));
         }
         // Sized by its content, up to 60 % of the window, then scrolls.
@@ -472,15 +461,11 @@ pub fn track_menu(s: &App, p: &Palette, w: f32, h: f32, safe: [f32; 4]) -> Optio
         ));
     }
     if !tracks.is_empty() {
-        let t = tracks.clone();
         list = list.child(menu_item(
             "track-menu/enqueue".into(),
             "Ajouter à la file",
             p,
-            move |s| {
-                s.close_track_menu();
-                s.enqueue(&t);
-            },
+            |s: &mut App| s.menu_enqueue(),
         ));
         list = list.child(menu_item(
             "track-menu/add".into(),

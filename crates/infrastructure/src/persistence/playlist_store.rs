@@ -1,7 +1,7 @@
 //! Les playlists, dans `playlists.json`.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 use domain::entities::playlist::Playlists;
@@ -16,21 +16,37 @@ impl PlaylistStore {
         Self { dir }
     }
 
-    /// Aucune playlist si le fichier est absent ou illisible.
-    pub fn load(&self) -> Playlists {
-        fs::read_to_string(self.file())
-            .ok()
-            .and_then(|json| serde_json::from_str(&json).ok())
-            .unwrap_or_default()
+    /// Les playlists, et si le fichier était illisible : il est alors mis de
+    /// côté (`playlists.json.bad`) au lieu d'être écrasé au prochain
+    /// enregistrement. Absent : aucune playlist.
+    pub fn load(&self) -> (Playlists, bool) {
+        let file = self.file();
+        let parsed = match fs::read_to_string(&file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return (Playlists::default(), false),
+            Err(_) => None,
+            Ok(json) => serde_json::from_str(&json).ok(),
+        };
+        match parsed {
+            Some(p) => (p, false),
+            None => {
+                let _ = fs::rename(&file, file.with_extension("json.bad"));
+                (Playlists::default(), true)
+            }
+        }
     }
 
-    /// Écrit dans `.part`, puis renomme : jamais de fichier à moitié écrit.
+    /// Écrit dans `.part` (jusqu'au disque), puis renomme : jamais de fichier
+    /// à moitié écrit.
     pub fn save(&self, playlists: &Playlists) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         let json = serde_json::to_vec(playlists).map_err(io::Error::other)?;
         let file = self.file();
         let part = file.with_extension("json.part");
-        fs::write(&part, json)?;
+        {
+            let mut f = fs::File::create(&part)?;
+            f.write_all(&json)?;
+            f.sync_all()?;
+        }
         fs::rename(&part, &file)
     }
 
@@ -65,16 +81,31 @@ mod tests {
         let store = PlaylistStore::new(dir.path().to_path_buf());
         let p = some();
         store.save(&p).unwrap();
-        assert_eq!(store.load(), p);
+        assert_eq!(store.load(), (p, false));
     }
 
     #[test]
-    fn missing_or_corrupt_file_loads_empty() {
+    fn missing_file_loads_empty() {
         let dir = tempfile::tempdir().unwrap();
         let store = PlaylistStore::new(dir.path().to_path_buf());
-        assert!(store.load().all().is_empty());
+        let (p, set_aside) = store.load();
+        assert!(p.all().is_empty());
+        assert!(!set_aside);
+    }
+
+    #[test]
+    fn corrupt_file_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PlaylistStore::new(dir.path().to_path_buf());
         fs::write(dir.path().join("playlists.json"), "[{oups").unwrap();
-        assert!(store.load().all().is_empty());
+        let (p, set_aside) = store.load();
+        assert!(p.all().is_empty());
+        assert!(set_aside);
+        assert!(!dir.path().join("playlists.json").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("playlists.json.bad")).unwrap(),
+            "[{oups"
+        );
     }
 
     #[test]
