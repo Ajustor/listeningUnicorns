@@ -21,6 +21,7 @@ use application::catalog::saved_catalog;
 use application::usecases::download_usecase::{DownloadEvent, DownloadUseCase, JobId};
 use application::usecases::{library_usecase::LibraryUseCase, player_usecase::PlayerUseCase};
 use domain::entities::cast::{CastDevice, DeviceKind};
+use domain::entities::playback::SavedPlayback;
 use domain::entities::player_state::{PlaybackStatus, RepeatMode};
 use domain::entities::source::{
     RemoteAlbum, RemoteArtist, RemoteRef, RemoteTrack, SearchResults, Source, SourceId, SourceKind,
@@ -33,6 +34,7 @@ use infrastructure::persistence::catalog_store::{Catalog, CatalogStore};
 use infrastructure::persistence::download_index::DownloadIndex;
 use infrastructure::persistence::library_index::JsonLibraryIndex;
 use infrastructure::persistence::source_store::SourceStore;
+use infrastructure::persistence::playback_store::PlaybackStore;
 use infrastructure::persistence::saved_albums_store::SavedAlbumsStore;
 use infrastructure::remote::bandcamp::{self, BandcampClient};
 use infrastructure::remote::internet_archive::{self, ArchiveClient};
@@ -507,6 +509,23 @@ impl View {
             View::Remote(_) | View::RemoteArtist(..) | View::RemoteAlbum(..)
         )
     }
+}
+
+/// What `playback.json` is compared on: a change is written at once.
+#[derive(Clone, PartialEq)]
+pub(crate) struct PlaybackKey {
+    tracks: Vec<TrackId>,
+    original: Vec<TrackId>,
+    index: Option<usize>,
+    shuffle: bool,
+    repeat: RepeatMode,
+    status: PlaybackStatus,
+    foreground: bool,
+}
+
+/// While playing, the position is written again once it moved 5 s.
+pub(crate) fn position_due(saved: f64, now: f64) -> bool {
+    (now - saved).abs() >= 5.0
 }
 
 /// What the UI shows of the player, refreshed on every poll.
@@ -1047,6 +1066,18 @@ pub struct App {
     /// Titles handed to the player that the library does not show (an album
     /// explored, or taken out of the library while it plays).
     explored: HashMap<TrackId, Track>,
+    /// What the source gave for each explored title: kept with the queue.
+    explored_refs: HashMap<TrackId, RemoteTrack>,
+    /// Where the queue is kept between launches (none without a configuration
+    /// folder).
+    playback_store: Option<PlaybackStore>,
+    /// The kept queue was given back to the player (or one already played):
+    /// saving starts only then, else an empty queue would overwrite it.
+    pub(crate) restored: bool,
+    /// What was last written, and at which position.
+    playback_saved: Option<(PlaybackKey, f64)>,
+    /// The writer thread (started on the first write).
+    playback_tx: Option<Sender<Option<SavedPlayback>>>,
     /// Where the added albums are saved (none without a configuration folder).
     saved_store: Option<SavedAlbumsStore>,
     /// Sources whose catalog is being synced.
@@ -1196,6 +1227,11 @@ impl App {
             manual_sync: HashSet::new(),
             resync: HashSet::new(),
             explored: HashMap::new(),
+            explored_refs: HashMap::new(),
+            playback_store: config.as_ref().map(|dir| PlaybackStore::new(dir.clone())),
+            restored: false,
+            playback_saved: None,
+            playback_tx: None,
             sync_started: HashMap::new(),
             catalogs_loading: false,
             online: true,
@@ -1558,7 +1594,7 @@ impl App {
         }
     }
 
-    fn refresh(&mut self) {
+    pub(crate) fn refresh(&mut self) {
         self.player = PlayerSnap::read().shown(session::ducked());
         self.request_current_cover();
     }
@@ -2501,6 +2537,7 @@ impl App {
             // What the player still holds of it stays shown (see `explored`).
             for t in catalog.tracks.iter().filter(|t| t.album_id.as_deref() == Some(item.as_str())) {
                 let track = catalog::to_track(t);
+                self.explored_refs.insert(track.id.clone(), t.clone());
                 self.explored.insert(track.id.clone(), track);
             }
             catalog.tracks.retain(|t| t.album_id.as_deref() != Some(item.as_str()));
@@ -2537,6 +2574,120 @@ impl App {
             .chain(p.get_state().current_track_id.as_ref())
             .collect();
         self.explored.retain(|id, _| held.contains(id));
+        self.explored_refs.retain(|id, _| held.contains(id));
+    }
+
+    /// Launch: gives the kept queue back to the player, paused where it was,
+    /// once the library and the saved catalogs are read. A queue already
+    /// started is left alone. Once only.
+    pub(crate) fn restore_playback(&mut self) {
+        if self.restored || !self.loaded || self.catalogs_loading {
+            return;
+        }
+        self.restored = true;
+        let Some(store) = self.playback_store.clone() else {
+            return;
+        };
+        if !services().player.lock().unwrap_or_else(|e| e.into_inner()).queue().is_empty() {
+            return;
+        }
+        let Some(saved) = store.load() else {
+            return;
+        };
+        self.publish_played(&saved.explored);
+        let known: HashSet<TrackId> = self
+            .by_id
+            .keys()
+            .chain(self.explored.keys())
+            .cloned()
+            .collect();
+        {
+            let mut p = services().player.lock().unwrap_or_else(|e| e.into_inner());
+            p.restore(&saved, &|id| known.contains(id));
+        }
+        self.prune_explored();
+        // What is on disk already says this: no write until something changes.
+        let (key, position) = self.playback_state();
+        self.playback_saved = Some((key, position));
+        self.refresh();
+    }
+
+    /// What the player holds now, as compared and as written.
+    fn playback_state(&self) -> (PlaybackKey, f64) {
+        let p = services().player.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = p.snapshot();
+        let position = snap.position_secs;
+        let key = PlaybackKey {
+            tracks: snap.tracks,
+            original: snap.original,
+            index: snap.index,
+            shuffle: snap.shuffle,
+            repeat: snap.repeat,
+            status: p.get_state().status,
+            foreground: platform::is_foreground(),
+        };
+        (key, position)
+    }
+
+    /// Writes the queue when it changed (tracks, order, current, shuffle,
+    /// repeat, play / pause, on screen or not) or when playback moved 5 s.
+    /// Nothing before `restore_playback`. An empty queue removes the file.
+    pub(crate) fn save_playback_if_changed(&mut self) {
+        if !self.restored || self.playback_store.is_none() {
+            return;
+        }
+        let (key, position) = self.playback_state();
+        let due = match &self.playback_saved {
+            None => true,
+            Some((last, at)) => {
+                *last != key
+                    || (key.status == PlaybackStatus::Playing && position_due(*at, position))
+            }
+        };
+        if !due {
+            return;
+        }
+        let write = (!key.tracks.is_empty()).then(|| SavedPlayback {
+            explored: key
+                .tracks
+                .iter()
+                .filter_map(|id| self.explored_refs.get(id).cloned())
+                .collect(),
+            tracks: key.tracks.clone(),
+            original: key.original.clone(),
+            index: key.index,
+            shuffle: key.shuffle,
+            repeat: key.repeat,
+            position_secs: position,
+        });
+        self.playback_saved = Some((key, position));
+        self.send_playback(write);
+    }
+
+    /// Hands a write (`None`: remove the file) to the writer thread, which
+    /// only ever writes the latest one, in order.
+    fn send_playback(&mut self, write: Option<SavedPlayback>) {
+        let Some(store) = self.playback_store.clone() else {
+            return;
+        };
+        let tx = self.playback_tx.get_or_insert_with(|| {
+            let (tx, rx) = channel::<Option<SavedPlayback>>();
+            std::thread::spawn(move || {
+                while let Ok(mut next) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        next = newer;
+                    }
+                    match next {
+                        Some(p) => {
+                            let _ = store.save(&p);
+                        }
+                        None => store.clear(),
+                    }
+                }
+            });
+            tx
+        });
+        let _ = tx.send(write);
     }
 
     /// Lets the player find titles of a page that are not in the library.
@@ -2554,6 +2705,7 @@ impl App {
                         .or_insert_with(|| (t.r#ref.source.clone(), c.clone()));
                 }
                 self.explored.insert(id.clone(), track.clone());
+                self.explored_refs.insert(id.clone(), t.clone());
                 map.entry(id.clone()).or_insert(track);
                 id
             })
@@ -4384,6 +4536,11 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
 
     changed |= s.drain();
+
+    if !s.demo {
+        s.restore_playback();
+        s.save_playback_if_changed();
+    }
 
     // Covers asked for while building the view.
     let pending: Vec<usize> = PENDING_COVERS.with(|p| std::mem::take(&mut *p.borrow_mut()));

@@ -5906,3 +5906,228 @@ mod cast_ui {
         assert!(rt.find("cast/stop").is_none());
     }
 }
+
+mod resume {
+    use super::*;
+    use crate::state::services;
+    use domain::entities::playback::SavedPlayback;
+    use domain::entities::player_state::{PlaybackStatus, RepeatMode};
+    use domain::entities::source::{RemoteRef, RemoteTrack, SourceId};
+    use domain::entities::track::TrackId;
+    use infrastructure::persistence::playback_store::PlaybackStore;
+    use std::time::{Duration, Instant};
+
+    /// The shared player, emptied: a test starts from nothing playing.
+    fn reset_player() {
+        let mut p = services().player.lock().unwrap();
+        let _ = p.stop();
+        p.set_queue(Vec::new());
+    }
+
+    fn saved(ids: Vec<TrackId>, index: usize, secs: f64) -> SavedPlayback {
+        SavedPlayback {
+            tracks: ids.clone(),
+            original: ids,
+            index: Some(index),
+            shuffle: false,
+            repeat: RepeatMode::All,
+            position_secs: secs,
+            explored: Vec::new(),
+        }
+    }
+
+    fn explored_track(title: &str) -> RemoteTrack {
+        RemoteTrack {
+            r#ref: RemoteRef {
+                source: SourceId::new(),
+                item: format!("al/{title}"),
+            },
+            title: title.into(),
+            artist: "Lune Rousse".into(),
+            album: "Aurore".into(),
+            album_id: Some("al".into()),
+            track_number: Some(1),
+            duration: Some(Duration::from_secs(200)),
+            size: None,
+            suffix: "mp3".into(),
+            cover: None,
+        }
+    }
+
+    /// An app on a folder holding `playback.json`, launch reads done.
+    fn app_with(playback: Option<&SavedPlayback>) -> (App, PathBuf) {
+        let dir = config_dir();
+        let s = app_in(dir.clone());
+        reset_player();
+        if let Some(p) = playback {
+            PlaybackStore::new(dir.clone()).save(p).unwrap();
+        }
+        (s, dir)
+    }
+
+    fn library_ids(s: &App) -> Vec<TrackId> {
+        s.tracks.iter().take(3).map(|t| t.id.clone()).collect()
+    }
+
+    fn on_disk(dir: &std::path::Path) -> Option<SavedPlayback> {
+        PlaybackStore::new(dir.to_path_buf()).load()
+    }
+
+    /// Waits for the writer thread to put `want` on disk.
+    fn wait_disk(dir: &std::path::Path, want: impl Fn(Option<SavedPlayback>) -> bool) {
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            if want(on_disk(dir)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("playback.json never reached the expected state: {:?}", on_disk(dir));
+    }
+
+    #[test]
+    fn playback_is_restored_paused_once_library_and_catalogs_are_read() {
+        let (mut s, dir) = app_with(None);
+        let ids = library_ids(&s);
+        PlaybackStore::new(dir).save(&saved(ids.clone(), 1, 30.0)).unwrap();
+        s.catalogs_loading = true;
+        s.restore_playback();
+        assert!(services().player.lock().unwrap().queue().is_empty());
+        s.catalogs_loading = false;
+        s.restore_playback();
+        let p = services().player.lock().unwrap();
+        assert_eq!(p.queue().tracks(), &ids[..]);
+        assert_eq!(p.get_state().status, PlaybackStatus::Paused);
+        assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+        assert_eq!(p.get_state().position, Duration::from_secs(30));
+        drop(p);
+        // Once only: a second call leaves a newer queue alone.
+        services().player.lock().unwrap().set_queue(vec![ids[0].clone()]);
+        s.restore_playback();
+        assert_eq!(services().player.lock().unwrap().queue().len(), 1);
+    }
+
+    #[test]
+    fn explored_tracks_come_back_with_the_queue() {
+        let (mut s, dir) = app_with(None);
+        let ids = library_ids(&s);
+        let t = explored_track("Premier");
+        let tid = application::catalog::to_track(&t).id;
+        let mut p = saved(vec![ids[0].clone(), tid.clone()], 1, 12.0);
+        p.explored = vec![t];
+        PlaybackStore::new(dir).save(&p).unwrap();
+        s.restore_playback();
+        assert_eq!(
+            services().player.lock().unwrap().queue().tracks(),
+            &[ids[0].clone(), tid.clone()][..]
+        );
+        s.refresh();
+        let now = s.now_track().expect("the explored title is described");
+        assert_eq!(now.title, "Premier");
+    }
+
+    #[test]
+    fn missing_tracks_are_dropped_on_restore() {
+        let (mut s, dir) = app_with(None);
+        let ids = library_ids(&s);
+        let gone = TrackId::new();
+        PlaybackStore::new(dir)
+            .save(&saved(vec![ids[0].clone(), gone, ids[1].clone()], 2, 3.0))
+            .unwrap();
+        s.restore_playback();
+        let p = services().player.lock().unwrap();
+        assert_eq!(p.queue().tracks(), &[ids[0].clone(), ids[1].clone()][..]);
+        assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[1]));
+    }
+
+    #[test]
+    fn nothing_is_saved_before_restore() {
+        let (mut s, dir) = app_with(None);
+        let ids = library_ids(&s);
+        let original = saved(ids.clone(), 0, 5.0);
+        PlaybackStore::new(dir.clone()).save(&original).unwrap();
+        services().player.lock().unwrap().set_queue(vec![ids[2].clone()]);
+        s.save_playback_if_changed();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(on_disk(&dir), Some(original));
+    }
+
+    #[test]
+    fn a_queue_started_before_restore_is_kept() {
+        let (mut s, dir) = app_with(None);
+        let ids = library_ids(&s);
+        PlaybackStore::new(dir.clone()).save(&saved(ids.clone(), 0, 5.0)).unwrap();
+        services().player.lock().unwrap().set_queue(vec![ids[2].clone()]);
+        s.restore_playback();
+        assert_eq!(services().player.lock().unwrap().queue().tracks(), &[ids[2].clone()][..]);
+        s.save_playback_if_changed();
+        let want = ids[2].clone();
+        wait_disk(&dir, |d| d.is_some_and(|d| d.tracks == vec![want.clone()]));
+    }
+
+    #[test]
+    fn saves_on_change_and_every_5_seconds_of_play() {
+        let (mut s, dir) = app_with(None);
+        let ids = library_ids(&s);
+        PlaybackStore::new(dir.clone()).save(&saved(ids.clone(), 0, 0.0)).unwrap();
+        s.restore_playback();
+        s.save_playback_if_changed();
+        std::thread::sleep(Duration::from_millis(50));
+        // Restored and unchanged: the file is what was restored.
+        assert_eq!(on_disk(&dir).unwrap().index, Some(0));
+        // A change of track is written.
+        let _ = services().player.lock().unwrap().play_queue_at(1);
+        s.save_playback_if_changed();
+        wait_disk(&dir, |d| d.is_some_and(|d| d.index == Some(1)));
+
+        // Position moves while playing: under 5 s nothing, at 5 s written.
+        assert!(!crate::state::position_due(10.0, 13.0));
+        assert!(crate::state::position_due(10.0, 15.0));
+        assert!(crate::state::position_due(15.0, 10.0));
+    }
+
+    #[test]
+    fn a_change_of_play_state_is_saved() {
+        // (No sound file plays in tests: a stop stands for a pause, both
+        // change the same compared status.)
+        let (mut s, dir) = app_with(None);
+        let ids = library_ids(&s);
+        PlaybackStore::new(dir.clone()).save(&saved(ids.clone(), 0, 0.0)).unwrap();
+        s.restore_playback();
+        std::fs::remove_file(dir.join("playback.json")).unwrap();
+        s.save_playback_if_changed();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(on_disk(&dir).is_none(), "unchanged: nothing written");
+        let _ = services().player.lock().unwrap().stop();
+        s.save_playback_if_changed();
+        wait_disk(&dir, |d| d.is_some_and(|d| d.tracks == ids));
+    }
+
+    #[test]
+    fn empty_queue_clears_the_file() {
+        let (mut s, dir) = app_with(None);
+        let ids = library_ids(&s);
+        PlaybackStore::new(dir.clone()).save(&saved(ids, 0, 0.0)).unwrap();
+        s.restore_playback();
+        reset_player();
+        s.save_playback_if_changed();
+        wait_disk(&dir, |d| d.is_none());
+    }
+
+    #[test]
+    fn explored_saved_only_for_tracks_in_the_queue() {
+        let (mut s, dir) = app_with(None);
+        s.restore_playback();
+        let a = explored_track("Premier");
+        let b = explored_track("Second");
+        s.online = true;
+        s.play_remote(&[a.clone(), b.clone()], 0);
+        s.save_playback_if_changed();
+        wait_disk(&dir, |d| d.is_some_and(|d| d.explored.len() == 2));
+        // Only `b` left in the queue: only `b` is kept.
+        let bid = application::catalog::to_track(&b).id;
+        let _ = services().player.lock().unwrap().remove_tracks(&|id| *id != bid);
+        s.save_playback_if_changed();
+        wait_disk(&dir, |d| d.is_some_and(|d| d.explored == vec![b.clone()]));
+    }
+}
