@@ -6184,3 +6184,201 @@ mod resume {
         wait_disk(&dir, |d| d.is_some_and(|d| d.explored == vec![b.clone()]));
     }
 }
+
+mod playlists {
+    use super::*;
+    use crate::state::{NamePurpose, services};
+    use domain::entities::playlist::PlaylistId;
+    use domain::entities::track::TrackId;
+    use std::time::{Duration, Instant};
+
+    fn reset_player() {
+        let mut p = services().player.lock().unwrap();
+        let _ = p.stop();
+        p.set_queue(Vec::new());
+    }
+
+    fn idx(s: &App, title: &str) -> usize {
+        s.tracks.iter().position(|t| t.title == title).unwrap()
+    }
+
+    fn with_tracks(s: &mut App, titles: &[&str]) -> PlaylistId {
+        let id = s.create_playlist("Route").unwrap();
+        let list: Vec<usize> = titles.iter().map(|t| idx(s, t)).collect();
+        s.add_to_playlist(&id, &list);
+        id
+    }
+
+    fn queued() -> Vec<TrackId> {
+        services().player.lock().unwrap().queue().tracks().to_vec()
+    }
+
+    fn id_of(s: &App, title: &str) -> TrackId {
+        s.tracks[idx(s, title)].id.clone()
+    }
+
+    #[test]
+    fn playlists_survive_a_restart() {
+        let dir = config_dir();
+        let mut s = app_in(dir.clone());
+        let id = with_tracks(&mut s, &["Sel", "Oasis"]);
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            let again = app_in(dir.clone());
+            if let Some(p) = again.playlists.get(&id) {
+                assert_eq!(p.name, "Route");
+                let titles: Vec<_> = p.entries.iter().map(|e| e.title.as_str()).collect();
+                assert_eq!(titles, ["Sel", "Oasis"]);
+                break;
+            }
+            assert!(Instant::now() < end, "playlists.json never written");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn playlist_resolves_tracks_after_a_library_rebuild() {
+        let mut s = app();
+        let id = with_tracks(&mut s, &["Oasis", "Sel"]);
+        let mut tracks: Vec<Track> = s.tracks.clone();
+        tracks.reverse();
+        s.set_library(tracks);
+        let found = s.playlist_tracks(&id);
+        assert_eq!(found, vec![Some(idx(&s, "Oasis")), Some(idx(&s, "Sel"))]);
+    }
+
+    #[test]
+    fn missing_tracks_are_kept_and_skipped() {
+        let mut s = app();
+        reset_player();
+        let id = with_tracks(&mut s, &["Sel", "Phare", "Oasis"]);
+        let keep: Vec<Track> = s.tracks.iter().filter(|t| t.title != "Phare").cloned().collect();
+        s.set_library(keep);
+        assert_eq!(s.playlist_tracks(&id)[1], None);
+        assert_eq!(s.playlists.get(&id).unwrap().entries.len(), 3);
+        s.play_playlist(&id, 0);
+        assert_eq!(queued(), vec![id_of(&s, "Sel"), id_of(&s, "Oasis")]);
+
+        // Nothing left: a toast, the queue is left as it was.
+        let gone = with_tracks(&mut s, &["Sel"]);
+        s.set_library(Vec::new());
+        let before = queued();
+        s.toasts.clear();
+        s.play_playlist(&gone, 0);
+        assert_eq!(queued(), before);
+        assert!(s.toasts.iter().any(|t| t.text == "Aucun titre disponible"));
+    }
+
+    #[test]
+    fn play_from_an_entry_starts_there() {
+        let mut s = app();
+        reset_player();
+        let id = with_tracks(&mut s, &["Sel", "Phare", "Oasis"]);
+        s.play_playlist(&id, 2);
+        let p = services().player.lock().unwrap();
+        assert_eq!(p.queue().tracks().len(), 3);
+        // (No sound file plays in tests: the player may have moved on; it
+        // started from the third entry.)
+        assert_eq!(p.queue().tracks()[2], id_of(&s, "Oasis"));
+    }
+
+    #[test]
+    fn enqueue_playlist_adds_found_tracks() {
+        let mut s = app();
+        reset_player();
+        let id = with_tracks(&mut s, &["Sel", "Oasis"]);
+        s.enqueue_playlist(&id);
+        assert_eq!(queued(), vec![id_of(&s, "Sel"), id_of(&s, "Oasis")]);
+    }
+
+    #[test]
+    fn deleting_the_open_playlist_goes_back() {
+        let mut s = app();
+        let id = with_tracks(&mut s, &["Sel"]);
+        s.go(View::Playlists);
+        s.go(View::Playlist(id.clone()));
+        s.ask_delete_playlist(&id);
+        assert_eq!(s.playlist_delete_ask.as_ref(), Some(&id));
+        s.confirm_delete_playlist(true);
+        assert!(s.playlists.get(&id).is_none());
+        assert_eq!(s.view, View::Playlists);
+        assert!(s.history.iter().all(|v| *v != View::Playlist(id.clone())));
+    }
+
+    #[test]
+    fn refusing_the_delete_keeps_it() {
+        let mut s = app();
+        let id = with_tracks(&mut s, &["Sel"]);
+        s.ask_delete_playlist(&id);
+        s.confirm_delete_playlist(false);
+        assert!(s.playlists.get(&id).is_some());
+        assert!(s.playlist_delete_ask.is_none());
+    }
+
+    #[test]
+    fn name_sheet_creates_then_adds() {
+        let mut s = app();
+        let sel = idx(&s, "Sel");
+        s.open_name_sheet(NamePurpose::Create { then_add: vec![sel] });
+        s.name_sheet.as_mut().unwrap().name = rune::TextEdit::new("Matin");
+        s.submit_name_sheet();
+        assert!(s.name_sheet.is_none());
+        let p = &s.playlists.all()[0];
+        assert_eq!(p.name, "Matin");
+        assert_eq!(p.entries[0].title, "Sel");
+    }
+
+    #[test]
+    fn name_sheet_renames() {
+        let mut s = app();
+        let id = with_tracks(&mut s, &["Sel"]);
+        s.open_name_sheet(NamePurpose::Rename(id.clone()));
+        assert_eq!(s.name_sheet.as_ref().unwrap().name.text, "Route");
+        s.name_sheet.as_mut().unwrap().name = rune::TextEdit::new("Soir");
+        s.submit_name_sheet();
+        assert_eq!(s.playlists.get(&id).unwrap().name, "Soir");
+    }
+
+    #[test]
+    fn blank_name_is_refused() {
+        let mut s = app();
+        s.open_name_sheet(NamePurpose::Create { then_add: Vec::new() });
+        s.name_sheet.as_mut().unwrap().name = rune::TextEdit::new("   ");
+        s.submit_name_sheet();
+        assert!(s.name_sheet.is_some(), "stays open");
+        assert!(s.playlists.all().is_empty());
+    }
+
+    #[test]
+    fn save_queue_as_playlist_keeps_library_tracks() {
+        let mut s = app();
+        reset_player();
+        let list = vec![idx(&s, "Sel"), idx(&s, "Oasis")];
+        s.enqueue(&list);
+        let id = s.save_queue_as_playlist("File").unwrap();
+        let titles: Vec<_> = s.playlists.get(&id).unwrap().entries.iter().map(|e| e.title.clone()).collect();
+        assert_eq!(titles, ["Sel", "Oasis"]);
+    }
+
+    #[test]
+    fn move_and_remove_from_a_playlist() {
+        let mut s = app();
+        let id = with_tracks(&mut s, &["Sel", "Phare", "Oasis"]);
+        s.move_in_playlist(&id, 2, true);
+        s.remove_from_playlist(&id, 0);
+        let titles: Vec<_> = s.playlists.get(&id).unwrap().entries.iter().map(|e| e.title.clone()).collect();
+        assert_eq!(titles, ["Oasis", "Phare"]);
+    }
+
+    #[test]
+    fn track_menu_opens_and_closes() {
+        let mut s = app();
+        let sel = idx(&s, "Sel");
+        s.open_track_menu(vec![sel], None);
+        let m = s.track_menu.as_ref().unwrap();
+        assert_eq!(m.tracks, vec![sel]);
+        assert!(!m.picking);
+        s.close_track_menu();
+        assert!(s.track_menu.is_none());
+    }
+}

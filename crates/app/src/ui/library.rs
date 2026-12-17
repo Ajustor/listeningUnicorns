@@ -32,6 +32,8 @@ pub fn content(s: &App, cx: &mut Cx<App>, p: &Palette, wide: bool) -> El {
         View::Remote(_) | View::RemoteArtist(..) | View::RemoteAlbum(..) => {
             super::remote::page(s, p, pad, wide)
         }
+        // Task 3 draws them.
+        View::Playlists | View::Playlist(_) => el(),
     };
 
     // Soft halo of the current artwork's colour behind the header.

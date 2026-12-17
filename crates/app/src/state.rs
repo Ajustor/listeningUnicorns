@@ -35,6 +35,9 @@ use infrastructure::persistence::library_index::JsonLibraryIndex;
 use infrastructure::persistence::source_store::SourceStore;
 use infrastructure::persistence::playback_store::PlaybackStore;
 use crate::resume::{self, Saver};
+pub use crate::playlists::{NamePurpose, NameSheet, TrackMenu};
+use domain::entities::playlist::{PlaylistId, Playlists};
+use infrastructure::persistence::playlist_store::PlaylistStore;
 use infrastructure::persistence::saved_albums_store::SavedAlbumsStore;
 use infrastructure::remote::bandcamp::{self, BandcampClient};
 use infrastructure::remote::internet_archive::{self, ArchiveClient};
@@ -492,13 +495,17 @@ pub enum View {
     RemoteArtist(SourceId, RemoteRef),
     /// The titles of one album of a server.
     RemoteAlbum(SourceId, RemoteRef),
+    /// The user's playlists.
+    Playlists,
+    /// One playlist's titles.
+    Playlist(PlaylistId),
 }
 
 impl View {
     pub fn is_root(&self) -> bool {
         matches!(
             self,
-            View::Tracks | View::Albums | View::Artists | View::Settings
+            View::Tracks | View::Albums | View::Artists | View::Playlists | View::Settings
         )
     }
 
@@ -910,6 +917,8 @@ pub(crate) enum Msg {
     /// The answer of a sync of a server's catalog, and why it could not be
     /// saved on the device, if so.
     CatalogSynced(SourceId, Result<Catalog, SourceError>, Option<String>),
+    /// `playlists.json` could not be written.
+    PlaylistsUnsaved,
 }
 
 // ── State ────────────────────────────────────────────────────────────────────
@@ -979,6 +988,20 @@ pub struct App {
     /// configuration folder.
     library_index: Option<PathBuf>,
     pub album_artist_sheet: Option<AlbumArtistSheet>,
+    /// The user's playlists (see `crate::playlists`).
+    pub playlists: Playlists,
+    /// Where they are kept (none without a configuration folder).
+    pub(crate) playlist_store: Option<PlaylistStore>,
+    /// The writer thread of `playlists.json` (started on the first change).
+    pub(crate) playlist_tx: Option<Sender<Playlists>>,
+    /// The failure to write them was told once.
+    pub(crate) playlists_unsaved_told: bool,
+    /// The menu of a title (long press / right click).
+    pub track_menu: Option<TrackMenu>,
+    /// Naming a playlist (create, rename, save the queue).
+    pub name_sheet: Option<NameSheet>,
+    /// The playlist the user is asked to confirm deleting.
+    pub playlist_delete_ask: Option<PlaylistId>,
     pub sources: SourceStore,
     pub source_form: Option<SourceForm>,
     /// Counts form openings (see `SourceForm::generation`).
@@ -1107,6 +1130,8 @@ impl App {
         let library_index = config.as_ref().map(|dir| dir.join(LIBRARY_INDEX_FILE));
         let catalog_store = config.as_ref().map(|dir| CatalogStore::new(dir.clone()));
         let saved_store = config.as_ref().map(|dir| SavedAlbumsStore::new(dir.clone()));
+        let playlist_store = config.as_ref().map(|dir| PlaylistStore::new(dir.clone()));
+        let playlists = playlist_store.as_ref().map(PlaylistStore::load).unwrap_or_default();
         let library_filter = config
             .as_ref()
             .and_then(|dir| std::fs::read_to_string(dir.join(LIBRARY_FILTER_FILE)).ok())
@@ -1162,6 +1187,13 @@ impl App {
             album_artists_path,
             library_index,
             album_artist_sheet: None,
+            playlists,
+            playlist_store,
+            playlist_tx: None,
+            playlists_unsaved_told: false,
+            track_menu: None,
+            name_sheet: None,
+            playlist_delete_ask: None,
             sources,
             source_form: None,
             form_generation: 0,
@@ -4021,7 +4053,12 @@ impl App {
         self.requested = vec![false; self.albums.len()];
         if !matches!(
             self.view,
-            View::Tracks | View::Albums | View::Artists | View::Settings
+            View::Tracks
+                | View::Albums
+                | View::Artists
+                | View::Settings
+                | View::Playlists
+                | View::Playlist(_)
         ) && !self.view.is_remote()
         {
             self.view = View::Albums;
@@ -4390,6 +4427,12 @@ fn drain_messages(s: &mut App) -> bool {
                 }
             }
             Msg::CatalogSynced(id, result, unsaved) => s.on_catalog_synced(id, result, unsaved),
+            Msg::PlaylistsUnsaved => {
+                if !s.playlists_unsaved_told {
+                    s.playlists_unsaved_told = true;
+                    s.toast("Impossible d'enregistrer les playlists");
+                }
+            }
         }
         changed |= redraw;
     }

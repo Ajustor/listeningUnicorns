@@ -8,6 +8,7 @@ pub mod folders;
 mod icons;
 mod null_audio;
 pub mod platform;
+mod playlists;
 mod resume;
 mod session;
 pub mod state;
