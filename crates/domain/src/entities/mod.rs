@@ -1,4 +1,5 @@
 pub mod cast;
+pub mod playback;
 pub mod player_state;
 pub mod queue;
 pub mod source;

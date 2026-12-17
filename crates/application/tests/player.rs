@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use application::ports::audio_port::AudioPort;
 use application::usecases::player_usecase::PlayerUseCase;
+use domain::entities::playback::SavedPlayback;
 use domain::entities::player_state::{PlaybackStatus, RepeatMode};
 use domain::entities::track::{Track, TrackId};
 use domain::errors::DomainError;
@@ -1147,4 +1148,133 @@ fn output_failure_of_a_remote_track_asks_its_source() {
     p.play_queue(ids.clone(), 0).unwrap();
     assert!(!p.output_failed(&ids[0]));
     assert!(resolver.calls().is_empty());
+}
+
+// ── Reprise au retour dans l'app ─────────────────────────────────────────────
+
+fn saved(ids: &[TrackId], index: usize, secs: f64) -> SavedPlayback {
+    SavedPlayback {
+        tracks: ids.to_vec(),
+        original: ids.to_vec(),
+        index: Some(index),
+        shuffle: false,
+        repeat: RepeatMode::All,
+        position_secs: secs,
+        explored: Vec::new(),
+    }
+}
+
+#[test]
+fn restore_is_paused_at_position_without_touching_audio() {
+    let (mut p, audio, ids) = setup(3);
+    p.restore(&saved(&ids, 1, 42.0), &|_| true);
+    let s = p.get_state();
+    assert_eq!(s.status, PlaybackStatus::Paused);
+    assert_eq!(s.current_track_id.as_ref(), Some(&ids[1]));
+    assert_eq!(s.position, Duration::from_secs(42));
+    assert_eq!(s.repeat, RepeatMode::All);
+    assert_eq!(p.queue().tracks(), &ids[..]);
+    assert_eq!(p.queue().current_index(), Some(1));
+    // A tick while restored does nothing either.
+    p.tick();
+    assert!(audio.calls.lock().unwrap().is_empty());
+    assert!(audio.order.lock().unwrap().is_empty());
+}
+
+#[test]
+fn play_after_restore_loads_the_track_at_the_saved_position() {
+    let (mut p, audio, ids) = setup(3);
+    p.restore(&saved(&ids, 1, 42.0), &|_| true);
+    p.toggle_play_pause().unwrap();
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert_eq!(*audio.played.lock().unwrap(), vec![PathBuf::from("/m/1.mp3")]);
+    assert_eq!(*audio.starts.lock().unwrap(), vec![Duration::from_secs(42)]);
+    assert!(!*audio.paused.lock().unwrap());
+    // Paused again then played: a plain resume, no second load.
+    p.toggle_play_pause().unwrap();
+    p.toggle_play_pause().unwrap();
+    assert_eq!(audio.played.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn seek_after_restore_only_moves_the_position() {
+    let (mut p, audio, ids) = setup(3);
+    p.restore(&saved(&ids, 1, 42.0), &|_| true);
+    p.seek(Duration::from_secs(10)).unwrap();
+    assert_eq!(p.get_state().position, Duration::from_secs(10));
+    assert!(audio.order.lock().unwrap().is_empty());
+    p.toggle_play_pause().unwrap();
+    assert_eq!(*audio.starts.lock().unwrap(), vec![Duration::from_secs(10)]);
+}
+
+#[test]
+fn next_after_restore_plays_the_next_track_normally() {
+    let (mut p, audio, ids) = setup(3);
+    p.restore(&saved(&ids, 1, 42.0), &|_| true);
+    p.skip_to_next().unwrap();
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[2]));
+    assert_eq!(p.get_state().status, PlaybackStatus::Playing);
+    assert_eq!(*audio.starts.lock().unwrap(), vec![Duration::ZERO]);
+    // Pause then play: resumes, does not reload at the restored position.
+    p.toggle_play_pause().unwrap();
+    p.toggle_play_pause().unwrap();
+    assert_eq!(audio.played.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn resume_here_after_restore_loads_the_track_paused() {
+    let (mut p, audio, ids) = setup(3);
+    p.restore(&saved(&ids, 1, 42.0), &|_| true);
+    p.resume_here(Duration::from_secs(42), true).unwrap();
+    assert_eq!(*audio.starts.lock().unwrap(), vec![Duration::from_secs(42)]);
+    assert_eq!(p.get_state().status, PlaybackStatus::Paused);
+    // Loaded now: play is a plain resume.
+    p.toggle_play_pause().unwrap();
+    assert_eq!(audio.played.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn restore_drops_missing_tracks_and_a_missing_current() {
+    let (mut p, audio, ids) = setup(3);
+    let gone = ids[1].clone();
+    p.restore(&saved(&ids, 1, 42.0), &|id| *id != gone);
+    assert_eq!(p.queue().tracks(), &[ids[0].clone(), ids[2].clone()][..]);
+    assert_eq!(p.queue().current_index(), None);
+    assert_eq!(p.get_state().current_track_id, None);
+    assert_eq!(p.get_state().status, PlaybackStatus::Stopped);
+    p.toggle_play_pause().unwrap();
+    assert!(audio.played.lock().unwrap().is_empty());
+}
+
+#[test]
+fn restore_keeps_the_current_when_an_earlier_track_is_gone() {
+    let (mut p, _, ids) = setup(3);
+    let gone = ids[0].clone();
+    p.restore(&saved(&ids, 2, 5.0), &|id| *id != gone);
+    assert_eq!(p.queue().current_index(), Some(1));
+    assert_eq!(p.get_state().current_track_id.as_ref(), Some(&ids[2]));
+}
+
+#[test]
+fn snapshot_round_trips_through_restore() {
+    let (mut p, _, ids) = setup(5);
+    p.play_queue(ids.clone(), 2).unwrap();
+    p.toggle_shuffle();
+    p.cycle_repeat();
+    p.seek(Duration::from_secs(7)).unwrap();
+    let snap = p.snapshot();
+    assert!(snap.shuffle);
+    assert_eq!(snap.original, ids);
+    assert_eq!(snap.position_secs, 7.0);
+
+    let (mut q, _, _) = setup(0);
+    // Same repository content is not needed for the queue itself.
+    q.restore(&snap, &|_| true);
+    let again = q.snapshot();
+    assert_eq!(again.tracks, snap.tracks);
+    assert_eq!(again.original, snap.original);
+    assert_eq!(again.index, snap.index);
+    assert_eq!(again.shuffle, snap.shuffle);
+    assert_eq!(again.repeat, snap.repeat);
+    assert_eq!(again.position_secs, snap.position_secs);
 }

@@ -44,6 +44,24 @@ impl Queue {
         at
     }
 
+    /// A queue as it was saved: both orders, the current index (dropped when
+    /// out of range) and whether it is shuffled.
+    pub fn restore(
+        original: Vec<TrackId>,
+        tracks: Vec<TrackId>,
+        index: Option<usize>,
+        shuffled: bool,
+    ) -> Self {
+        let current_index = index.filter(|&i| i < tracks.len());
+        Self {
+            original,
+            tracks,
+            current_index,
+            shuffled,
+            append_at: None,
+        }
+    }
+
     pub fn replace(&mut self, tracks: Vec<TrackId>) {
         self.original = tracks.clone();
         self.tracks = tracks;
@@ -168,6 +186,11 @@ impl Queue {
         self.shuffled
     }
 
+    /// The order the queue was created with.
+    pub fn original(&self) -> &[TrackId] {
+        &self.original
+    }
+
     pub fn tracks(&self) -> &[TrackId] {
         &self.tracks
     }
@@ -184,6 +207,21 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_keeps_both_orders_and_rejects_bad_index() {
+        let list = ids(3);
+        let mut shuffled = list.clone();
+        shuffled.reverse();
+        let q = Queue::restore(list.clone(), shuffled.clone(), Some(9), true);
+        assert_eq!(q.current_index(), None);
+        assert_eq!(q.original(), &list[..]);
+        assert_eq!(q.tracks(), &shuffled[..]);
+        assert!(q.is_shuffled());
+        let q = Queue::restore(list.clone(), list.clone(), Some(2), false);
+        assert_eq!(q.current(), Some(&list[2]));
+        assert!(!q.is_shuffled());
+    }
 
     #[test]
     fn peek_next_follows_repeat_mode_without_moving() {

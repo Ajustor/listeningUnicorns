@@ -1,5 +1,6 @@
 use crate::ports::audio_port::AudioPort;
 use crate::ports::media_resolver_port::{MediaResolver, Resolved};
+use domain::entities::playback::SavedPlayback;
 use domain::entities::player_state::{PlaybackStatus, PlayerState, RepeatMode};
 use domain::entities::queue::Queue;
 use domain::entities::track::{Track, TrackId};
@@ -59,6 +60,9 @@ pub struct PlayerUseCase {
     /// The last track skipped because it could not be played, until another
     /// one is played (see `output_failed`).
     skipped: Option<TrackId>,
+    /// Restored at launch (`restore`): the current track shows paused but
+    /// nothing is on the output yet; play loads it where it was.
+    cold: bool,
 }
 
 impl PlayerUseCase {
@@ -77,6 +81,7 @@ impl PlayerUseCase {
             failures: 0,
             resume_at: None,
             skipped: None,
+            cold: false,
         }
     }
 
@@ -98,6 +103,7 @@ impl PlayerUseCase {
             .ok_or_else(|| DomainError::NotFound(id.to_string()))?;
         self.resume_at = None;
         self.skipped = None;
+        self.cold = false;
 
         // The resolver hears of the new current track before of its next:
         // else it would cancel the download of the track being moved to.
@@ -257,6 +263,9 @@ impl PlayerUseCase {
                 }
                 self.state.status = PlaybackStatus::Paused;
             }
+            PlaybackStatus::Paused if self.cold => {
+                return self.resume_here(self.state.position, false);
+            }
             PlaybackStatus::Paused => {
                 if !self.state.loading {
                     self.audio.resume()?;
@@ -276,6 +285,7 @@ impl PlayerUseCase {
 
     pub fn stop(&mut self) -> Result<(), DomainError> {
         self.audio.stop()?;
+        self.cold = false;
         self.external = None;
         self.before_external = None;
         self.failures = 0;
@@ -333,6 +343,15 @@ impl PlayerUseCase {
             .and_then(|t| t.duration)
             .unwrap_or(Duration::ZERO);
         let received = self.audio.received_share();
+        if self.cold {
+            // Nothing on the output yet: play starts there.
+            self.state.position = if duration.is_zero() {
+                position
+            } else {
+                position.min(duration)
+            };
+            return Ok(());
+        }
         let position = seek_target(position, duration, received, self.state.position);
         self.audio.seek(position)?;
         self.state.position = position;
@@ -539,6 +558,7 @@ impl PlayerUseCase {
         playing: bool,
     ) -> Result<(), DomainError> {
         self.audio.set_next_before_play(None);
+        self.cold = false;
         self.audio.play(&track.path, start)?;
         self.state.loading = false;
         self.resume_at = None;
@@ -623,6 +643,7 @@ impl PlayerUseCase {
             return Ok(());
         };
         self.resume_at = None;
+        self.cold = false;
         let status = if paused {
             PlaybackStatus::Paused
         } else {
@@ -737,5 +758,71 @@ impl PlayerUseCase {
 
     pub fn queue(&self) -> &Queue {
         &self.queue
+    }
+
+    /// What to keep for the next launch (`explored` is the app's to fill).
+    pub fn snapshot(&self) -> SavedPlayback {
+        SavedPlayback {
+            tracks: self.queue.tracks().to_vec(),
+            original: self.queue.original().to_vec(),
+            index: self.queue.current_index(),
+            shuffle: self.state.shuffle,
+            repeat: self.state.repeat,
+            position_secs: self.state.position.as_secs_f64(),
+            explored: Vec::new(),
+        }
+    }
+
+    /// Puts back what `snapshot` gave, keeping only the tracks `keep` accepts.
+    /// The current track, if kept, shows paused at its position without
+    /// anything sent to the output: play loads it there (see `cold`).
+    pub fn restore(&mut self, saved: &SavedPlayback, keep: &dyn Fn(&TrackId) -> bool) {
+        let current = saved
+            .index
+            .and_then(|i| saved.tracks.get(i))
+            .filter(|id| keep(id))
+            .cloned();
+        let tracks: Vec<TrackId> = saved.tracks.iter().filter(|id| keep(id)).cloned().collect();
+        let original: Vec<TrackId> = saved.original.iter().filter(|id| keep(id)).cloned().collect();
+        // Where the current track lands once the dropped ones are gone.
+        let index = saved
+            .index
+            .filter(|_| current.is_some())
+            .map(|i| saved.tracks[..i].iter().filter(|id| keep(id)).count())
+            .filter(|&i| tracks.get(i) == current.as_ref());
+        self.queue = Queue::restore(original, tracks, index, saved.shuffle);
+        self.state.shuffle = saved.shuffle;
+        self.state.repeat = saved.repeat;
+        self.state.loading = false;
+        self.resume_at = None;
+        self.external = None;
+        self.before_external = None;
+        match current.filter(|_| index.is_some()) {
+            Some(id) => {
+                let duration = self
+                    .repository
+                    .read()
+                    .unwrap()
+                    .find_by_id(&id)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.duration)
+                    .unwrap_or(Duration::ZERO);
+                let position = Duration::try_from_secs_f64(saved.position_secs.max(0.0))
+                    .unwrap_or(Duration::ZERO);
+                self.state.current_track_id = Some(id);
+                self.state.duration = duration;
+                self.state.position = position;
+                self.state.status = PlaybackStatus::Paused;
+                self.cold = true;
+            }
+            None => {
+                self.state.current_track_id = None;
+                self.state.duration = Duration::ZERO;
+                self.state.position = Duration::ZERO;
+                self.state.status = PlaybackStatus::Stopped;
+                self.cold = false;
+            }
+        }
     }
 }
