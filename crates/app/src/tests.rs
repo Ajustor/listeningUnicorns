@@ -55,6 +55,7 @@ fn app_in(config: PathBuf) -> App {
     let mut s = App::new_with_config_dir(config.clone());
     s.set_offline_dir(config.join("offline"));
     s.demo = true;
+    s.remote.folded.clear(); // the real setting is read at launch
     let mut tracks = Vec::new();
     for (artist, album, titles) in [
         ("Nova Lune", "Marées", ["Sel", "Phare", "Écume"]),
@@ -1981,6 +1982,65 @@ mod remote {
         rt.state.clear_remote_search();
         pump(&mut rt, |s| !s.remote.artists.is_empty());
         assert!(rt.state.remote.tracks.is_empty());
+    }
+
+    #[test]
+    fn a_title_found_by_search_plays() {
+        let (s, _fake, id, _root) = setup();
+        let mut rt = browser(s, (390.0, 844.0));
+        rt.state.open_remote(id);
+        rt.state.remote.query = rune::TextEdit::new("sel");
+        rt.state.search_remote();
+        pump(&mut rt, |s| !s.remote.loading && !s.remote.tracks.is_empty());
+        let found = application::catalog::to_track(&rt.state.remote.tracks[0]).id;
+        let known = |id| {
+            let map = crate::state::services().remote_tracks.read().unwrap();
+            map.contains_key(id)
+        };
+        assert!(!known(&found));
+        tap(&mut rt, "remote/track/t1");
+        assert!(known(&found), "the tap hands the title to the player");
+    }
+
+    #[test]
+    fn search_results_filter_and_fold() {
+        use crate::state::RemoteSection::{Albums, Artists, Tracks};
+        let (s, fake, id, _root) = setup();
+        let mut rt = browser(s, (390.0, 844.0));
+        rt.state.open_remote(id);
+        pump(&mut rt, |s| !s.remote.artists.is_empty());
+        assert!(rt.find("remote/filter/all").is_none(), "only on results");
+        let artist = format!("remote/artist/{}", rt.state.remote.artists[0].r#ref.item);
+        let artists = rt.state.remote.artists.clone();
+        rt.state.remote.query = rune::TextEdit::new("sel");
+        rt.state.search_remote();
+        pump(&mut rt, |s| !s.remote.tracks.is_empty());
+        rt.state.remote.artists = artists;
+        settle(&mut rt);
+        let title = "remote/track/t1";
+        assert!(rt.find(title).is_some() && rt.find(&artist).is_some());
+
+        tap(&mut rt, "remote/fold/artists");
+        settle(&mut rt);
+        assert_eq!(rt.state.remote.folded, [Artists]);
+        assert!(rt.find(title).is_some() && rt.find(&artist).is_none());
+        // Asked for alone, a folded section shows.
+        tap(&mut rt, "remote/filter/artists");
+        settle(&mut rt);
+        assert!(rt.find(title).is_none() && rt.find(&artist).is_some());
+        tap(&mut rt, "remote/filter/tracks");
+        settle(&mut rt);
+        assert_eq!(rt.state.remote.filter, Some(Tracks));
+        assert!(rt.find(title).is_some() && rt.find(&artist).is_none());
+        tap(&mut rt, "remote/filter/albums");
+        settle(&mut rt);
+        assert_eq!(rt.state.remote.count(Albums), 0);
+        assert!(rt.find("remote/no-match").is_some());
+        // The filter only concerns results: clearing the search shows the artists.
+        rt.state.clear_remote_search();
+        pump(&mut rt, |s| !s.remote.artists.is_empty());
+        assert!(rt.find(&artist).is_some());
+        drop(fake);
     }
 
     #[test]

@@ -744,6 +744,35 @@ impl std::fmt::Debug for SourceForm {
 
 /// What the server pages show: filled from a background thread, so
 /// `loading` / `error` stand in for the lists until the answer is in.
+/// The sections of a server's search results.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RemoteSection {
+    Tracks,
+    Albums,
+    Artists,
+}
+
+impl RemoteSection {
+    pub const ALL: [RemoteSection; 3] = [Self::Tracks, Self::Albums, Self::Artists];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tracks => "Titres",
+            Self::Albums => "Albums",
+            Self::Artists => "Artistes",
+        }
+    }
+
+    /// In keys and in the saved setting.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Tracks => "tracks",
+            Self::Albums => "albums",
+            Self::Artists => "artists",
+        }
+    }
+}
+
 pub struct RemoteState {
     pub loading: bool,
     pub error: Option<String>,
@@ -752,6 +781,10 @@ pub struct RemoteState {
     pub tracks: Vec<RemoteTrack>,
     /// The search box of the server page.
     pub query: TextEdit,
+    /// The only section of the results shown; `None` shows them all.
+    pub filter: Option<RemoteSection>,
+    /// The sections folded in the results, kept from one launch to the next.
+    pub folded: Vec<RemoteSection>,
 }
 
 impl RemoteState {
@@ -763,6 +796,24 @@ impl RemoteState {
             albums: Vec::new(),
             tracks: Vec::new(),
             query: TextEdit::new(""),
+            filter: None,
+            folded: load_setting("remote_folded")
+                .map(|saved| {
+                    RemoteSection::ALL
+                        .into_iter()
+                        .filter(|s| saved.split_whitespace().any(|id| id == s.id()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// How many results a section holds.
+    pub fn count(&self, section: RemoteSection) -> usize {
+        match section {
+            RemoteSection::Tracks => self.tracks.len(),
+            RemoteSection::Albums => self.albums.len(),
+            RemoteSection::Artists => self.artists.len(),
         }
     }
 
@@ -3077,6 +3128,21 @@ impl App {
         }
         // The server answered: titles can be played and queued again.
         self.online = true;
+    }
+
+    /// Folds or unfolds a section of the search results.
+    pub fn toggle_remote_section(&mut self, section: RemoteSection) {
+        let folded = &mut self.remote.folded;
+        match folded.iter().position(|s| *s == section) {
+            Some(at) => {
+                folded.remove(at);
+            }
+            None => folded.push(section),
+        }
+        if !self.demo {
+            let ids: Vec<_> = self.remote.folded.iter().map(|s| s.id()).collect();
+            save_setting("remote_folded", &ids.join(" "));
+        }
     }
 
     /// Searches the server with the page's search box (Entrée).

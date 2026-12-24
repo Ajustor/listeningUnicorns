@@ -11,7 +11,7 @@ use super::library::{back_bar, plural};
 use super::theme::{Palette, SMOOTH, SNAPPY, font};
 use super::widgets::{artwork_image, empty, icon_button, pill};
 use crate::icons;
-use crate::state::{App, View, fmt_time};
+use crate::state::{App, RemoteSection, View, fmt_time};
 
 /// The page of the current server view.
 pub fn page(s: &App, p: &Palette, pad: f32, wide: bool) -> El {
@@ -78,6 +78,70 @@ fn section_title(key: &str, label: &str, p: &Palette, pad: f32) -> El {
         .child(text(label.to_string()).font(font::H2).color(p.text))
 }
 
+/// A section's title in the search results: a tap folds it.
+fn fold_title(s: &App, section: RemoteSection, p: &Palette, pad: f32) -> El {
+    let folded = s.remote.folded.contains(&section);
+    el().w_full().px(pad - 8.0).pt(14.0).child(
+        row()
+            .key(format!("remote/fold/{}", section.id()))
+            .role("button")
+            .label(format!(
+                "{} {}",
+                if folded { "Déplier" } else { "Replier" },
+                section.label()
+            ))
+            .w_full()
+            .h(44.0)
+            .px(8.0)
+            .gap(10.0)
+            .center_y()
+            .radius(12.0)
+            .hover_fill(Color::WHITE.alpha(0.05))
+            .on_press(move |s: &mut App| s.toggle_remote_section(section))
+            .child(text(section.label()).font(font::H2).color(p.text))
+            .child(
+                text(s.remote.count(section).to_string())
+                    .font(font::SMALL)
+                    .color(p.dim),
+            )
+            .child(el().grow(1.0))
+            .child(
+                icon(
+                    if folded {
+                        &icons::CHEVRON_RIGHT
+                    } else {
+                        &icons::CHEVRON_DOWN
+                    },
+                    18.0,
+                )
+                .color(p.dim),
+            ),
+    )
+}
+
+/// Tout, Titres, Albums, Artistes: what the results show.
+fn filter_row(s: &App, p: &Palette) -> El {
+    let mut r = row().key("remote/filters").gap(8.0).flex_wrap().child(pill(
+        "remote/filter/all",
+        None,
+        "Tout",
+        s.remote.filter.is_none(),
+        p,
+        |s: &mut App| s.remote.filter = None,
+    ));
+    for section in RemoteSection::ALL {
+        r = r.child(pill(
+            &format!("remote/filter/{}", section.id()),
+            None,
+            section.label(),
+            s.remote.filter == Some(section),
+            p,
+            move |s: &mut App| s.remote.filter = Some(section),
+        ));
+    }
+    r
+}
+
 // ── Server: artists and search ───────────────────────────────────────────────
 
 fn search_box(s: &App, p: &Palette) -> El {
@@ -133,6 +197,7 @@ fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
         .sources()
         .iter()
         .any(|src| &src.id == id && crate::state::discovery(&src.kind));
+    let searching = !s.remote.query.text.trim().is_empty();
     let header = col()
         .key("page-header")
         .w_full()
@@ -155,7 +220,8 @@ fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
                         .color(p.dim),
                 ),
         )
-        .child(search_box(s, p));
+        .child(search_box(s, p))
+        .children(searching.then(|| filter_row(s, p)));
     let mut page = col()
         .key("remote-page")
         .w_full()
@@ -166,9 +232,9 @@ fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
     if let Some(st) = status(s, p) {
         return page.child(st);
     }
-    let searching = !s.remote.query.text.trim().is_empty();
     let r = &s.remote;
-    if r.artists.is_empty() && r.albums.is_empty() && r.tracks.is_empty() {
+    let shown = |section| r.count(section) > 0 && r.filter.is_none_or(|f| !searching || f == section);
+    if !RemoteSection::ALL.into_iter().any(shown) {
         return page.child(if searching {
             empty(
                 "remote/no-match",
@@ -187,17 +253,24 @@ fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
             )
         });
     }
-    if !r.artists.is_empty() {
-        if searching {
-            page = page.child(section_title("remote/artists-title", "Artistes", p, pad));
+    // A single section asked for needs no title, and is never folded.
+    let titled = searching && r.filter.is_none();
+    let open = |section| !titled || !r.folded.contains(&section);
+    if shown(RemoteSection::Artists) {
+        if titled {
+            page = page.child(fold_title(s, RemoteSection::Artists, p, pad));
         }
-        page = page.child(artist_rows(id, r.artists.len(), pad, p));
+        if open(RemoteSection::Artists) {
+            page = page.child(artist_rows(id, r.artists.len(), pad, p));
+        }
     }
-    if !r.albums.is_empty() {
-        page = page
-            .child(section_title(
+    if shown(RemoteSection::Albums) {
+        if titled {
+            page = page.child(fold_title(s, RemoteSection::Albums, p, pad));
+        } else if !searching {
+            page = page.child(section_title(
                 "remote/albums-title",
-                if !discovery || searching {
+                if !discovery {
                     "Albums"
                 } else if s.can_download(id) {
                     "Populaires"
@@ -207,13 +280,21 @@ fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
                 },
                 p,
                 pad,
-            ))
-            .child(album_rows(s, id, &r.albums, pad, p));
+            ));
+        }
+        if open(RemoteSection::Albums) {
+            page = page.child(album_rows(s, id, &r.albums, pad, p));
+        }
     }
-    if !r.tracks.is_empty() {
-        page = page
-            .child(section_title("remote/tracks-title", "Titres", p, pad))
-            .child(track_rows(s, id, &r.tracks, None, pad, true, p));
+    if shown(RemoteSection::Tracks) {
+        if titled {
+            page = page.child(fold_title(s, RemoteSection::Tracks, p, pad));
+        }
+        if open(RemoteSection::Tracks) {
+            // A tap plays the results from there.
+            let queue = s.streams_from(id).then(|| Rc::new(r.tracks.clone()));
+            page = page.child(track_rows(s, id, &r.tracks, queue, pad, true, p));
+        }
     }
     page
 }
