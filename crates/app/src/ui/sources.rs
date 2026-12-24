@@ -60,6 +60,14 @@ pub fn card(s: &App, p: &Palette) -> El {
                     false,
                     p,
                     |s: &mut App| s.open_source_form_kind(SourceKind::InternetArchive),
+                ))
+                .child(pill(
+                    "sources/add-youtube",
+                    Some(&icons::DOWNLOAD),
+                    "Ajouter YouTube Music",
+                    false,
+                    p,
+                    |s: &mut App| s.open_source_form_kind(SourceKind::YouTubeMusic),
                 )),
         ),
     };
@@ -174,6 +182,7 @@ fn row_detail(src: &Source) -> String {
         SourceKind::Subsonic => format!("{} · {}", src.user, src.base_url),
         SourceKind::Jamendo => "Jamendo".to_string(),
         SourceKind::InternetArchive => "Internet Archive".to_string(),
+        SourceKind::YouTubeMusic => "YouTube Music".to_string(),
         SourceKind::Bandcamp => format!(
             "Bandcamp · {}",
             bandcamp::format_label(src.format.as_deref().unwrap_or(bandcamp::FORMATS[0].0))
@@ -267,8 +276,18 @@ fn bandcamp_fields(f: &SourceForm, p: &Palette) -> El {
         )
 }
 
-/// The Jamendo and Internet Archive fields: the client id (Jamendo only) and the format.
+/// A discovery source's fields: the client id (Jamendo only) and the format.
 fn discovery_fields(f: &SourceForm, p: &Palette) -> El {
+    if f.kind == SourceKind::YouTubeMusic {
+        return text(
+            "Sans compte, en écoute seule (AAC 128 kbit/s). Accès non officiel : YouTube ne \
+             l'autorise pas et peut le couper à tout moment.",
+        )
+        .key("sources/form/youtube-help")
+        .font(font::SMALL)
+        .color(p.dim)
+        .wrap();
+    }
     let mut formats = row().key("sources/form/formats").gap(8.0).flex_wrap();
     for (key, label) in crate::state::formats_of(&f.kind) {
         formats = formats.child(pill(
@@ -310,10 +329,10 @@ fn discovery_fields(f: &SourceForm, p: &Palette) -> El {
 
 fn form_view(f: &SourceForm, p: &Palette) -> El {
     if crate::state::discovery(&f.kind) {
-        let default = if f.kind == SourceKind::Jamendo {
-            "Jamendo"
-        } else {
-            "Internet Archive"
+        let default = match f.kind {
+            SourceKind::Jamendo => "Jamendo",
+            SourceKind::YouTubeMusic => "YouTube Music",
+            _ => "Internet Archive",
         };
         let form = col()
             .key("sources/form")

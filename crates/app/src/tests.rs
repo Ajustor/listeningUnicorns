@@ -3389,6 +3389,51 @@ mod remote {
     }
 
     #[test]
+    fn youtube_music_form_needs_only_a_name() {
+        let mut s = app();
+        s.open_source_form_kind(SourceKind::YouTubeMusic);
+        s.save_source();
+        assert!(s.source_form.is_none(), "{:?}", s.source_form);
+        let src = s.sources.sources()[0].clone();
+        assert_eq!(src.kind, SourceKind::YouTubeMusic);
+        assert_eq!(src.name, "YouTube Music");
+        assert_eq!(src.base_url, "https://music.youtube.com");
+        assert_eq!(src.format, None);
+        s.open_source_form(Some(&src.id));
+        s.save_source();
+        assert!(s.source_form.is_none(), "{:?}", s.source_form);
+    }
+
+    /// Same pages, with and without downloads.
+    #[test]
+    fn youtube_music_is_never_downloaded() {
+        for (kind, offered) in [(SourceKind::Jamendo, true), (SourceKind::YouTubeMusic, false)] {
+            let (mut s, _, id) = discovery_setup(kind);
+            assert_eq!(s.can_download(&id), offered);
+            s.go(View::Remote(id.clone()));
+            wait_for(&mut s, |s| !s.remote.loading);
+            let album = s.remote.albums[0].r#ref.clone();
+            let button = format!("remote/download/album/{}", album.item);
+            let mut rt = browser(s, (390.0, 844.0));
+            settle(&mut rt);
+            assert_eq!(rt.find(&button).is_some(), offered);
+            rt.state.go(View::RemoteAlbum(id.clone(), album.clone()));
+            wait_for(&mut rt.state, |s| !s.remote.loading);
+            settle(&mut rt);
+            assert!(rt.find(&format!("remote/play/album/{}", album.item)).is_some());
+            assert_eq!(rt.find(&button).is_some(), offered);
+            if !offered {
+                let s = &mut rt.state;
+                let tracks = s.remote.tracks.clone();
+                s.download_tracks(id.clone(), tracks);
+                s.download_album(id.clone(), album.clone());
+                s.download_artist(id.clone(), album);
+                assert!(s.queued_destinations().is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn discovery_source_page_loads_featured() {
         let (mut s, fake, id) = discovery_setup(SourceKind::Jamendo);
         s.go(View::Remote(id));

@@ -62,8 +62,18 @@ Airsonic, Ampache et les autres serveurs compatibles.
   Android 13+ demande l'autorisation des notifications ; refusée, les
   téléchargements continuent sans notification.
 
-Non pris en charge : YouTube et Spotify, qui n'offrent pas d'API publique
-permettant le téléchargement hors ligne (Spotify impose de contourner un DRM).
+### YouTube Music
+
+**Réglages › Sources › Ajouter YouTube Music** : recherche, nouveautés, albums et
+artistes, sans compte, en **écoute en ligne seulement** (AAC ~128 kbit/s). Le
+téléchargement hors ligne n'est pas proposé.
+
+> L'accès n'est pas officiel : YouTube n'a pas d'API publique pour cela, et ses
+> conditions d'utilisation ne l'autorisent pas. Il peut cesser de marcher à tout
+> moment, en entier ou pour certains titres. Pour voir ce qui a changé :
+> `cargo run --release --example ytmusic_probe -p infrastructure -- "artiste titre"`.
+
+Non pris en charge : Spotify, qui impose de contourner un DRM.
 
 ## Architecture
 

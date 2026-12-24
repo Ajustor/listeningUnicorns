@@ -197,7 +197,14 @@ fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
         page = page
             .child(section_title(
                 "remote/albums-title",
-                if discovery && !searching { "Populaires" } else { "Albums" },
+                if !discovery || searching {
+                    "Albums"
+                } else if s.can_download(id) {
+                    "Populaires"
+                } else {
+                    // YouTube Music opens on its new releases.
+                    "Nouveautés"
+                },
                 p,
                 pad,
             ))
@@ -229,11 +236,11 @@ fn artist_rows(id: &SourceId, n: usize, pad: f32, p: &Palette) -> El {
                     s.remote.artists[i].r#ref.item
                 ))
             },
-            move |s: &App, i| artist_row(&row_src, &s.remote.artists[i], &p),
+            move |s: &App, i| artist_row(s, &row_src, &s.remote.artists[i], &p),
         )
 }
 
-fn artist_row(id: &SourceId, a: &RemoteArtist, p: &Palette) -> El {
+fn artist_row(s: &App, id: &SourceId, a: &RemoteArtist, p: &Palette) -> El {
     let item = a.r#ref.item.clone();
     let (open_id, open_ref) = (id.clone(), a.r#ref.clone());
     let (all_id, all_ref) = (id.clone(), a.r#ref.clone());
@@ -291,14 +298,14 @@ fn artist_row(id: &SourceId, a: &RemoteArtist, p: &Palette) -> El {
                         .child(text(info).font(font::SMALL).color(p.dim)),
                 ),
         )
-        .child(icon_button(
+        .children(s.can_download(id).then(|| icon_button(
             format!("remote/download/artist/{item}"),
             &icons::DOWNLOAD,
             18.0,
             p.dim,
             "Tout télécharger",
             move |s: &mut App| s.download_artist(all_id.clone(), all_ref.clone()),
-        ))
+        )))
 }
 
 // ── Artist: albums ───────────────────────────────────────────────────────────
@@ -337,14 +344,16 @@ fn artist_page(s: &App, id: &SourceId, artist: &RemoteRef, p: &Palette, pad: f32
                         .color(p.dim),
                 ),
         );
-    let actions = row().px(pad).pb(18.0).gap(10.0).child(pill(
-        &format!("remote/download/artist/{}", artist.item),
-        Some(&icons::DOWNLOAD),
-        "Tout télécharger",
-        true,
-        p,
-        move |s: &mut App| s.download_artist(all_id.clone(), all_ref.clone()),
-    ));
+    let actions = s.can_download(id).then(|| {
+        row().px(pad).pb(18.0).gap(10.0).child(pill(
+            &format!("remote/download/artist/{}", artist.item),
+            Some(&icons::DOWNLOAD),
+            "Tout télécharger",
+            true,
+            p,
+            move |s: &mut App| s.download_artist(all_id.clone(), all_ref.clone()),
+        ))
+    });
     let mut page = col()
         .key(format!("remote-artist-page-{}", artist.item))
         .w_full()
@@ -352,7 +361,7 @@ fn artist_page(s: &App, id: &SourceId, artist: &RemoteRef, p: &Palette, pad: f32
         .transition(Transition::opacity().combined(Transition::offset(24.0, 0.0)))
         .child(back_bar(p, pad))
         .child(hero)
-        .child(actions);
+        .children(actions);
     if let Some(st) = status(s, p) {
         return page.child(st);
     }
@@ -458,14 +467,14 @@ fn album_row(s: &App, id: &SourceId, a: &RemoteAlbum, p: &Palette) -> El {
                         .child(text(info).font(font::SMALL).color(p.dim).truncate()),
                 ),
         )
-        .child(icon_button(
+        .children(s.can_download(id).then(|| icon_button(
             format!("remote/download/album/{item}"),
             &icons::DOWNLOAD,
             18.0,
             p.dim,
             "Télécharger l'album",
             move |s: &mut App| s.download_album(all_id.clone(), all_ref.clone()),
-        ))
+        )))
 }
 
 // ── Album: titles ────────────────────────────────────────────────────────────
@@ -492,12 +501,20 @@ fn album_page(s: &App, id: &SourceId, album: &RemoteRef, p: &Palette, pad: f32, 
         .child(text(artist).font(font::BODY).color(p.dim));
     if !tracks.is_empty() {
         titles = titles.child(
-            text(format!(
-                "{} · {} · {done} téléchargé{}",
-                plural(tracks.len(), "titre", "titres"),
-                fmt_time(total),
-                if done > 1 { "s" } else { "" }
-            ))
+            text(if s.can_download(id) {
+                format!(
+                    "{} · {} · {done} téléchargé{}",
+                    plural(tracks.len(), "titre", "titres"),
+                    fmt_time(total),
+                    if done > 1 { "s" } else { "" }
+                )
+            } else {
+                format!(
+                    "{} · {}",
+                    plural(tracks.len(), "titre", "titres"),
+                    fmt_time(total)
+                )
+            })
             .font(font::SMALL)
             .color(p.faint),
         );
@@ -557,7 +574,7 @@ fn album_page(s: &App, id: &SourceId, album: &RemoteRef, p: &Palette, pad: f32, 
             move |s: &mut App| s.toggle_saved_album(src.clone(), model.clone(), &tracks),
         ));
     }
-    if done < tracks.len() {
+    if done < tracks.len() && s.can_download(id) {
         let (src, r) = (id.clone(), album.clone());
         actions = actions.child(pill(
             &format!("remote/download/album/{}", album.item),
@@ -740,6 +757,9 @@ fn track_row(
         .font(font::SMALL)
         .color(p.faint),
     );
+    if !downloaded && !s.can_download(id) {
+        return r;
+    }
     let (src, track) = (id.clone(), t.clone());
     let one = vec![t.r#ref.clone()];
     r.child(if downloaded {

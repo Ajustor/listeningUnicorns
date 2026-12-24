@@ -989,6 +989,7 @@ fn album_page(s: &App, a: usize, p: &Palette, pad: f32, wide: bool) -> El {
         .tracks
         .iter()
         .filter_map(|&t| s.remote_track(t))
+        .filter(|r| s.can_download(&r.r#ref.source))
         .find_map(|r| Some((r.r#ref.source.clone(), r.album_id.clone()?)));
     let mut info = format!(
         "{} · {}",

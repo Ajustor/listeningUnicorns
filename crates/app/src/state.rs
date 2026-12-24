@@ -41,6 +41,7 @@ use infrastructure::persistence::playlist_store::PlaylistStore;
 use infrastructure::persistence::saved_albums_store::SavedAlbumsStore;
 use infrastructure::remote::bandcamp::{self, BandcampClient};
 use infrastructure::remote::internet_archive::{self, ArchiveClient};
+use infrastructure::remote::ytmusic::YtMusicClient;
 use infrastructure::remote::jamendo::{self, JamendoClient};
 use infrastructure::remote::stream_cache::StreamCache;
 use infrastructure::remote::subsonic::SubsonicClient;
@@ -627,12 +628,15 @@ const BANDCAMP_URL: &str = "https://bandcamp.com";
 /// Where Jamendo and Internet Archive sources point.
 const JAMENDO_URL: &str = "https://api.jamendo.com";
 const ARCHIVE_URL: &str = "https://archive.org";
+const YOUTUBE_MUSIC_URL: &str = "https://music.youtube.com";
 
-/// The download formats (key, label) a kind of source offers.
+/// The download formats (key, label) a kind of source offers; none when it
+/// can only be listened to.
 pub fn formats_of(kind: &SourceKind) -> Vec<(&'static str, &'static str)> {
     match kind {
         SourceKind::Jamendo => jamendo::FORMATS.iter().map(|(k, l, _)| (*k, *l)).collect(),
         SourceKind::InternetArchive => internet_archive::FORMATS.to_vec(),
+        SourceKind::YouTubeMusic => Vec::new(),
         _ => bandcamp::FORMATS.iter().map(|(k, l, _)| (*k, *l)).collect(),
     }
 }
@@ -650,11 +654,13 @@ impl SourceForm {
             (None, SourceKind::Bandcamp) => TextEdit::new("Bandcamp"),
             (None, SourceKind::Jamendo) => TextEdit::new("Jamendo"),
             (None, SourceKind::InternetArchive) => TextEdit::new("Internet Archive"),
+            (None, SourceKind::YouTubeMusic) => TextEdit::new("YouTube Music"),
             _ => text(|s| &s.name),
         };
         let format = editing
             .and_then(|s| s.format.clone())
-            .unwrap_or_else(|| formats_of(&kind)[0].0.to_string());
+            .or_else(|| formats_of(&kind).first().map(|(key, _)| key.to_string()))
+            .unwrap_or_default();
         Self {
             editing: editing.map(|s| s.id.clone()),
             quality: editing
@@ -678,7 +684,7 @@ impl SourceForm {
     fn password_required(&self) -> bool {
         match self.kind {
             SourceKind::Bandcamp | SourceKind::Jamendo => return self.editing.is_none(),
-            SourceKind::InternetArchive => return false,
+            SourceKind::InternetArchive | SourceKind::YouTubeMusic => return false,
             _ => {}
         }
         match &self.stored_origin {
@@ -1939,6 +1945,7 @@ impl App {
                 Some(Arc::new(JamendoClient::new(source, secret)))
             }
             SourceKind::InternetArchive => Some(Arc::new(ArchiveClient::new(source))),
+            SourceKind::YouTubeMusic => Some(Arc::new(YtMusicClient::new(source))),
         }
     }
 
@@ -1951,6 +1958,24 @@ impl App {
             .sources()
             .iter()
             .any(|s| &s.id == id && s.kind == SourceKind::Bandcamp)
+    }
+
+    /// Can this source's titles be kept offline? YouTube Music is only listened to.
+    pub fn can_download(&self, id: &SourceId) -> bool {
+        !self
+            .sources
+            .sources()
+            .iter()
+            .any(|s| &s.id == id && s.kind == SourceKind::YouTubeMusic)
+    }
+
+    /// Says so and returns true when nothing can be downloaded from `source`.
+    fn refuse_download(&mut self, source: &SourceId) -> bool {
+        let refused = !self.can_download(source);
+        if refused {
+            self.toast("YouTube Music : écoute en ligne seulement");
+        }
+        refused
     }
 
     /// Drops the kept client of a source (its settings or its cookie changed).
@@ -2173,21 +2198,25 @@ impl App {
         }
     }
 
-    /// The source a Jamendo or Internet Archive form describes.
+    /// The source a discovery form (Jamendo, Internet Archive, YouTube Music) describes.
     fn discovery_source(form: &SourceForm) -> Source {
-        let jamendo = form.kind == SourceKind::Jamendo;
+        let base_url = match form.kind {
+            SourceKind::Jamendo => JAMENDO_URL,
+            SourceKind::YouTubeMusic => YOUTUBE_MUSIC_URL,
+            _ => ARCHIVE_URL,
+        };
         Source {
             id: form.editing.clone().unwrap_or_default(),
             kind: form.kind.clone(),
             name: form.name.text.trim().to_string(),
-            base_url: if jamendo { JAMENDO_URL } else { ARCHIVE_URL }.to_string(),
+            base_url: base_url.to_string(),
             user: String::new(),
-            format: Some(form.format.clone()),
+            format: Some(form.format.clone()).filter(|f| !f.is_empty()),
         }
     }
 
     /// The client id typed in a Jamendo form, or the stored one when the field
-    /// is left empty while editing. Internet Archive has no secret (empty).
+    /// is left empty while editing. The others have no secret (empty).
     fn discovery_secret(&self, form: &SourceForm) -> Option<String> {
         if form.kind != SourceKind::Jamendo {
             return Some(String::new());
@@ -2237,7 +2266,7 @@ impl App {
         }
     }
 
-    /// Pings Jamendo or Internet Archive with the form's values, off the UI thread.
+    /// Pings a discovery source with the form's values, off the UI thread.
     fn test_discovery(&mut self) {
         let Some(form) = &self.source_form else {
             return;
@@ -2267,6 +2296,9 @@ impl App {
                 Some(fake) => fake.ping(),
                 None if source.kind == SourceKind::Jamendo => {
                     JamendoClient::new(&source, secret).ping()
+                }
+                None if source.kind == SourceKind::YouTubeMusic => {
+                    YtMusicClient::new(&source).ping()
                 }
                 None => ArchiveClient::new(&source).ping(),
             }
@@ -2495,7 +2527,7 @@ impl App {
             .any(|s| &s.id == id && streams(&s.kind))
     }
 
-    /// Is this a discovery source (Jamendo, Internet Archive)?
+    /// Is this a discovery source (Jamendo, Internet Archive, YouTube Music)?
     pub fn is_discovery(&self, id: &SourceId) -> bool {
         self.sources
             .sources()
@@ -3074,6 +3106,9 @@ impl App {
     /// Queues the titles that are not on the device yet. Their destinations
     /// are chosen here; the queue starts them once no scan is running.
     pub fn download_tracks(&mut self, source: SourceId, tracks: Vec<RemoteTrack>) {
+        if self.refuse_download(&source) {
+            return;
+        }
         if self.whole_albums(&source) {
             // Only whole albums are sold: the titles' albums are downloaded.
             self.fetch_albums(source, AlbumFetch::Tracks(tracks));
@@ -3247,6 +3282,9 @@ impl App {
     /// "Tout télécharger" on an album: its titles are listed first when the
     /// page does not hold them.
     pub fn download_album(&mut self, source: SourceId, album: RemoteRef) {
+        if self.refuse_download(&source) {
+            return;
+        }
         if self.whole_albums(&source) {
             let artist = match &self.view {
                 View::RemoteArtist(_, artist) => Some(artist.clone()),
@@ -3267,6 +3305,9 @@ impl App {
 
     /// "Tout télécharger" on an artist: every title of every album.
     pub fn download_artist(&mut self, source: SourceId, artist: RemoteRef) {
+        if self.refuse_download(&source) {
+            return;
+        }
         if self.whole_albums(&source) {
             self.toast("Préparation du téléchargement…");
             self.fetch_albums(source, AlbumFetch::Artist(artist));
@@ -4637,12 +4678,16 @@ fn streams(kind: &SourceKind) -> bool {
             | SourceKind::Bandcamp
             | SourceKind::Jamendo
             | SourceKind::InternetArchive
+            | SourceKind::YouTubeMusic
     )
 }
 
 /// The kinds of source with no account, browsed through their featured albums.
 pub fn discovery(kind: &SourceKind) -> bool {
-    matches!(kind, SourceKind::Jamendo | SourceKind::InternetArchive)
+    matches!(
+        kind,
+        SourceKind::Jamendo | SourceKind::InternetArchive | SourceKind::YouTubeMusic
+    )
 }
 
 pub use application::catalog::normalize;
