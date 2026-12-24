@@ -33,7 +33,7 @@ const DONE: &str = "src";
 
 /// Ouvre le décodeur sur le début reçu, comme le fera le lecteur, et l'abandonne.
 fn decoder_probe(reader: GrowingReader) {
-    let _ = rodio::Decoder::new(std::io::BufReader::new(reader));
+    let _ = crate::audio::decoder::open(reader);
 }
 
 /// Nom de fichier d'un titre distant : `"<source>/<item>"` haché, en 16 caractères hexadécimaux.

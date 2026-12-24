@@ -29,6 +29,9 @@ ce qui a été récupéré se lit comme un fichier local.
   enfreint leurs conditions (YouTube interdit de séparer l'audio) ou impose de
   contourner un DRM (Spotify). Ce n'est pas un manque technique, c'est une limite
   qu'on ne franchit pas.
+  **Révisé le 2026-12-24 par l'utilisateur, pour YouTube Music seulement** :
+  écoute en ligne sans compte, sans téléchargement. Voir
+  `2026-12-24-youtube-music-design.md`. Le reste de l'exclusion tient.
 - Transcodage, synchronisation des suppressions vers le serveur, scrobbling,
   playlists du serveur. Les playlists seraient un bon ajout plus tard.
 - Téléchargement automatique des nouveaux épisodes : on affiche seulement qu'il

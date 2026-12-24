@@ -1,9 +1,9 @@
+use crate::audio::decoder::{self, Sound};
 use crate::remote::stream_cache::StreamCache;
 use application::ports::audio_port::AudioPort;
 use domain::errors::DomainError;
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::{OutputStream, OutputStreamHandle, Sink};
 use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -100,17 +100,13 @@ impl RodioPlayer {
     }
 
     /// Decoder for `path`: through the stream cache while it downloads, else the file.
-    fn decode(&self, path: &Path) -> Result<Box<dyn Source<Item = i16> + Send>, DomainError> {
+    fn decode(&self, path: &Path) -> Result<Sound, DomainError> {
         let growing = self.stream_cache.as_ref().and_then(|c| c.open_reader(path));
         if let Some(reader) = growing {
-            let source = Decoder::new(BufReader::new(reader))
-                .map_err(|e| DomainError::Audio(e.to_string()))?;
-            return Ok(Box::new(source));
+            return decoder::open(reader);
         }
         let file = File::open(path).map_err(|e| DomainError::Io(e.to_string()))?;
-        let source =
-            Decoder::new(BufReader::new(file)).map_err(|e| DomainError::Audio(e.to_string()))?;
-        Ok(Box::new(source))
+        decoder::open(file)
     }
 
     /// Opens a new output stream in place of the current one. The old one is

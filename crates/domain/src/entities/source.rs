@@ -32,6 +32,7 @@ pub enum SourceKind {
     Bandcamp,
     Jamendo,
     InternetArchive,
+    YouTubeMusic,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -103,6 +104,7 @@ mod tests {
         for (kind, text) in [
             (SourceKind::Jamendo, "\"Jamendo\""),
             (SourceKind::InternetArchive, "\"InternetArchive\""),
+            (SourceKind::YouTubeMusic, "\"YouTubeMusic\""),
         ] {
             assert_eq!(serde_json::to_string(&kind).unwrap(), text);
             assert_eq!(serde_json::from_str::<SourceKind>(text).unwrap(), kind);

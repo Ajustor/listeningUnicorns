@@ -55,6 +55,7 @@ fn app_in(config: PathBuf) -> App {
     let mut s = App::new_with_config_dir(config.clone());
     s.set_offline_dir(config.join("offline"));
     s.demo = true;
+    s.remote.folded.clear(); // the real setting is read at launch
     let mut tracks = Vec::new();
     for (artist, album, titles) in [
         ("Nova Lune", "Marées", ["Sel", "Phare", "Écume"]),
@@ -1984,6 +1985,65 @@ mod remote {
     }
 
     #[test]
+    fn a_title_found_by_search_plays() {
+        let (s, _fake, id, _root) = setup();
+        let mut rt = browser(s, (390.0, 844.0));
+        rt.state.open_remote(id);
+        rt.state.remote.query = rune::TextEdit::new("sel");
+        rt.state.search_remote();
+        pump(&mut rt, |s| !s.remote.loading && !s.remote.tracks.is_empty());
+        let found = application::catalog::to_track(&rt.state.remote.tracks[0]).id;
+        let known = |id| {
+            let map = crate::state::services().remote_tracks.read().unwrap();
+            map.contains_key(id)
+        };
+        assert!(!known(&found));
+        tap(&mut rt, "remote/track/t1");
+        assert!(known(&found), "the tap hands the title to the player");
+    }
+
+    #[test]
+    fn search_results_filter_and_fold() {
+        use crate::state::RemoteSection::{Albums, Artists, Tracks};
+        let (s, fake, id, _root) = setup();
+        let mut rt = browser(s, (390.0, 844.0));
+        rt.state.open_remote(id);
+        pump(&mut rt, |s| !s.remote.artists.is_empty());
+        assert!(rt.find("remote/filter/all").is_none(), "only on results");
+        let artist = format!("remote/artist/{}", rt.state.remote.artists[0].r#ref.item);
+        let artists = rt.state.remote.artists.clone();
+        rt.state.remote.query = rune::TextEdit::new("sel");
+        rt.state.search_remote();
+        pump(&mut rt, |s| !s.remote.tracks.is_empty());
+        rt.state.remote.artists = artists;
+        settle(&mut rt);
+        let title = "remote/track/t1";
+        assert!(rt.find(title).is_some() && rt.find(&artist).is_some());
+
+        tap(&mut rt, "remote/fold/artists");
+        settle(&mut rt);
+        assert_eq!(rt.state.remote.folded, [Artists]);
+        assert!(rt.find(title).is_some() && rt.find(&artist).is_none());
+        // Asked for alone, a folded section shows.
+        tap(&mut rt, "remote/filter/artists");
+        settle(&mut rt);
+        assert!(rt.find(title).is_none() && rt.find(&artist).is_some());
+        tap(&mut rt, "remote/filter/tracks");
+        settle(&mut rt);
+        assert_eq!(rt.state.remote.filter, Some(Tracks));
+        assert!(rt.find(title).is_some() && rt.find(&artist).is_none());
+        tap(&mut rt, "remote/filter/albums");
+        settle(&mut rt);
+        assert_eq!(rt.state.remote.count(Albums), 0);
+        assert!(rt.find("remote/no-match").is_some());
+        // The filter only concerns results: clearing the search shows the artists.
+        rt.state.clear_remote_search();
+        pump(&mut rt, |s| !s.remote.artists.is_empty());
+        assert!(rt.find(&artist).is_some());
+        drop(fake);
+    }
+
+    #[test]
     fn servers_button_is_on_both_albums_pages_and_needs_a_source() {
         use crate::state::Sort;
         for sort in [Sort::Album, Sort::Folders] {
@@ -3386,6 +3446,51 @@ mod remote {
         assert_eq!(src.kind, SourceKind::InternetArchive);
         assert_eq!(src.base_url, "https://archive.org");
         assert_eq!(src.format.as_deref(), Some("original"));
+    }
+
+    #[test]
+    fn youtube_music_form_needs_only_a_name() {
+        let mut s = app();
+        s.open_source_form_kind(SourceKind::YouTubeMusic);
+        s.save_source();
+        assert!(s.source_form.is_none(), "{:?}", s.source_form);
+        let src = s.sources.sources()[0].clone();
+        assert_eq!(src.kind, SourceKind::YouTubeMusic);
+        assert_eq!(src.name, "YouTube Music");
+        assert_eq!(src.base_url, "https://music.youtube.com");
+        assert_eq!(src.format, None);
+        s.open_source_form(Some(&src.id));
+        s.save_source();
+        assert!(s.source_form.is_none(), "{:?}", s.source_form);
+    }
+
+    /// Same pages, with and without downloads.
+    #[test]
+    fn youtube_music_is_never_downloaded() {
+        for (kind, offered) in [(SourceKind::Jamendo, true), (SourceKind::YouTubeMusic, false)] {
+            let (mut s, _, id) = discovery_setup(kind);
+            assert_eq!(s.can_download(&id), offered);
+            s.go(View::Remote(id.clone()));
+            wait_for(&mut s, |s| !s.remote.loading);
+            let album = s.remote.albums[0].r#ref.clone();
+            let button = format!("remote/download/album/{}", album.item);
+            let mut rt = browser(s, (390.0, 844.0));
+            settle(&mut rt);
+            assert_eq!(rt.find(&button).is_some(), offered);
+            rt.state.go(View::RemoteAlbum(id.clone(), album.clone()));
+            wait_for(&mut rt.state, |s| !s.remote.loading);
+            settle(&mut rt);
+            assert!(rt.find(&format!("remote/play/album/{}", album.item)).is_some());
+            assert_eq!(rt.find(&button).is_some(), offered);
+            if !offered {
+                let s = &mut rt.state;
+                let tracks = s.remote.tracks.clone();
+                s.download_tracks(id.clone(), tracks);
+                s.download_album(id.clone(), album.clone());
+                s.download_artist(id.clone(), album);
+                assert!(s.queued_destinations().is_empty());
+            }
+        }
     }
 
     #[test]

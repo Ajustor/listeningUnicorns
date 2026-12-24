@@ -7,6 +7,7 @@ edition = "2021"
 domain = { path = "../domain" }
 application = { path = "../application" }
 rodio = { version = "0.19", features = ["symphonia-all"] }
+symphonia = { version = "0.5", default-features = false, features = ["aac", "alac", "isomp4"] }
 walkdir = "2"
 lofty = "0.17"
 rusqlite = { version = "0.31", features = ["bundled"] }

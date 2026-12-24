@@ -11,7 +11,7 @@ use super::library::{back_bar, plural};
 use super::theme::{Palette, SMOOTH, SNAPPY, font};
 use super::widgets::{artwork_image, empty, icon_button, pill};
 use crate::icons;
-use crate::state::{App, View, fmt_time};
+use crate::state::{App, RemoteSection, View, fmt_time};
 
 /// The page of the current server view.
 pub fn page(s: &App, p: &Palette, pad: f32, wide: bool) -> El {
@@ -78,6 +78,70 @@ fn section_title(key: &str, label: &str, p: &Palette, pad: f32) -> El {
         .child(text(label.to_string()).font(font::H2).color(p.text))
 }
 
+/// A section's title in the search results: a tap folds it.
+fn fold_title(s: &App, section: RemoteSection, p: &Palette, pad: f32) -> El {
+    let folded = s.remote.folded.contains(&section);
+    el().w_full().px(pad - 8.0).pt(14.0).child(
+        row()
+            .key(format!("remote/fold/{}", section.id()))
+            .role("button")
+            .label(format!(
+                "{} {}",
+                if folded { "Déplier" } else { "Replier" },
+                section.label()
+            ))
+            .w_full()
+            .h(44.0)
+            .px(8.0)
+            .gap(10.0)
+            .center_y()
+            .radius(12.0)
+            .hover_fill(Color::WHITE.alpha(0.05))
+            .on_press(move |s: &mut App| s.toggle_remote_section(section))
+            .child(text(section.label()).font(font::H2).color(p.text))
+            .child(
+                text(s.remote.count(section).to_string())
+                    .font(font::SMALL)
+                    .color(p.dim),
+            )
+            .child(el().grow(1.0))
+            .child(
+                icon(
+                    if folded {
+                        &icons::CHEVRON_RIGHT
+                    } else {
+                        &icons::CHEVRON_DOWN
+                    },
+                    18.0,
+                )
+                .color(p.dim),
+            ),
+    )
+}
+
+/// Tout, Titres, Albums, Artistes: what the results show.
+fn filter_row(s: &App, p: &Palette) -> El {
+    let mut r = row().key("remote/filters").gap(8.0).flex_wrap().child(pill(
+        "remote/filter/all",
+        None,
+        "Tout",
+        s.remote.filter.is_none(),
+        p,
+        |s: &mut App| s.remote.filter = None,
+    ));
+    for section in RemoteSection::ALL {
+        r = r.child(pill(
+            &format!("remote/filter/{}", section.id()),
+            None,
+            section.label(),
+            s.remote.filter == Some(section),
+            p,
+            move |s: &mut App| s.remote.filter = Some(section),
+        ));
+    }
+    r
+}
+
 // ── Server: artists and search ───────────────────────────────────────────────
 
 fn search_box(s: &App, p: &Palette) -> El {
@@ -133,6 +197,7 @@ fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
         .sources()
         .iter()
         .any(|src| &src.id == id && crate::state::discovery(&src.kind));
+    let searching = !s.remote.query.text.trim().is_empty();
     let header = col()
         .key("page-header")
         .w_full()
@@ -155,7 +220,8 @@ fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
                         .color(p.dim),
                 ),
         )
-        .child(search_box(s, p));
+        .child(search_box(s, p))
+        .children(searching.then(|| filter_row(s, p)));
     let mut page = col()
         .key("remote-page")
         .w_full()
@@ -166,9 +232,9 @@ fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
     if let Some(st) = status(s, p) {
         return page.child(st);
     }
-    let searching = !s.remote.query.text.trim().is_empty();
     let r = &s.remote;
-    if r.artists.is_empty() && r.albums.is_empty() && r.tracks.is_empty() {
+    let shown = |section| r.count(section) > 0 && r.filter.is_none_or(|f| !searching || f == section);
+    if !RemoteSection::ALL.into_iter().any(shown) {
         return page.child(if searching {
             empty(
                 "remote/no-match",
@@ -187,26 +253,48 @@ fn server_page(s: &App, id: &SourceId, p: &Palette, pad: f32) -> El {
             )
         });
     }
-    if !r.artists.is_empty() {
-        if searching {
-            page = page.child(section_title("remote/artists-title", "Artistes", p, pad));
+    // A single section asked for needs no title, and is never folded.
+    let titled = searching && r.filter.is_none();
+    let open = |section| !titled || !r.folded.contains(&section);
+    if shown(RemoteSection::Artists) {
+        if titled {
+            page = page.child(fold_title(s, RemoteSection::Artists, p, pad));
         }
-        page = page.child(artist_rows(id, r.artists.len(), pad, p));
+        if open(RemoteSection::Artists) {
+            page = page.child(artist_rows(id, r.artists.len(), pad, p));
+        }
     }
-    if !r.albums.is_empty() {
-        page = page
-            .child(section_title(
+    if shown(RemoteSection::Albums) {
+        if titled {
+            page = page.child(fold_title(s, RemoteSection::Albums, p, pad));
+        } else if !searching {
+            page = page.child(section_title(
                 "remote/albums-title",
-                if discovery && !searching { "Populaires" } else { "Albums" },
+                if !discovery {
+                    "Albums"
+                } else if s.can_download(id) {
+                    "Populaires"
+                } else {
+                    // YouTube Music opens on its new releases.
+                    "Nouveautés"
+                },
                 p,
                 pad,
-            ))
-            .child(album_rows(s, id, &r.albums, pad, p));
+            ));
+        }
+        if open(RemoteSection::Albums) {
+            page = page.child(album_rows(s, id, &r.albums, pad, p));
+        }
     }
-    if !r.tracks.is_empty() {
-        page = page
-            .child(section_title("remote/tracks-title", "Titres", p, pad))
-            .child(track_rows(s, id, &r.tracks, None, pad, true, p));
+    if shown(RemoteSection::Tracks) {
+        if titled {
+            page = page.child(fold_title(s, RemoteSection::Tracks, p, pad));
+        }
+        if open(RemoteSection::Tracks) {
+            // A tap plays the results from there.
+            let queue = s.streams_from(id).then(|| Rc::new(r.tracks.clone()));
+            page = page.child(track_rows(s, id, &r.tracks, queue, pad, true, p));
+        }
     }
     page
 }
@@ -229,11 +317,11 @@ fn artist_rows(id: &SourceId, n: usize, pad: f32, p: &Palette) -> El {
                     s.remote.artists[i].r#ref.item
                 ))
             },
-            move |s: &App, i| artist_row(&row_src, &s.remote.artists[i], &p),
+            move |s: &App, i| artist_row(s, &row_src, &s.remote.artists[i], &p),
         )
 }
 
-fn artist_row(id: &SourceId, a: &RemoteArtist, p: &Palette) -> El {
+fn artist_row(s: &App, id: &SourceId, a: &RemoteArtist, p: &Palette) -> El {
     let item = a.r#ref.item.clone();
     let (open_id, open_ref) = (id.clone(), a.r#ref.clone());
     let (all_id, all_ref) = (id.clone(), a.r#ref.clone());
@@ -291,14 +379,14 @@ fn artist_row(id: &SourceId, a: &RemoteArtist, p: &Palette) -> El {
                         .child(text(info).font(font::SMALL).color(p.dim)),
                 ),
         )
-        .child(icon_button(
+        .children(s.can_download(id).then(|| icon_button(
             format!("remote/download/artist/{item}"),
             &icons::DOWNLOAD,
             18.0,
             p.dim,
             "Tout télécharger",
             move |s: &mut App| s.download_artist(all_id.clone(), all_ref.clone()),
-        ))
+        )))
 }
 
 // ── Artist: albums ───────────────────────────────────────────────────────────
@@ -337,14 +425,16 @@ fn artist_page(s: &App, id: &SourceId, artist: &RemoteRef, p: &Palette, pad: f32
                         .color(p.dim),
                 ),
         );
-    let actions = row().px(pad).pb(18.0).gap(10.0).child(pill(
-        &format!("remote/download/artist/{}", artist.item),
-        Some(&icons::DOWNLOAD),
-        "Tout télécharger",
-        true,
-        p,
-        move |s: &mut App| s.download_artist(all_id.clone(), all_ref.clone()),
-    ));
+    let actions = s.can_download(id).then(|| {
+        row().px(pad).pb(18.0).gap(10.0).child(pill(
+            &format!("remote/download/artist/{}", artist.item),
+            Some(&icons::DOWNLOAD),
+            "Tout télécharger",
+            true,
+            p,
+            move |s: &mut App| s.download_artist(all_id.clone(), all_ref.clone()),
+        ))
+    });
     let mut page = col()
         .key(format!("remote-artist-page-{}", artist.item))
         .w_full()
@@ -352,7 +442,7 @@ fn artist_page(s: &App, id: &SourceId, artist: &RemoteRef, p: &Palette, pad: f32
         .transition(Transition::opacity().combined(Transition::offset(24.0, 0.0)))
         .child(back_bar(p, pad))
         .child(hero)
-        .child(actions);
+        .children(actions);
     if let Some(st) = status(s, p) {
         return page.child(st);
     }
@@ -458,14 +548,14 @@ fn album_row(s: &App, id: &SourceId, a: &RemoteAlbum, p: &Palette) -> El {
                         .child(text(info).font(font::SMALL).color(p.dim).truncate()),
                 ),
         )
-        .child(icon_button(
+        .children(s.can_download(id).then(|| icon_button(
             format!("remote/download/album/{item}"),
             &icons::DOWNLOAD,
             18.0,
             p.dim,
             "Télécharger l'album",
             move |s: &mut App| s.download_album(all_id.clone(), all_ref.clone()),
-        ))
+        )))
 }
 
 // ── Album: titles ────────────────────────────────────────────────────────────
@@ -492,12 +582,20 @@ fn album_page(s: &App, id: &SourceId, album: &RemoteRef, p: &Palette, pad: f32, 
         .child(text(artist).font(font::BODY).color(p.dim));
     if !tracks.is_empty() {
         titles = titles.child(
-            text(format!(
-                "{} · {} · {done} téléchargé{}",
-                plural(tracks.len(), "titre", "titres"),
-                fmt_time(total),
-                if done > 1 { "s" } else { "" }
-            ))
+            text(if s.can_download(id) {
+                format!(
+                    "{} · {} · {done} téléchargé{}",
+                    plural(tracks.len(), "titre", "titres"),
+                    fmt_time(total),
+                    if done > 1 { "s" } else { "" }
+                )
+            } else {
+                format!(
+                    "{} · {}",
+                    plural(tracks.len(), "titre", "titres"),
+                    fmt_time(total)
+                )
+            })
             .font(font::SMALL)
             .color(p.faint),
         );
@@ -557,7 +655,7 @@ fn album_page(s: &App, id: &SourceId, album: &RemoteRef, p: &Palette, pad: f32, 
             move |s: &mut App| s.toggle_saved_album(src.clone(), model.clone(), &tracks),
         ));
     }
-    if done < tracks.len() {
+    if done < tracks.len() && s.can_download(id) {
         let (src, r) = (id.clone(), album.clone());
         actions = actions.child(pill(
             &format!("remote/download/album/{}", album.item),
@@ -740,6 +838,9 @@ fn track_row(
         .font(font::SMALL)
         .color(p.faint),
     );
+    if !downloaded && !s.can_download(id) {
+        return r;
+    }
     let (src, track) = (id.clone(), t.clone());
     let one = vec![t.r#ref.clone()];
     r.child(if downloaded {
