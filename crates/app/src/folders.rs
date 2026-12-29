@@ -34,19 +34,23 @@ pub struct Browser {
     /// Audio files directly in `path`.
     pub songs: usize,
     pub error: Option<String>,
-    roots: Vec<PathBuf>,
+    /// Storage roots (label, path), as they were when the browser opened:
+    /// asking for them is too slow to do on every frame.
+    pub roots: Vec<(String, PathBuf)>,
 }
 
 impl Browser {
     /// Opens at `start`, or its closest existing parent, or the first root.
     pub fn open(start: &Path) -> Self {
-        let roots: Vec<PathBuf> = platform::roots().into_iter().map(|(_, p)| p).collect();
+        let roots = platform::roots();
         let mut path = start.to_path_buf();
         while !path.is_dir() {
             match path.parent() {
                 Some(p) if !p.as_os_str().is_empty() => path = p.to_path_buf(),
                 _ => {
-                    path = roots.first().cloned().unwrap_or_else(|| PathBuf::from("/"));
+                    path = roots
+                        .first()
+                        .map_or_else(|| PathBuf::from("/"), |(_, p)| p.clone());
                     break;
                 }
             }
@@ -67,10 +71,15 @@ impl Browser {
         self.refresh();
     }
 
+    /// Is the current folder one of the storage roots?
+    pub fn at_root(&self) -> bool {
+        self.roots.iter().any(|(_, r)| *r == self.path)
+    }
+
     /// The folder above, unless this is a storage root (on Android the
     /// folders above the roots can't be read).
     pub fn parent(&self) -> Option<PathBuf> {
-        if cfg!(target_os = "android") && self.roots.iter().any(|r| r == &self.path) {
+        if cfg!(target_os = "android") && self.at_root() {
             return None;
         }
         self.path.parent().map(Path::to_path_buf)
@@ -91,7 +100,7 @@ impl Browser {
                 return;
             }
         };
-        let at_root = self.roots.iter().any(|r| r == &self.path);
+        let at_root = self.at_root();
         for entry in rd.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -119,9 +128,9 @@ impl Browser {
 
     /// Display name of the current folder.
     pub fn title(&self) -> String {
-        for (label, root) in platform::roots() {
-            if root == self.path {
-                return label;
+        for (label, root) in &self.roots {
+            if *root == self.path {
+                return label.clone();
             }
         }
         self.path
@@ -184,6 +193,13 @@ mod tests {
         b.enter(root.join("albums"));
         assert_eq!(b.songs, 2);
         assert_eq!(b.parent(), Some(root.clone()));
+        assert_eq!(b.title(), "albums");
+        assert!(!b.at_root());
+
+        // A storage root shows its label.
+        b.roots = vec![("Carte SD".into(), root.join("albums"))];
+        assert_eq!(b.title(), "Carte SD");
+        assert!(b.at_root());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

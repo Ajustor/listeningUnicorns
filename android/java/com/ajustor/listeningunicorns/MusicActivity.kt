@@ -19,6 +19,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.storage.StorageManager
 import android.provider.Settings
 import android.system.Os
 import android.widget.Toast
@@ -92,6 +93,26 @@ class MusicActivity : RuneActivity() {
 
     /** Called from Rust: the app's own music folder, where downloads land. */
     fun offlineDir(): String = getExternalFilesDir(Environment.DIRECTORY_MUSIC)!!.absolutePath
+
+    /**
+     * Called from Rust, on any thread: where the mounted memory cards are,
+     * one path per line (empty without a card). Apps can't list /storage, so
+     * only Android can tell.
+     */
+    fun removableVolumes(): String =
+        (getSystemService(STORAGE_SERVICE) as StorageManager).storageVolumes
+            .filter {
+                !it.isPrimary &&
+                    (it.state == Environment.MEDIA_MOUNTED || it.state == Environment.MEDIA_MOUNTED_READ_ONLY)
+            }
+            .mapNotNull { volume ->
+                if (Build.VERSION.SDK_INT >= 30) {
+                    volume.directory?.absolutePath
+                } else {
+                    volume.uuid?.let { "/storage/$it" }
+                }
+            }
+            .joinToString("\n")
 
     /** Called from Rust, on any thread. */
     fun requestStorage() {
