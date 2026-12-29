@@ -114,17 +114,17 @@ pub fn sheet(s: &App, b: &Browser, p: &Palette, w: f32, h: f32, safe: [f32; 4]) 
             |s: &mut App| s.browser = None,
         ));
 
-    // Storage roots as chips.
-    let all_roots = platform::roots();
-    // The closest root containing the current folder.
-    let current = all_roots
+    // Storage roots as chips; the closest one containing the current folder is lit.
+    let current = b
+        .roots
         .iter()
         .enumerate()
         .filter(|(_, (_, r))| b.path.starts_with(r))
         .max_by_key(|(_, (_, r))| r.components().count())
         .map(|(i, _)| i);
     let mut roots = row().key("fb/roots").w_full().gap(8.0).flex_wrap();
-    for (i, (label, path)) in all_roots.into_iter().enumerate() {
+    for (i, (label, path)) in b.roots.iter().enumerate() {
+        let (label, path) = (label.clone(), path.clone());
         let on = current == Some(i);
         roots = roots.child(
             row()
@@ -345,7 +345,7 @@ pub fn sheet(s: &App, b: &Browser, p: &Palette, w: f32, h: f32, safe: [f32; 4]) 
 pub fn close_or_up(s: &mut App) {
     let Some(b) = &mut s.browser else { return };
     match b.parent() {
-        Some(parent) if !platform::roots().iter().any(|(_, r)| *r == b.path) => b.enter(parent),
+        Some(parent) if !b.at_root() => b.enter(parent),
         _ => s.browser = None,
     }
 }

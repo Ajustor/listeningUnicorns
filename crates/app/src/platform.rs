@@ -477,7 +477,25 @@ pub fn downloads_stopped() {
     android::call("stopDownloads");
 }
 
-/// Starting points of the folder browser: (label, path).
+/// The memory cards among [`roots`], from the paths Android gives (one per
+/// line, usually /storage/XXXX-XXXX), sorted.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn card_roots(paths: &str) -> Vec<(String, PathBuf)> {
+    let mut cards: Vec<_> = paths
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| {
+            let path = PathBuf::from(line);
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            Some((format!("Carte SD ({name})"), path))
+        })
+        .collect();
+    cards.sort();
+    cards
+}
+
+/// Starting points of the folder browser: (label, path). Does JNI on
+/// Android: call it once per opening, not on every frame.
 pub fn roots() -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     if cfg!(target_os = "android") {
@@ -485,17 +503,10 @@ pub fn roots() -> Vec<(String, PathBuf)> {
             "Téléphone".to_string(),
             PathBuf::from("/storage/emulated/0"),
         ));
-        // Memory cards are mounted as /storage/XXXX-XXXX.
-        if let Ok(rd) = std::fs::read_dir("/storage") {
-            let mut cards: Vec<_> = rd
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n != "emulated" && n != "self" && !n.starts_with('.'))
-                .collect();
-            cards.sort();
-            for n in cards {
-                out.push((format!("Carte SD ({n})"), PathBuf::from("/storage").join(n)));
-            }
+        // An app may enter /storage but not list it: Android names the cards.
+        #[cfg(target_os = "android")]
+        if let Some(paths) = android::call_string("removableVolumes") {
+            out.extend(card_roots(&paths));
         }
     } else {
         if let Some(d) = dirs::audio_dir() {
@@ -834,6 +845,21 @@ mod tests {
         );
         assert_eq!(MediaCommand::from_code(3, 0), Some(MediaCommand::Next));
         assert_eq!(MediaCommand::from_code(9, 0), None);
+    }
+
+    #[test]
+    fn card_roots_are_labelled_sorted_and_skip_blank_lines() {
+        let card = |n: &str| {
+            (
+                format!("Carte SD ({n})"),
+                PathBuf::from(format!("/storage/{n}")),
+            )
+        };
+        assert_eq!(
+            card_roots("/storage/F8EB-5B8A\n\n  \n/storage/1234-ABCD\n"),
+            [card("1234-ABCD"), card("F8EB-5B8A")]
+        );
+        assert!(card_roots("").is_empty());
     }
 
     #[test]
